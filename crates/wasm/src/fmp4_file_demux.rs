@@ -3,6 +3,7 @@ use wasm_bindgen::prelude::*;
 
 use shiguredo_mp4::demux::{Fmp4FileDemuxer as Inner, Input};
 
+use crate::cenc::fmt_pssh_boxes_json;
 use crate::convert::{js_error, to_u64};
 use crate::track::{fmt_required_input, fmt_sample, fmt_track_info_array};
 
@@ -52,6 +53,14 @@ impl Fmp4FileDemuxer {
             return Err(JsError::new(&format!("failed to handle input: {error}")));
         }
         Ok(())
+    }
+
+    /// 初期化セグメントに含まれる `pssh` ボックス群を JSON の配列で返す
+    ///
+    /// 初期化セグメントを処理する前は空の配列を返す。
+    #[wasm_bindgen(js_name = psshBoxes)]
+    pub fn pssh_boxes(&self) -> String {
+        fmt_pssh_boxes_json(self.inner.pssh_boxes())
     }
 
     /// トラック情報を JSON の配列で返す

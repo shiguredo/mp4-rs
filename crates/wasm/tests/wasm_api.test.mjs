@@ -198,6 +198,37 @@ const AVC1_ENTRY = {
     pps: [[104, 206, 60]],
 };
 
+/** テスト用の CENC の保護情報 */
+const CENC_SINF = {
+    originalFormat: 'avc1',
+    schm: {
+        schemeType: 'cenc',
+        schemeVersion: 65536,
+        schemeUri: null,
+    },
+    schi: {
+        tenc: {
+            defaultIsProtected: 1,
+            defaultPerSampleIvSize: 8,
+            defaultKid: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            defaultConstantIv: null,
+            defaultCryptByteBlock: null,
+            defaultSkipByteBlock: null,
+        },
+        unknownBoxes: [],
+    },
+    unknownBoxes: [],
+};
+
+/** テスト用の encv サンプルエントリー */
+const ENCV_ENTRY = {
+    kind: 'encv',
+    width: 640,
+    height: 480,
+    sinf: CENC_SINF,
+    unknownBoxes: [],
+};
+
 /** テスト用の Opus サンプルエントリー */
 const OPUS_ENTRY = {
     kind: 'opus',
@@ -552,6 +583,237 @@ test('sidx 付きのメディアセグメントを生成できる', () => {
         assert.ok(segment.length > VIDEO_FRAME.length, 'sidx が付与されること');
     } finally {
         muxer.free();
+    }
+});
+
+test('Fmp4SegmentMuxer は styp と pssh を出力し demux で取得できる', () => {
+    const pssh = {
+        version: 0,
+        systemId: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        kids: [],
+        data: [1, 2, 3, 4],
+    };
+    const styp = {
+        majorBrand: 'cmfs',
+        minorVersion: 0,
+        compatibleBrands: ['cmfs', 'iso6'],
+    };
+    const metadata = [
+        {
+            track_kind: 'video',
+            timescale: 90000,
+            duration: 3000,
+            keyframe: true,
+            composition_time_offset: null,
+            data_size: VIDEO_FRAME.length,
+            sample_entry: AVC1_ENTRY,
+        },
+    ];
+
+    const muxer = wasm.Fmp4SegmentMuxer.withOptions(
+        JSON.stringify({ psshBoxes: [pssh], styp }),
+    );
+    let segment;
+    let initSegment;
+    try {
+        segment = muxer.createMediaSegment(JSON.stringify(metadata), VIDEO_FRAME);
+        initSegment = muxer.initSegment();
+    } finally {
+        muxer.free();
+    }
+
+    const segmentDemuxer = new wasm.Fmp4SegmentDemuxer();
+    try {
+        segmentDemuxer.handleInitSegment(initSegment);
+        assert.deepEqual(JSON.parse(segmentDemuxer.psshBoxes()), [pssh]);
+        assert.equal(segmentDemuxer.styp(), undefined);
+        const samples = JSON.parse(segmentDemuxer.handleMediaSegment(segment));
+        assert.equal(samples.length, 1);
+        assert.deepEqual(JSON.parse(segmentDemuxer.styp()), styp);
+    } finally {
+        segmentDemuxer.free();
+    }
+
+    // fMP4 ファイル全体からも pssh を取得できること
+    const file = new Uint8Array(initSegment.length + segment.length);
+    file.set(initSegment, 0);
+    file.set(segment, initSegment.length);
+    const fileDemuxer = new wasm.Fmp4FileDemuxer();
+    try {
+        for (;;) {
+            const requiredJson = fileDemuxer.requiredInput();
+            if (requiredJson === undefined) {
+                break;
+            }
+            const required = JSON.parse(requiredJson);
+            const size = required.size ?? file.length - required.position;
+            fileDemuxer.handleInput(
+                required.position,
+                file.subarray(required.position, required.position + size),
+            );
+        }
+        assert.deepEqual(JSON.parse(fileDemuxer.psshBoxes()), [pssh]);
+    } finally {
+        fileDemuxer.free();
+    }
+});
+
+test('Fmp4SegmentMuxer withOptions で CMAF の styp を出力できる', () => {
+    const metadata = [
+        {
+            track_kind: 'video',
+            timescale: 90000,
+            duration: 3000,
+            keyframe: true,
+            composition_time_offset: null,
+            data_size: VIDEO_FRAME.length,
+            sample_entry: AVC1_ENTRY,
+        },
+    ];
+    const muxer = wasm.Fmp4SegmentMuxer.withOptions(JSON.stringify({ cmaf: 'cmfc' }));
+    let segment;
+    let initSegment;
+    try {
+        segment = muxer.createMediaSegment(JSON.stringify(metadata), VIDEO_FRAME);
+        initSegment = muxer.initSegment();
+    } finally {
+        muxer.free();
+    }
+
+    const demuxer = new wasm.Fmp4SegmentDemuxer();
+    try {
+        demuxer.handleInitSegment(initSegment);
+        demuxer.handleMediaSegment(segment);
+        const styp = JSON.parse(demuxer.styp());
+        assert.equal(styp.majorBrand, 'cmfs');
+        assert.ok(styp.compatibleBrands.includes('cmfs'));
+    } finally {
+        demuxer.free();
+    }
+});
+
+test('encv とサンプル暗号化情報を mux して demux できる', () => {
+    const encryptionInfo = {
+        iv: [1, 2, 3, 4, 5, 6, 7, 8],
+        subsamples: [],
+        kid: null,
+        constantIv: null,
+    };
+    const metadata = [
+        {
+            track_kind: 'video',
+            timescale: 90000,
+            duration: 3000,
+            keyframe: true,
+            composition_time_offset: null,
+            data_size: VIDEO_FRAME.length,
+            sample_entry: ENCV_ENTRY,
+            encryption_info: encryptionInfo,
+        },
+    ];
+    const muxer = new wasm.Fmp4SegmentMuxer(0);
+    let segment;
+    let initSegment;
+    try {
+        segment = muxer.createMediaSegment(JSON.stringify(metadata), VIDEO_FRAME);
+        initSegment = muxer.initSegment();
+    } finally {
+        muxer.free();
+    }
+
+    const demuxer = new wasm.Fmp4SegmentDemuxer();
+    try {
+        demuxer.handleInitSegment(initSegment);
+        const samples = JSON.parse(demuxer.handleMediaSegment(segment));
+        assert.equal(samples.length, 1);
+        assert.equal(samples[0].sample_entry.kind, 'encv');
+        assert.deepEqual(samples[0].encryption_info, encryptionInfo);
+    } finally {
+        demuxer.free();
+    }
+});
+
+test('enca とサンプル暗号化情報を mux して demux できる', () => {
+    const encaEntry = {
+        kind: 'enca',
+        channelCount: 2,
+        sampleRate: 48000,
+        sampleSize: 16,
+        sinf: {
+            ...CENC_SINF,
+            originalFormat: 'opus',
+        },
+        unknownBoxes: [],
+    };
+    const encryptionInfo = {
+        iv: [11, 12, 13, 14, 15, 16, 17, 18],
+        subsamples: [],
+        kid: null,
+        constantIv: null,
+    };
+    const metadata = [
+        {
+            track_kind: 'audio',
+            timescale: 48000,
+            duration: 960,
+            keyframe: true,
+            composition_time_offset: null,
+            data_size: AUDIO_FRAME.length,
+            sample_entry: encaEntry,
+            encryption_info: encryptionInfo,
+        },
+    ];
+    const muxer = new wasm.Fmp4SegmentMuxer(0);
+    let segment;
+    let initSegment;
+    try {
+        segment = muxer.createMediaSegment(JSON.stringify(metadata), AUDIO_FRAME);
+        initSegment = muxer.initSegment();
+    } finally {
+        muxer.free();
+    }
+
+    const demuxer = new wasm.Fmp4SegmentDemuxer();
+    try {
+        demuxer.handleInitSegment(initSegment);
+        const samples = JSON.parse(demuxer.handleMediaSegment(segment));
+        assert.equal(samples.length, 1);
+        assert.equal(samples[0].sample_entry.kind, 'enca');
+        assert.deepEqual(samples[0].encryption_info, encryptionInfo);
+    } finally {
+        demuxer.free();
+    }
+});
+
+test('Fmp4SegmentDemuxer はファイルオフセット付きでもメディアセグメントを読める', () => {
+    const metadata = [
+        {
+            track_kind: 'video',
+            timescale: 90000,
+            duration: 3000,
+            keyframe: true,
+            composition_time_offset: null,
+            data_size: VIDEO_FRAME.length,
+            sample_entry: AVC1_ENTRY,
+        },
+    ];
+    const muxer = new wasm.Fmp4SegmentMuxer(0);
+    let segment;
+    let initSegment;
+    try {
+        segment = muxer.createMediaSegment(JSON.stringify(metadata), VIDEO_FRAME);
+        initSegment = muxer.initSegment();
+    } finally {
+        muxer.free();
+    }
+
+    const demuxer = new wasm.Fmp4SegmentDemuxer();
+    try {
+        demuxer.handleInitSegment(initSegment);
+        const samples = JSON.parse(demuxer.handleMediaSegmentWithFileOffset(segment, 0));
+        assert.equal(samples.length, 1);
+    } finally {
+        demuxer.free();
     }
 });
 
@@ -1404,6 +1666,38 @@ test('withOptions は不正なオプションを拒否する', () => {
     // JSON の深さは 128 以下
     const deep = '['.repeat(130) + ']'.repeat(130);
     assert.throws(() => wasm.Mp4FileMuxer.withOptions(deep), /nesting depth/);
+    // fMP4 専用のオプションは Mp4FileMuxer では拒否する
+    assert.throws(
+        () =>
+            wasm.Mp4FileMuxer.withOptions(
+                JSON.stringify({
+                    psshBoxes: [
+                        {
+                            version: 0,
+                            systemId: Array(16).fill(1),
+                            kids: [],
+                            data: [],
+                        },
+                    ],
+                }),
+            ),
+        /only supported by Fmp4SegmentMuxer/,
+    );
+    // styp と cmaf は同時に指定できない
+    assert.throws(
+        () =>
+            wasm.Fmp4SegmentMuxer.withOptions(
+                JSON.stringify({
+                    styp: {
+                        majorBrand: 'cmfs',
+                        minorVersion: 0,
+                        compatibleBrands: ['cmfs'],
+                    },
+                    cmaf: 'cmfc',
+                }),
+            ),
+        /cannot be specified together/,
+    );
     // trap せず、同じインスタンス上で引き続き操作できること
     assert.equal(typeof wasm.version(), 'string');
 });

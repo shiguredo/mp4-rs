@@ -5,7 +5,10 @@
 //! スキーマは `crates/wasm/README.md` に記載している。
 use std::num::NonZeroU32;
 
-use shiguredo_mp4::{TrackKind, boxes::SampleEntry};
+use shiguredo_mp4::{
+    TrackKind,
+    boxes::{SampleEncryptionInfo, SampleEntry},
+};
 
 /// サンプル JSON のうち、マルチプレクサが共通して必要とする情報
 #[derive(Debug)]
@@ -22,6 +25,8 @@ pub(crate) struct MuxSampleMetadata {
     pub keyframe: bool,
     /// コンポジション時間オフセット
     pub composition_time_offset: Option<i64>,
+    /// サンプル単位の暗号化情報
+    pub encryption_info: Option<SampleEncryptionInfo>,
 }
 
 /// サンプル JSON から共通フィールドを読み取る
@@ -46,6 +51,10 @@ pub(crate) fn parse_metadata(
             .unwrap_or_else(|error| error));
     }
     let sample_entry = optional_sample_entry(value)?;
+    let encryption_info = match crate::cenc::optional_member(value, "encryption_info")? {
+        Some(member) => Some(crate::cenc::parse_sample_encryption_info(member)?),
+        None => None,
+    };
 
     Ok(MuxSampleMetadata {
         track_kind,
@@ -54,6 +63,7 @@ pub(crate) fn parse_metadata(
         duration,
         keyframe,
         composition_time_offset,
+        encryption_info,
     })
 }
 
@@ -236,6 +246,32 @@ mod tests {
             required_usize_member(raw_json.value(), "data_size").expect("1024 を受理すること"),
             1024
         );
+    }
+
+    #[test]
+    fn test_parse_encryption_info() {
+        let json = r#"{
+            "track_kind": "video",
+            "timescale": 90000,
+            "duration": 3000,
+            "keyframe": true,
+            "encryption_info": {
+                "iv": [1, 2, 3, 4, 5, 6, 7, 8],
+                "subsamples": [
+                    { "bytesOfClearData": 16, "bytesOfProtectedData": 1024 }
+                ],
+                "kid": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],
+                "constantIv": null
+            }
+        }"#;
+        let metadata = parse(json).expect("暗号化情報をパースできること");
+        let info = metadata.encryption_info.expect("暗号化情報があること");
+        assert_eq!(info.iv, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(info.subsamples.len(), 1);
+        assert_eq!(info.subsamples[0].bytes_of_clear_data, 16);
+        assert_eq!(info.subsamples[0].bytes_of_protected_data, 1024);
+        assert!(info.kid.is_some());
+        assert!(info.constant_iv.is_none());
     }
 
     #[test]

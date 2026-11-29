@@ -3,7 +3,9 @@ use wasm_bindgen::prelude::*;
 
 use shiguredo_mp4::demux::Fmp4SegmentDemuxer as Inner;
 
-use crate::track::{fmt_sample, fmt_track_info_array};
+use crate::cenc::{fmt_pssh_boxes_json, styp_to_json};
+use crate::convert::{js_error, to_u64};
+use crate::track::{fmt_sample_array, fmt_track_info_array};
 
 /// fMP4 の初期化セグメントとメディアセグメントを読み取る
 #[wasm_bindgen]
@@ -48,15 +50,42 @@ impl Fmp4SegmentDemuxer {
             .inner
             .handle_media_segment(data)
             .map_err(|error| JsError::new(&format!("failed to handle media segment: {error}")))?;
-        Ok(nojson::json(|f| {
-            f.array(|f| {
-                for sample in &samples {
-                    f.element(nojson::json(|f| fmt_sample(f, sample)))?;
-                }
-                Ok(())
-            })
-        })
-        .to_string())
+        Ok(fmt_sample_array(&samples))
+    }
+
+    /// ファイル全体を読み込むデマルチプレクサ向けにメディアセグメントを処理する
+    ///
+    /// `fileOffset` は `data` の先頭がファイル先頭から何バイト目かを表す。
+    /// `tfhd` の `base_data_offset` がファイル先頭からの絶対値である場合に、
+    /// スライス先頭からの相対値へ変換するために使う。
+    #[wasm_bindgen(js_name = handleMediaSegmentWithFileOffset)]
+    pub fn handle_media_segment_with_file_offset(
+        &mut self,
+        data: &[u8],
+        #[wasm_bindgen(js_name = fileOffset)] file_offset: f64,
+    ) -> Result<String, JsError> {
+        let file_offset = to_u64(file_offset, "fileOffset").map_err(js_error)?;
+        let samples = self
+            .inner
+            .handle_media_segment_with_file_offset(data, file_offset)
+            .map_err(|error| JsError::new(&format!("failed to handle media segment: {error}")))?;
+        Ok(fmt_sample_array(&samples))
+    }
+
+    /// 初期化セグメントに含まれる `pssh` ボックス群を JSON の配列で返す
+    ///
+    /// 初期化セグメントを処理する前は空の配列を返す。
+    #[wasm_bindgen(js_name = psshBoxes)]
+    pub fn pssh_boxes(&self) -> String {
+        fmt_pssh_boxes_json(self.inner.pssh_boxes())
+    }
+
+    /// 直前の成功したメディアセグメントの先頭にあった `styp` ボックスを JSON で返す
+    ///
+    /// `styp` がない場合は `undefined` を返す。
+    #[wasm_bindgen(js_name = styp)]
+    pub fn styp(&self) -> Option<String> {
+        self.inner.styp().map(styp_to_json)
     }
 }
 

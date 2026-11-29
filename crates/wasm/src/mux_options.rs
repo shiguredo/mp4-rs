@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use shiguredo_mp4::{
     FixedPointNumber,
-    boxes::{ElstBox, ElstEntry},
-    mux::{EditList, TrackMetadata},
+    boxes::{ElstBox, ElstEntry, PsshBox, StypBox},
+    mux::{CmafTrackFileBrand, EditList, TrackMetadata},
 };
 use wasm_bindgen::JsError;
 
@@ -34,6 +34,15 @@ pub(crate) struct ParsedMuxerOptions {
 
     /// 字幕トラックのメタデータ
     pub subtitle_track: TrackMetadata,
+
+    /// 初期化セグメントの `moov` に格納する `pssh` ボックス群
+    pub pssh_boxes: Vec<PsshBox>,
+
+    /// メディアセグメントの先頭に書き出す `styp` ボックス
+    pub styp: Option<StypBox>,
+
+    /// CMAF の構造ブランド
+    pub cmaf: Option<CmafTrackFileBrand>,
 }
 
 /// JSON オプションを読み取る
@@ -67,12 +76,34 @@ pub(crate) fn parse(options_json: &str) -> Result<ParsedMuxerOptions, JsError> {
         None => 0,
     };
 
+    let pssh_boxes = crate::cenc::parse_pssh_boxes(value, "psshBoxes").map_err(js_error)?;
+    let styp = match optional_member(value, "styp")? {
+        Some(member) => Some(crate::cenc::parse_styp(member).map_err(js_error)?),
+        None => None,
+    };
+    let cmaf = match optional_member(value, "cmaf")? {
+        Some(member) => {
+            let name = member.to_unquoted_string_str()?;
+            match name.as_ref() {
+                "cmfc" => Some(CmafTrackFileBrand::Cmfc),
+                _ => return Err(JsError::new("cmaf must be \"cmfc\"")),
+            }
+        }
+        None => None,
+    };
+    if styp.is_some() && cmaf.is_some() {
+        return Err(JsError::new("styp and cmaf cannot be specified together"));
+    }
+
     Ok(ParsedMuxerOptions {
         reserved_moov_box_size,
         creation_timestamp: Duration::from_secs(creation_timestamp_secs),
         video_track: parse_track_metadata(value, "video")?,
         audio_track: parse_track_metadata(value, "audio")?,
         subtitle_track: parse_track_metadata(value, "subtitle")?,
+        pssh_boxes,
+        styp,
+        cmaf,
     })
 }
 

@@ -88,6 +88,31 @@ pub(crate) fn parse_visual_sample_entry_fields(
     })
 }
 
+/// 音声系サンプルエントリーの共通フィールドを JSON に出力する
+pub(crate) fn fmt_audio_sample_entry_fields(
+    f: &mut nojson::JsonObjectFormatter<'_, '_, '_>,
+    audio: &AudioSampleEntryFields,
+) -> std::fmt::Result {
+    f.member("dataReferenceIndex", audio.data_reference_index.get())?;
+    f.member("channelCount", audio.channelcount)?;
+    f.member("sampleRate", sample_rate_to_json(audio.samplerate))?;
+    f.member("sampleSize", audio.samplesize)
+}
+
+/// 音声系サンプルエントリーの共通フィールドを JSON から読み取る
+pub(crate) fn parse_audio_sample_entry_fields(
+    value: nojson::RawJsonValue<'_, '_>,
+) -> Result<AudioSampleEntryFields, nojson::JsonParseError> {
+    let channel_count: u16 = value.to_member("channelCount")?.required()?.try_into()?;
+    let sample_size: u16 = value.to_member("sampleSize")?.required()?.try_into()?;
+    Ok(AudioSampleEntryFields {
+        data_reference_index: parse_audio_data_reference_index(value)?,
+        channelcount: channel_count,
+        samplesize: sample_size,
+        samplerate: sample_rate_from_json(value)?,
+    })
+}
+
 /// 省略可能な非ゼロの u16 を JSON から読み取る
 pub(crate) fn parse_non_zero_u16_member(
     value: nojson::RawJsonValue<'_, '_>,
@@ -437,16 +462,8 @@ pub(crate) fn fmt_json(
         SampleEntry::Stpp(b) => crate::boxes_stpp::fmt_json(f, b),
         SampleEntry::Wvtt(b) => crate::boxes_wvtt::fmt_json(f, b),
         SampleEntry::Tx3g(b) => crate::boxes_tx3g::fmt_json(f, b),
-        // CENC で保護されたサンプルエントリーの JSON 表現は未対応のため、
-        // 未知のサンプルエントリーと同じく種別だけを返す。
-        SampleEntry::Encv(_) => f.object(|f| {
-            f.member("kind", "unknown")?;
-            f.member("boxType", "encv")
-        }),
-        SampleEntry::Enca(_) => f.object(|f| {
-            f.member("kind", "unknown")?;
-            f.member("boxType", "enca")
-        }),
+        SampleEntry::Encv(b) => crate::boxes_encv::fmt_json(f, b),
+        SampleEntry::Enca(b) => crate::boxes_enca::fmt_json(f, b),
         // 未知のサンプルエントリーは種別だけを返す。
         // ここでエラーにすると、未対応コーデックを含むファイルの他のトラックまで
         // 読めなくなってしまうため、利用側が判断できる形で情報を残す
@@ -480,6 +497,8 @@ pub(crate) fn parse_json(
         "stpp" => Ok(SampleEntry::Stpp(crate::boxes_stpp::parse_json(value)?)),
         "wvtt" => Ok(SampleEntry::Wvtt(crate::boxes_wvtt::parse_json(value)?)),
         "tx3g" => Ok(SampleEntry::Tx3g(crate::boxes_tx3g::parse_json(value)?)),
+        "encv" => Ok(SampleEntry::Encv(crate::boxes_encv::parse_json(value)?)),
+        "enca" => Ok(SampleEntry::Enca(crate::boxes_enca::parse_json(value)?)),
         _ => Err(kind_value.invalid("unknown sample entry kind")),
     }
 }
@@ -505,12 +524,14 @@ mod tests {
             r#"{"kind":"stpp","namespace":"http://www.w3.org/ns/ttml","schemaLocation":"","auxiliaryMimeTypes":""}"#,
             r#"{"kind":"wvtt","config":"WEBVTT\n\n"}"#,
             r#"{"kind":"tx3g","display_flags":0,"horizontal_justification":0,"vertical_justification":0,"background_color_rgba":[0,0,0,255],"default_text_box":[0,0,240,320],"default_style":{"start_char":0,"end_char":0,"font_id":1,"face_style_flags":0,"font_size":12,"text_color_rgba":[255,255,255,255]},"ftab":[{"font_id":1,"font_name":[65]}]}"#,
+            r#"{"kind":"encv","width":640,"height":480,"sinf":{"originalFormat":"avc1","schm":{"schemeType":"cenc","schemeVersion":65536,"schemeUri":null},"schi":{"tenc":{"defaultIsProtected":1,"defaultPerSampleIvSize":8,"defaultKid":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],"defaultConstantIv":null,"defaultCryptByteBlock":null,"defaultSkipByteBlock":null},"unknownBoxes":[]},"unknownBoxes":[]},"unknownBoxes":[]}"#,
+            r#"{"kind":"enca","channelCount":2,"sampleRate":48000,"sampleSize":16,"sinf":{"originalFormat":"mp4a","schm":{"schemeType":"cenc","schemeVersion":65536,"schemeUri":null},"schi":{"tenc":{"defaultIsProtected":1,"defaultPerSampleIvSize":8,"defaultKid":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2],"defaultConstantIv":null,"defaultCryptByteBlock":null,"defaultSkipByteBlock":null},"unknownBoxes":[]},"unknownBoxes":[]},"unknownBoxes":[]}"#,
         ]
     }
 
     #[test]
     fn test_all_kinds_roundtrip_through_dispatch() {
-        // 12 コーデックすべてが fmt_json と parse_json の両方に配線されていること
+        // 14 コーデックすべてが fmt_json と parse_json の両方に配線されていること
         for json_str in sample_entry_json_list() {
             let json = nojson::RawJson::parse(json_str).expect("有効な JSON であること");
             let sample_entry = parse_json(json.value()).expect("パースできること");

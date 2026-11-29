@@ -25,7 +25,7 @@ A zero-dependency, Sans I/O MP4 file mux/demux library implemented in Rust. It c
 - MP4 file mux/demux
 - Fragmented MP4 (fMP4) mux/demux
 - Provides high-level APIs
-- Provides WebAssembly APIs
+- Provides WebAssembly APIs, including the npm package `@shiguredo/mp4`
 - Supports Windows / macOS / Linux
 
 ## Supported Codecs
@@ -122,6 +122,10 @@ Sample implementations using WebAssembly are available on GitHub Pages.
 
 - [MP4 Dump](https://shiguredo.github.io/mp4-rs/examples/dump/)
 - [MP4 Transcode](https://shiguredo.github.io/mp4-rs/examples/transcode/)
+
+### npm Package
+
+The npm package definition for `@shiguredo/mp4` is in `crates/wasm/npm`. It is ESM-only and supports Node.js 22.14 or later and browsers. It is not published to npm yet.
 
 ## Specifications
 

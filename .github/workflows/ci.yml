@@ -206,6 +206,95 @@ jobs:
           name: wasm
           path: artifacts/
 
+  test-npm:
+    name: Test npm package (Node.js ${{ matrix.node }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        node:
+          - "22"
+          - "24"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # rust-toolchain.toml に固定した MSRV のツールチェーンを導入する
+      - run: rustup show
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: shiguredo/github-actions/.github/actions/rust-cache@main
+        with:
+          os: ubuntu-26.04
+          toolchain: "1.95"
+
+      # wasm-bindgen の CLI は Cargo.lock に固定したクレートとバージョンを完全に一致させる必要がある
+      - name: Install wasm-bindgen
+        run: |
+          locked_version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = \"\(.*\)\"$/\1/p;}' Cargo.lock)
+          if [ "$locked_version" != "0.2.130" ]; then
+            echo "Cargo.lock has wasm-bindgen ${locked_version}, but this workflow installs 0.2.130" >&2
+            echo "Update ci.yml, release.yml and crates/wasm/README.md together" >&2
+            exit 1
+          fi
+          curl -L -o wasm-bindgen.tar.gz https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
+          echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  wasm-bindgen.tar.gz" | sha256sum -c -
+          tar xzf wasm-bindgen.tar.gz
+          sudo mv wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
+
+      - name: Install wasm-opt
+        run: |
+          curl -L -o binaryen.tar.gz https://github.com/WebAssembly/binaryen/releases/download/version_125/binaryen-version_125-x86_64-linux.tar.gz
+          echo "7c3bc16599c8274a04d34a504fe4be2047884f900e0e2da2f6fb9cd667183be4  binaryen.tar.gz" | sha256sum -c -
+          tar xzf binaryen.tar.gz
+          sudo mv binaryen-version_125/bin/wasm-opt /usr/local/bin/
+
+      - name: Build WebAssembly
+        run: cargo build -p wasm --target wasm32-unknown-unknown --profile release-wasm
+
+      - name: Generate web bindings
+        run: wasm-bindgen --target web --out-dir crates/wasm/pkg/web target/wasm32-unknown-unknown/release-wasm/mp4_wasm.wasm
+
+      - name: Optimize web bindings
+        run: wasm-opt -Oz --strip-debug --enable-bulk-memory -o crates/wasm/pkg/web/mp4_wasm_bg.wasm crates/wasm/pkg/web/mp4_wasm_bg.wasm
+
+      - uses: voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af # v1.21.2
+        with:
+          node-version: ${{ matrix.node }}
+          cache: true
+
+      - name: Install npm dependencies
+        run: vp install --frozen-lockfile
+        working-directory: crates/wasm/npm
+
+      - name: Install Playwright Chromium
+        run: vp exec playwright install --with-deps chromium
+        working-directory: crates/wasm/npm
+
+      - name: Build npm package
+        run: vp run build
+        working-directory: crates/wasm/npm
+
+      - name: Check
+        run: vp check
+        working-directory: crates/wasm/npm
+
+      - name: Type check
+        run: vp exec tsc --noEmit
+        working-directory: crates/wasm/npm
+
+      - name: Test Node.js
+        run: vp test run --project node
+        working-directory: crates/wasm/npm
+
+      - name: Test browser
+        run: vp test run --project browser
+        working-directory: crates/wasm/npm
+
+      - name: Test package installation
+        run: vp run test:install
+        working-directory: crates/wasm/npm
+
   miri:
     name: Miri (WebAssembly)
     runs-on: ubuntu-26.04
@@ -223,7 +312,7 @@ jobs:
       - run: make miri
 
   slack_notify:
-    needs: [ci, test-wasm, build-wasm, miri]
+    needs: [ci, test-wasm, build-wasm, test-npm, miri]
     runs-on: ubuntu-slim
     if: ${{ always() }}
     permissions:

@@ -45,7 +45,7 @@ function main() {
     const sourcePath = join(wasmDirectory, fileName);
     if (!existsSync(sourcePath)) {
       throw new Error(
-        `missing ${sourcePath}. Build the wasm package first: cargo build -p wasm --target wasm32-unknown-unknown --profile release-wasm, wasm-bindgen --target web, and wasm-opt.`,
+        `missing ${sourcePath}. Build the wasm package first by running crates/wasm/scripts/build-wasm.sh web from the repository root.`,
       );
     }
   }

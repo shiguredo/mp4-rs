@@ -248,16 +248,11 @@ B フレームを含む映像では `compositionTimeOffset` に PTS と DTS の�
 
 wasm-bindgen の CLI は `Cargo.lock` に固定されたクレートと同じバージョンを使用してください。CI と Release では binaryen の `version_125` を使用しています。
 
+wasm-bindgen と wasm-opt の導入手順は `crates/wasm/README.md` の「ビルド方法」を参照してください。
+
 ```bash
-cargo build -p wasm --target wasm32-unknown-unknown --profile release-wasm
-
-wasm-bindgen --target web \
-  --out-dir crates/wasm/pkg/web \
-  target/wasm32-unknown-unknown/release-wasm/mp4_wasm.wasm
-
-wasm-opt -Oz --strip-debug --enable-bulk-memory \
-  -o crates/wasm/pkg/web/mp4_wasm_bg.wasm \
-  crates/wasm/pkg/web/mp4_wasm_bg.wasm
+# リポジトリルートで実行する
+crates/wasm/scripts/build-wasm.sh web
 ```
 
 wasm の生成後、このディレクトリで npm パッケージの成果物を作ります。

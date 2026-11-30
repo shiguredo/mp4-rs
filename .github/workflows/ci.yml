@@ -262,6 +262,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: true
+          working-directory: crates/wasm/js
 
       - name: Install npm dependencies
         run: vp install --frozen-lockfile

@@ -14,6 +14,8 @@
 
 use wasm_bindgen::prelude::*;
 
+pub use webcodecs::web_codecs_sample_entry;
+
 mod boxes;
 mod boxes_av01;
 mod boxes_avc1;
@@ -43,6 +45,7 @@ mod mux;
 mod mux_options;
 mod mux_sample;
 mod track;
+mod webcodecs;
 
 /// ライブラリのバージョンを返す
 ///
@@ -165,5 +168,15 @@ export interface Fmp4SegmentMuxerOptions {
     psshBoxes?: PsshBox[];
     styp?: StypBox | null;
     cmaf?: "cmfc" | null;
+}
+
+export interface WebCodecsSampleEntryConfig {
+    kind: "video" | "audio";
+    codec: string;
+    description?: number[] | null;
+    width?: number;
+    height?: number;
+    sampleRate?: number;
+    channelCount?: number;
 }
 "#;

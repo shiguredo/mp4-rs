@@ -1701,3 +1701,21 @@ test('withOptions は不正なオプションを拒否する', () => {
     // trap せず、同じインスタンス上で引き続き操作できること
     assert.equal(typeof wasm.version(), 'string');
 });
+
+test('webCodecsSampleEntry が avcC から avc1 を構築する', () => {
+    // H.264 Baseline の avcC ペイロード (SPS 1 個 + PPS 1 個)
+    const config = JSON.stringify({
+        kind: 'video',
+        codec: 'avc1.42E01E',
+        width: 640,
+        height: 480,
+        description: [
+            1, 66, 224, 30, 255, 225, 0, 4, 103, 66, 224, 30, 1, 0, 4, 104, 206, 60, 128,
+        ],
+    });
+    const sampleEntry = JSON.parse(wasm.webCodecsSampleEntry(config));
+    assert.equal(sampleEntry.kind, 'avc1');
+    assert.equal(sampleEntry.width, 640);
+    assert.equal(sampleEntry.height, 480);
+    assert.equal(sampleEntry.avcProfileIndication, 66);
+});

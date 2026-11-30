@@ -14,16 +14,16 @@ MP4 ライブラリを JavaScript / TypeScript から容易に利用できるよ
 - `crates/wasm` は 0121 で wasm-bindgen ベースの API に移行済みである。生ポインタの C ABI は廃止し、`Mp4FileDemuxer` / `Mp4FileMuxer` / `Fmp4SegmentMuxer` / `Fmp4SegmentDemuxer` / `Fmp4FileDemuxer` / `Mp4FileKindDetector` のクラスと `version()` を公開している
 - `wasm-bindgen --target nodejs` と `--target web` で `crates/wasm/pkg/node` / `crates/wasm/pkg/web` に `.js` / `.d.ts` / `.wasm` を生成できる
 - 配布は `release.yml` の `upload-wasm-assets` ジョブによる GitHub Release の tarball のみ (`mp4-{version}_wasm.tar.gz`、`node/` と `web/` を含む)
-- npm パッケージ (`package.json` / `exports` / 型定義の同梱) は存在しない
-- 2026-11-29: `crates/wasm/npm` のパッケージ整備を開始した。ESM のみとし、Node.js 22.14 以上では Node 用の同期初期化ラッパーで `require()` も利用できる。npm への公開は未実施
+- 2026-11-29: `crates/wasm/js` のパッケージ整備を開始した。ESM のみとし、Node.js 22.14 以上では Node 用の同期初期化ラッパーで `require()` も利用できる。npm への公開は未実施
+- `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` で、WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成できる
 
 ## 設計方針
 
 - パッケージは別リポジトリではなく本リポジトリに置く。wasm は `shiguredo_mp4` の配布形態の 1 つであり、JSON スキーマと型定義の整合を同一 CI で検証できるようにするため
-- パッケージのプロジェクトルートは `crates/wasm/npm/` とし、パッケージマネージャーに pnpm、JS 側のビルド・テスト・lint に vite-plus (`vp` CLI) を使う
+- パッケージのプロジェクトルートは `crates/wasm/js/` とし、パッケージマネージャーに pnpm、JS 側のビルド・テスト・lint に vite-plus (`vp` CLI) を使う
   - Node / pnpm のバージョンは `package.json` の `packageManager` / `engines` で宣言する (Rust の `rust-toolchain.toml` との対応)
 - パッケージ名は `@shiguredo/mp4` とする。`@shiguredo/mp4` と `@shiguredo/mp4-wasm` はどちらも npm に未登録である
-- `.wasm` はパッケージに同梱する。サイズは gzip 後約 252 KiB、ESM のみの tarball は約 278 KB で同梱に十分小さい
+- `.wasm` はパッケージに同梱する。サイズは gzip 後約 259 KiB、ESM のみの tarball は約 290 KB で同梱に十分小さい
 - ESM のみとする。CJS ビルドは同梱しない
   - Node.js 用は `initSync` で同期的に wasm を初期化する ESM ラッパーを `exports` の `node` 条件で公開する
   - ブラウザー用は `wasm-bindgen --target web` の生成物を `browser` / `default` 条件で公開し、利用側は `init()` を呼ぶ
@@ -39,6 +39,7 @@ MP4 ライブラリを JavaScript / TypeScript から容易に利用できるよ
   - tarball を一時ディレクトリにインストールし、`require()` / `import` の両方で動作することを確認する
   - モックやスタブは使わない
 - `ci.yml` に `test-npm` ジョブを追加する。Node.js 22 と 24 のマトリクスで、ビルド、`vp check`、型チェック、Node / ブラウザーテスト、tarball インストールテストを実行する
+- WebCodecs 連携は別パッケージにせず、同一パッケージの `@shiguredo/mp4/webcodecs` サブパスとして提供する。`@shiguredo/mp4` 本体は汎用 MP4 API に保つ
 - npm への公開は今回の整備では行わない。将来 `release.yml` に npm publish ジョブを追加する場合は、既存の wasm-opt 最適化フローを再利用し、タグのバージョンを `package.json` に注入し、canary タグは `--tag canary` で公開する
   - 初回公開は OIDC trusted publishing を使えない (npm CLI の制約)。手動で 1 回公開した後に Trusted Publisher を設定する
   - scoped パッケージの初回公開は `--access public` が必要になる
@@ -50,9 +51,10 @@ MP4 ライブラリを JavaScript / TypeScript から容易に利用できるよ
 
 今回の整備では npm への公開は行わない。公開に関する項目は将来のリリース作業で満たす。
 
-- `crates/wasm/npm/` に `@shiguredo/mp4` パッケージが存在し、wasm-bindgen の生成物 + 型定義 + wasm 同梱の構成でビルドできる
+- `crates/wasm/js/` に `@shiguredo/mp4` パッケージが存在し、wasm-bindgen の生成物 + 型定義 + wasm 同梱の構成でビルドできる
 - `require()` / `import` / ブラウザ bundler の 3 経路で読み込める
 - `vp test` で Node 環境とブラウザ (Playwright) 環境の両方のテストが pass する
+- WebCodecs の EncodedVideoChunk / EncodedAudioChunk から fMP4 を生成できる
 - `ci.yml` で JS 側のテストが実行される
 - タグ push を契機に npm へ公開され、`npm install @shiguredo/mp4` で利用できる
 - canary タグで `--tag canary` での公開が行われる

@@ -14,7 +14,7 @@ JavaScript / TypeScript から直接呼び出すことができます。
 
 トラック情報・サンプル情報・サンプルエントリーは JSON 文字列として受け渡します。バイナリデータ（SPS / PPS / NALU 等）は数値配列として表現します。
 
-## クラス一覧
+## クラス / 関数一覧
 
 | クラス | 用途 |
 |---|---|
@@ -25,8 +25,11 @@ JavaScript / TypeScript から直接呼び出すことができます。
 | `Fmp4FileDemuxer` | fMP4 ファイル全体のデマルチプレックス |
 | `Mp4FileKindDetector` | MP4 / fMP4 ファイルの種別判定 |
 | `version()` | ライブラリのバージョン |
+| `webCodecsSampleEntry()` | WebCodecs 連携用の低レベル API。`@shiguredo/mp4/webcodecs` の内部で使う |
 
-`crates/wasm/npm/` に npm パッケージ `@shiguredo/mp4` の定義があります。npm 利用者向けの説明は `crates/wasm/npm/README.md` を参照してください。
+`webCodecsSampleEntry()` は WebCodecs 専用の低レベル関数です。通常は npm パッケージの `@shiguredo/mp4/webcodecs` が提供する `WebCodecsFmp4Muxer` を使ってください。
+
+`crates/wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。npm 利用者向けの説明は `crates/wasm/js/README.md` を参照してください。
 
 ## ビルド方法
 
@@ -85,20 +88,22 @@ CI ではリリース物と同じく `wasm-opt` を適用した後にテスト�
 
 ### サイズ
 
-`wasm-opt -Oz --strip-debug` 適用後の `.wasm` は約 660 KiB、gzip 後は約 252 KiB です（binaryen 125 / 133 で計測）。これに加えて Node.js 向けの `.js` が約 33 KB、ブラウザー向けの `.js` が約 39 KB、`.d.ts` が約 12〜20 KB になります。
+`wasm-opt -Oz --strip-debug` 適用後の `.wasm` は約 679 KiB、gzip 後は約 259 KiB です（binaryen 125 / 133 で計測）。これに加えて Node.js 向けの `.js` が約 36 KB、ブラウザー向けの `.js` が約 39 KB、`.d.ts` が約 12〜21 KB になります。
 
 ### npm パッケージ
 
-`crates/wasm/npm/` に npm パッケージ `@shiguredo/mp4` の定義があります。
+`crates/wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。
 
 ```bash
-cd crates/wasm/npm
+cd crates/wasm/js
 vp install
 vp run build
 vp test run
 ```
 
 `vp run build` は `crates/wasm/pkg/web/` の生成物を `dist/` に配置します。先に `cargo build`、`wasm-bindgen --target web`、`wasm-opt` を実行してください。npm への公開はまだ行っていません。
+
+WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する高レベル API は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` です。詳細は `crates/wasm/js/README.md` を参照してください。
 
 ## 使い方
 
@@ -280,6 +285,27 @@ const segment = muxer.createMediaSegment(samplesJson, sampleData);
 const init = muxer.initSegment();
 muxer.free();
 ```
+
+### `webCodecsSampleEntry()`
+
+WebCodecs の `VideoEncoder` / `AudioEncoder` が返す `decoderConfig.description` から、`Fmp4SegmentMuxer` に渡せるサンプルエントリー JSON を生成する低レベル API です。通常は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` を使ってください。
+
+```js
+const sampleEntry = JSON.parse(webCodecsSampleEntry(JSON.stringify({
+  kind: "video",
+  codec: "avc1.42E01E",
+  width: 1280,
+  height: 720,
+  description: Array.from(decoderConfig.description),
+})));
+```
+
+対応する codec は次のとおりです。
+
+- 映像: `avc1` / `avc3`、`hev1` / `hvc1`、`av01`、`vp8`、`vp09`
+- 音声: `mp4a` (AAC-LC)、`opus` (OpusHead)、`flac` (`fLaC` + STREAMINFO)
+
+`description` はコーデック設定のバイト列（`avcC` / `hvcC` / `av1C` / `vpcC` / AAC の AudioSpecificConfig / OpusHead / FLAC の `fLaC` + STREAMINFO）です。`vp8` と `opus` は省略できます。`flac` は必須です。`vp09` は `description` がない場合、`vp09.PP.LL.DD` の codec 文字列から `vpcC` の既定値を組み立てます。
 
 ### `Fmp4SegmentDemuxer`
 

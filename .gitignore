@@ -4,9 +4,10 @@
 /crates/wasm/pkg/
 
 # npm パッケージの生成物
-/crates/wasm/npm/node_modules/
-/crates/wasm/npm/dist/
-/crates/wasm/npm/coverage/
-/crates/wasm/npm/playwright-report/
-/crates/wasm/npm/test-results/
-/crates/wasm/npm/*.tgz
+/crates/wasm/js/node_modules/
+/crates/wasm/js/dist/
+/crates/wasm/js/coverage/
+/crates/wasm/js/playwright-report/
+/crates/wasm/js/.vitest/
+/crates/wasm/js/test-results/
+/crates/wasm/js/*.tgz

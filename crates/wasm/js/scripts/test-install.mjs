@@ -60,6 +60,10 @@ try {
 } finally {
   demuxer.free();
 }
+
+const { WebCodecsFmp4Muxer } = await import("@shiguredo/mp4/webcodecs");
+assert.equal(typeof WebCodecsFmp4Muxer, "function");
+console.log("WebCodecs subpath import passed");
 `;
 
 function run(command, args, options) {

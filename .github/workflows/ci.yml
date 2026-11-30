@@ -265,35 +265,35 @@ jobs:
 
       - name: Install npm dependencies
         run: vp install --frozen-lockfile
-        working-directory: crates/wasm/npm
+        working-directory: crates/wasm/js
 
       - name: Install Playwright Chromium
         run: vp exec playwright install --with-deps chromium
-        working-directory: crates/wasm/npm
+        working-directory: crates/wasm/js
 
       - name: Build npm package
         run: vp run build
-        working-directory: crates/wasm/npm
+        working-directory: crates/wasm/js
 
       - name: Check
         run: vp check
-        working-directory: crates/wasm/npm
+        working-directory: crates/wasm/js
 
       - name: Type check
         run: vp exec tsc --noEmit
-        working-directory: crates/wasm/npm
+        working-directory: crates/wasm/js
 
       - name: Test Node.js
         run: vp test run --project node
-        working-directory: crates/wasm/npm
+        working-directory: crates/wasm/js
 
       - name: Test browser
         run: vp test run --project browser
-        working-directory: crates/wasm/npm
+        working-directory: crates/wasm/js
 
       - name: Test package installation
         run: vp run test:install
-        working-directory: crates/wasm/npm
+        working-directory: crates/wasm/js
 
   miri:
     name: Miri (WebAssembly)

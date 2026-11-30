@@ -36,6 +36,10 @@
         "default": "./dist/mp4_wasm.js"
       }
     },
+    "./webcodecs": {
+      "types": "./dist/webcodecs.d.ts",
+      "default": "./dist/webcodecs.js"
+    },
     "./package.json": "./package.json"
   },
   "publishConfig": {

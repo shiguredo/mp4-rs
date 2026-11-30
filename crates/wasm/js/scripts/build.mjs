@@ -65,11 +65,12 @@ function main() {
   for (const fileName of wasmFiles) {
     cpSync(join(wasmDirectory, fileName), join(distributionDirectory, fileName));
   }
-  cpSync(resolve(packageDirectory, "templates/node.js"), resolve(distributionDirectory, "node.js"));
-  cpSync(
-    resolve(packageDirectory, "templates/node.d.ts"),
-    resolve(distributionDirectory, "node.d.ts"),
-  );
+  for (const fileName of ["node.js", "node.d.ts", "webcodecs.js", "webcodecs.d.ts"]) {
+    cpSync(
+      resolve(packageDirectory, "templates", fileName),
+      resolve(distributionDirectory, fileName),
+    );
+  }
 
   process.stderr.write(`copied wasm artifacts from ${wasmDirectory}\n`);
   process.stderr.write(`built npm package artifacts in ${distributionDirectory}\n`);

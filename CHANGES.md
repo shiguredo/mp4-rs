@@ -42,7 +42,11 @@
   - `Sample` の JSON に `encryption_info` を追加し、`encv` / `enca` の JSON 変換に対応する
   - `.d.ts` に JSON API の型定義を追加する
   - @voluntas
-- [ADD] `crates/wasm/npm` に npm パッケージ `@shiguredo/mp4` の雛形を追加する
+- [ADD] WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する API を追加する
+  - `webCodecsSampleEntry()` が `decoderConfig.description` からサンプルエントリー JSON を構築する
+  - npm パッケージの `@shiguredo/mp4/webcodecs` に `WebCodecsFmp4Muxer` を追加する
+  - 映像は AVC / HEVC / AV1 / VP8 / VP9、音声は AAC-LC / Opus / FLAC に対応する
+- [ADD] `crates/wasm/js` に npm パッケージ `@shiguredo/mp4` の雛形を追加する
   - ESM のみのパッケージとし、Node.js 22.14 以上では Node 用の同期初期化ラッパーにより `require()` も利用できる
   - npm への公開は未実施
   - @voluntas

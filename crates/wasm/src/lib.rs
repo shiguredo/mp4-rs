@@ -14,9 +14,14 @@
 
 use wasm_bindgen::prelude::*;
 
+pub use webcodecs::web_codecs_sample_entry;
+
 mod boxes;
 mod boxes_av01;
 mod boxes_avc1;
+mod boxes_cenc_entry;
+mod boxes_enca;
+mod boxes_encv;
 mod boxes_flac;
 mod boxes_hev1;
 mod boxes_hevc;
@@ -28,6 +33,7 @@ mod boxes_tx3g;
 mod boxes_vp08;
 mod boxes_vp09;
 mod boxes_wvtt;
+mod cenc;
 mod convert;
 mod demux;
 mod fmp4_file_demux;
@@ -39,6 +45,7 @@ mod mux;
 mod mux_options;
 mod mux_sample;
 mod track;
+mod webcodecs;
 
 /// ライブラリのバージョンを返す
 ///
@@ -50,3 +57,126 @@ mod track;
 pub fn version() -> String {
     env!("SHIGUREDO_MP4_VERSION").to_string()
 }
+
+/// JSON API の型定義
+///
+/// wasm-bindgen が生成する `.d.ts` に追記される。
+/// 各メソッドは JSON 文字列を返すため、利用側で `JSON.parse()` した結果に
+/// これらの型を付けることで補完が効く。
+#[wasm_bindgen(typescript_custom_section)]
+const TS_TYPES: &'static str = r#"
+export type TrackKind = "audio" | "video" | "subtitle";
+export type Mp4FileKind = "mp4" | "fragmented-mp4";
+
+export interface RequiredInput {
+    position: number;
+    size: number | null;
+}
+
+export interface EditListEntry {
+    segment_duration: number;
+    media_time: number;
+    media_rate: number;
+}
+
+export interface EditList {
+    movie_timescale: number;
+    media_timescale: number;
+    entries: EditListEntry[];
+}
+
+export interface TrackInfo {
+    track_id: number;
+    kind: TrackKind;
+    duration: number;
+    timescale: number;
+    movie_timescale: number;
+    edit_list?: EditList;
+}
+
+export interface Subsample {
+    bytesOfClearData: number;
+    bytesOfProtectedData: number;
+}
+
+export interface EncryptionInfo {
+    iv: number[];
+    subsamples: Subsample[];
+    kid: number[] | null;
+    constantIv: number[] | null;
+}
+
+export interface SampleEntry {
+    kind: string;
+    [key: string]: unknown;
+}
+
+export interface Sample {
+    track_id: number;
+    sample_entry?: SampleEntry;
+    keyframe: boolean;
+    timestamp: number;
+    duration: number;
+    composition_time_offset: number | null;
+    data_offset: number;
+    data_size: number;
+    encryption_info?: EncryptionInfo;
+}
+
+export interface PsshBox {
+    version: number;
+    systemId: number[];
+    kids: number[][];
+    data: number[];
+}
+
+export interface StypBox {
+    majorBrand: string;
+    minorVersion: number;
+    compatibleBrands: string[];
+}
+
+export interface MuxSample {
+    track_kind: TrackKind;
+    timescale: number;
+    duration: number;
+    keyframe: boolean;
+    composition_time_offset?: number | null;
+    data_offset?: number;
+    data_size: number;
+    sample_entry?: SampleEntry | null;
+    encryption_info?: EncryptionInfo | null;
+}
+
+export interface TrackMuxOptions {
+    edit_list?: EditList;
+}
+
+export interface Mp4FileMuxerOptions {
+    reservedMoovBoxSize?: number;
+    creationTimestampSecs?: number;
+    video?: TrackMuxOptions;
+    audio?: TrackMuxOptions;
+    subtitle?: TrackMuxOptions;
+}
+
+export interface Fmp4SegmentMuxerOptions {
+    creationTimestampSecs?: number;
+    video?: TrackMuxOptions;
+    audio?: TrackMuxOptions;
+    subtitle?: TrackMuxOptions;
+    psshBoxes?: PsshBox[];
+    styp?: StypBox | null;
+    cmaf?: "cmfc" | null;
+}
+
+export interface WebCodecsSampleEntryConfig {
+    kind: "video" | "audio";
+    codec: string;
+    description?: number[] | null;
+    width?: number;
+    height?: number;
+    sampleRate?: number;
+    channelCount?: number;
+}
+"#;

@@ -14,7 +14,7 @@ Sans I/O 設計に基づく MP4 (ISO Base Media File Format) の mux/demux ラ�
 - **Sans I/O**: I/O を完全に分離した設計。ファイル読み書きは利用側の責務
 - **高レベル API**: `Mp4FileMuxer` / `Mp4FileDemuxer` / `Fmp4SegmentMuxer` / `Fmp4SegmentDemuxer` による mux/demux
 - **ボックス単位の API**: 全ボックスが `Encode` / `Decode` を実装し、直接エンコード/デコード可能 (例外: `SencBox` は IV サイズを `tenc` から受け取る必要があるため `Decode` が常に `Unsupported` を返し、`SencBox::decode_with_iv_size()` を使う)
-- **WebAssembly API**: `crates/wasm` で提供
+- **WebAssembly API**: `crates/wasm` で提供。npm パッケージは `crates/wasm/js` (`@shiguredo/mp4`)
 
 ## バージョン情報
 
@@ -298,7 +298,8 @@ faststart 形式になる (`FinalizedBoxes::is_faststart_enabled()` で判定)�
 - メディアセグメントの先頭に `styp` を書き出す場合は `SegmentMuxerOptions::styp` に `StypBox` を指定する。`styp` を指定しない場合の出力バイト列は変わらない。`sidx` を付ける場合も `styp` は `sidx` より前に置くため、`sidx.referenced_size` は `moof` と `mdat` の合計のままである
 - CMAF の構造ブランドとして出力する場合は `SegmentMuxerOptions::cmaf` に `CmafTrackFileBrand::Cmfc` を指定する。初期化セグメントの `ftyp` は `major_brand = cmfc`、メディアセグメントの `styp` は `major_brand = cmfs` になり、`ftyp` の互換 brand は映像コーデックブランドも含めた集合、`styp` の互換 brand はそれに `cmfs` を加えた集合になる。`styp` の互換 brand は各メディアセグメントの生成時点で観測済みのトラックから組み立てる
 - CMAF の構造ブランドは 1 ファイル 1 メディアトラックを前提とする。複数の `TrackKind` を観測した場合、1 つの `moof` に複数の `traf` を書く場合、初期化セグメントの `trak` が複数になる場合は `MuxError::EncodeError` を返す。`SegmentMuxerOptions::styp` とは同時に指定できない
-- wasm の JSON API では `cmaf` を指定できない。wasm が生成するセグメントは CMAF の構造ブランドにならず、`styp` も出力しない
+- wasm の JSON API でも `psshBoxes` / `styp` / `cmaf` を指定できる。`cmaf` に指定できる値は `"cmfc"` だけで、`styp` と `cmaf` は同時に指定できない
+- npm パッケージでは WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する `WebCodecsFmp4Muxer` を `@shiguredo/mp4/webcodecs` で提供する
 - サンプルエントリーが `Encv` / `Enca` のトラックでは `Sample.encryption_info` の有無と `tenc` の `default_is_protected` を一致させる。`default_is_protected = 1` のトラックでは全サンプルに `Some` が必要で、`iv` の長さは `tenc` の `default_per_sample_iv_size` と一致させる。選択的暗号化 (`default_is_protected = 0` のトラックに `Some`) は拒否する。`kid` / `constant_iv` の切り替えを許可する構成は `Sample` の `encryption_info` の説明を参照
 - 暗号化されたサンプルのある `traf` には `senc` / `saiz` / `saio` を書き出す。`saio` の offset は `moof` 先頭から `senc` 内の最初の SAI 先頭まで
 - `Sample.data_offset` は「ファイル全体の絶対位置」ではなく「今回のセグメントの `mdat` payload 領域の先頭からの相対位置」

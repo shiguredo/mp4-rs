@@ -10,6 +10,9 @@ repository = "https://github.com/shiguredo/mp4-rs"
 license = "Apache-2.0"
 categories = ["no-std"]
 
+# npm パッケージのソースは crates.io の配布物には含めない
+exclude = ["crates/wasm/js"]
+
 [workspace]
 members = [
   "crates/wasm",

@@ -128,6 +128,10 @@ WebAssembly を使ったサンプルを GitHub Pages に用意しています。
 - [MP4 Dump](https://shiguredo.github.io/mp4-rs/examples/dump/)
 - [MP4 Transcode](https://shiguredo.github.io/mp4-rs/examples/transcode/)
 
+### npm パッケージ
+
+`crates/wasm/js` に npm パッケージ `@shiguredo/mp4` の定義を用意しています。ESM のみで、Node.js 22.14 以上とブラウザーに対応します。WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する `WebCodecsFmp4Muxer` は `@shiguredo/mp4/webcodecs` で提供します。npm への公開はまだ行っていません。
+
 ## Agent Skills
 
 [Agent Skills](https://agentskills.io/) 形式のスキルを同梱しています。`gh skill install` コマンドで対応する AI エージェント (Claude Code, Cursor, GitHub Copilot, Gemini CLI 等) にインストールでき、エージェントがこのライブラリの API や規格準拠仕様を理解した上で支援できるようになります。

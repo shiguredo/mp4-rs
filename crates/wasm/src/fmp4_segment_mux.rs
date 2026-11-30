@@ -57,11 +57,9 @@ impl Fmp4SegmentMuxer {
 
     /// JSON のオプションからマルチプレクサを作成する
     ///
-    /// `new()` と異なり、ファイル作成時刻とトラックごとの編集リストを指定できる。
+    /// `new()` と異なり、ファイル作成時刻、トラックごとの編集リスト、
+    /// `psshBoxes`、`styp`、`cmaf` を指定できる。
     /// スキーマは `crates/wasm/README.md` に記載している。
-    ///
-    /// `SegmentMuxerOptions::cmaf` は wasm の JSON API では指定できない。
-    /// そのため wasm が生成するセグメントは CMAF の構造ブランドにならず、`styp` も出力しない。
     #[wasm_bindgen(js_name = withOptions)]
     pub fn with_options(
         #[wasm_bindgen(js_name = optionsJson)] options_json: &str,
@@ -72,9 +70,9 @@ impl Fmp4SegmentMuxer {
             video_track: parsed.video_track,
             audio_track: parsed.audio_track,
             subtitle_track: parsed.subtitle_track,
-            pssh_boxes: Vec::new(),
-            styp: None,
-            cmaf: None,
+            pssh_boxes: parsed.pssh_boxes,
+            styp: parsed.styp,
+            cmaf: parsed.cmaf,
         };
         Self::from_options(options)
     }
@@ -88,8 +86,8 @@ impl Fmp4SegmentMuxer {
 
     /// メディアセグメント全体 (`moof` と `mdat`) を返す
     ///
-    /// wasm では `styp` と `cmaf` を指定できないため、返り値に `styp` は含まれず、
-    /// CMAF の構造ブランドにもならない。
+    /// `withOptions()` で `styp` または `cmaf` を指定した場合は、
+    /// 返り値の先頭に `styp` が含まれる。
     ///
     /// `samplesJson` の出現順に並んだペイロードを muxer の要求順に並べ替え、
     /// メタデータの後ろに連結したものを返す。したがって返り値をそのまま書き込めば
@@ -232,7 +230,7 @@ fn arrange_payload(
                 continue;
             }
             mux_samples.push(Sample {
-                encryption_info: None,
+                encryption_info: sample.metadata.encryption_info.clone(),
                 track_kind: sample.metadata.track_kind,
                 sample_entry: sample.metadata.sample_entry.clone(),
                 keyframe: sample.metadata.keyframe,
@@ -267,6 +265,7 @@ mod tests {
                 duration: 3000,
                 keyframe: true,
                 composition_time_offset: None,
+                encryption_info: None,
             },
             data_size,
         }

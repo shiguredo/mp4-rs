@@ -96,6 +96,11 @@ impl Mp4FileMuxer {
         #[wasm_bindgen(js_name = optionsJson)] options_json: &str,
     ) -> Result<Mp4FileMuxer, JsError> {
         let parsed = crate::mux_options::parse(options_json)?;
+        if !parsed.pssh_boxes.is_empty() || parsed.styp.is_some() || parsed.cmaf.is_some() {
+            return Err(JsError::new(
+                "psshBoxes, styp, and cmaf are only supported by Fmp4SegmentMuxer",
+            ));
+        }
         let options = Mp4FileMuxerOptions {
             reserved_moov_box_size: parsed.reserved_moov_box_size.unwrap_or(0),
             creation_timestamp: parsed.creation_timestamp,
@@ -230,7 +235,7 @@ fn parse_json_mux_sample(text: &str) -> Result<Sample, nojson::JsonParseError> {
     let data_size = mux_sample::required_usize_member(value, "data_size")?;
 
     Ok(Sample {
-        encryption_info: None,
+        encryption_info: metadata.encryption_info,
         track_kind: metadata.track_kind,
         sample_entry: metadata.sample_entry,
         keyframe: metadata.keyframe,

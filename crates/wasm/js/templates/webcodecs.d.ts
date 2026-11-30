@@ -1,0 +1,122 @@
+import type { Fmp4SegmentMuxerOptions } from "./mp4_wasm.js";
+
+/**
+ * WebCodecs の `decoderConfig.description` に指定できる値。
+ */
+export type WebCodecsDescription = ArrayBuffer | ArrayBufferView | number[];
+
+/**
+ * WebCodecs の映像エンコーダー設定。
+ */
+export interface WebCodecsVideoTrackConfig {
+    /** WebCodecs の codec 文字列 (`avc1.42E01E` など)。 */
+    codec: string;
+    /** 映像の幅 (ピクセル)。 */
+    width: number;
+    /** 映像の高さ (ピクセル)。 */
+    height: number;
+    /** `VideoEncoder` の `output` が返す `decoderConfig.description`。 */
+    description?: WebCodecsDescription;
+}
+
+/**
+ * WebCodecs の音声エンコーダー設定。
+ */
+export interface WebCodecsAudioTrackConfig {
+    /** WebCodecs の codec 文字列 (`mp4a.40.2` など)。 */
+    codec: string;
+    /** サンプリング周波数 (Hz)。 */
+    sampleRate?: number;
+    /** チャンネル数。 */
+    channelCount?: number;
+    /** `AudioEncoder` の `output` が返す `decoderConfig.description`。 */
+    description?: WebCodecsDescription;
+}
+
+/**
+ * `WebCodecsFmp4Muxer` のオプション。
+ */
+export interface WebCodecsFmp4MuxerOptions {
+    /** セグメントの作成時刻 (UNIX エポックからの秒数)。 */
+    creationTimestampSecs?: number;
+    /** `Fmp4SegmentMuxer` にそのまま渡すオプション。 */
+    muxerOptions?: Omit<
+        Fmp4SegmentMuxerOptions,
+        "creationTimestampSecs" | "video" | "audio" | "subtitle"
+    >;
+    /** 映像トラックの設定。 */
+    video?: WebCodecsVideoTrackConfig;
+    /** 音声トラックの設定。 */
+    audio?: WebCodecsAudioTrackConfig;
+}
+
+/**
+ * `addVideoChunk()` のオプション。
+ */
+export interface WebCodecsVideoChunkOptions {
+    /** `EncodedVideoChunk.duration` が null の場合に使う duration (マイクロ秒)。 */
+    duration?: number;
+    /** PTS と DTS の差 (マイクロ秒)。省略時は timestamp とデコード順から計算する。 */
+    compositionTimeOffset?: number;
+    /** `VideoEncoder` の `output` が返す `decoderConfig`。description の遅延取得に使う。 */
+    decoderConfig?: Pick<VideoDecoderConfig, "description" | "codedWidth" | "codedHeight">;
+}
+
+/**
+ * `addAudioChunk()` のオプション。
+ */
+export interface WebCodecsAudioChunkOptions {
+    /** `EncodedAudioChunk.duration` が null の場合に使う duration (マイクロ秒)。 */
+    duration?: number;
+    /** `AudioEncoder` の `output` が返す `decoderConfig`。description の遅延取得に使う。 */
+    decoderConfig?: Pick<AudioDecoderConfig, "description">;
+}
+
+/**
+ * WebCodecs の EncodedVideoChunk / EncodedAudioChunk から fMP4 を生成する。
+ *
+ * ブラウザーではインスタンスを作る前に wasm の `init()` を完了させてください。
+ */
+export class WebCodecsFmp4Muxer {
+    /**
+     * @param options 映像または音声のトラック設定。
+     */
+    constructor(options: WebCodecsFmp4MuxerOptions);
+
+    /**
+     * `EncodedVideoChunk` を 1 つ追加する。
+     */
+    addVideoChunk(chunk: EncodedVideoChunk, options?: WebCodecsVideoChunkOptions): void;
+
+    /**
+     * `EncodedAudioChunk` を 1 つ追加する。
+     */
+    addAudioChunk(chunk: EncodedAudioChunk, options?: WebCodecsAudioChunkOptions): void;
+
+    /**
+     * 保留中のサンプルからメディアセグメントを生成する。
+     */
+    createMediaSegment(): Uint8Array;
+
+    /**
+     * 保留中のサンプルから `sidx` 付きメディアセグメントを生成する。
+     */
+    createMediaSegmentWithSidx(): Uint8Array;
+
+    /**
+     * 初期化セグメント (`ftyp` + `moov`) を返す。
+     *
+     * メディアセグメントを 1 つ以上生成した後に呼ぶ必要がある。
+     */
+    initSegment(): Uint8Array;
+
+    /**
+     * ランダムアクセス用の `mfra` ボックスを返す。
+     */
+    mfra(): Uint8Array;
+
+    /**
+     * wasm 側のメモリを解放する。
+     */
+    free(): void;
+}

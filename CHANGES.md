@@ -13,7 +13,6 @@
 
 - [CHANGE] `SegmentMuxerOptions` に `cmaf` フィールドを追加する
   - `..Default::default()` を使わずに構造体リテラルを構築している箇所は、`cmaf: None` の追加が必要になる
-  - wasm の JSON API では `cmaf` を指定できない
   - @voluntas
 - [ADD] CMAF の構造ブランド (`cmfc` / `cmfs`) と、CMAF 向けの `ftyp` / `styp` 出力に対応する
   - `Brand` に `CMFC` (`cmfc`) と `CMFS` (`cmfs`) を追加する
@@ -23,7 +22,6 @@
   - @voluntas
 - [CHANGE] `SegmentMuxerOptions` に `styp` フィールドを追加する
   - `..Default::default()` を使わずに構造体リテラルを構築している箇所は、`styp: None` の追加が必要になる
-  - wasm の JSON API では `styp` を指定できない
   - @voluntas
 - [ADD] fMP4 のメディアセグメントの `styp` (セグメント種別ボックス) に対応する
   - `StypBox` を追加する。`ftyp` と同じ `major_brand` / `minor_version` / `compatible_brands` を持ち、`Encode` / `Decode` / `BaseBox` を実装する
@@ -36,7 +34,21 @@
   - `MoovBox` に `pssh_boxes` を追加し、`Fmp4SegmentMuxer` の `SegmentMuxerOptions::pssh_boxes` で init segment に `pssh` を書き出せるようにする
   - `Fmp4SegmentDemuxer::pssh_boxes()` / `Fmp4FileDemuxer::pssh_boxes()` を追加する
   - `codec_string::from_sample_entry` が `Encv` / `Enca` でも元のコーデック文字列を返すようにする
-  - wasm の DRM サンプルエントリーの JSON 対応と `pssh` 指定は対象外
+  - @voluntas
+- [ADD] wasm の JSON API で fMP4 の `pssh` / `styp` / CMAF と CENC サンプルを扱えるようにする
+  - `Fmp4SegmentMuxer.withOptions()` に `psshBoxes` / `styp` / `cmaf` を追加する
+  - `Fmp4SegmentDemuxer` に `psshBoxes()` / `styp()` / `handleMediaSegmentWithFileOffset()` を追加する
+  - `Fmp4FileDemuxer` に `psshBoxes()` を追加する
+  - `Sample` の JSON に `encryption_info` を追加し、`encv` / `enca` の JSON 変換に対応する
+  - `.d.ts` に JSON API の型定義を追加する
+  - @voluntas
+- [ADD] WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する API を追加する
+  - `webCodecsSampleEntry()` が `decoderConfig.description` からサンプルエントリー JSON を構築する
+  - npm パッケージの `@shiguredo/mp4/webcodecs` に `WebCodecsFmp4Muxer` を追加する
+  - 映像は AVC / HEVC / AV1 / VP8 / VP9、音声は AAC-LC / Opus / FLAC に対応する
+- [ADD] `crates/wasm/js` に npm パッケージ `@shiguredo/mp4` の雛形を追加する
+  - ESM のみのパッケージとし、Node.js 22.14 以上では Node 用の同期初期化ラッパーにより `require()` も利用できる
+  - npm への公開は未実施
   - @voluntas
 - [CHANGE] `MoovBox` に `pssh_boxes` フィールドを追加する
   - 構造体リテラルで `MoovBox` を構築している箇所は `pssh_boxes: Vec::new()` の追加が必要になる
@@ -283,7 +295,6 @@
   - `Fmp4SegmentMuxer` は、per-sample IV かつ `tenc` にパターン値を持たないトラックと `cbcs` の constant IV トラックだけで KID の切り替えを受け付ける。constant IV は `cbcs` の constant IV トラックだけで受け付ける
   - `Fmp4SegmentDemuxer` / `Fmp4FileDemuxer` が `seig` サンプルグループからサンプルごとの実効 KID と実効 constant IV を解決し、`SampleEncryptionInfo::kid` / `SampleEncryptionInfo::constant_iv` として返す。`cbcs` 以外のスキームで `seig` の constant IV を持つ入力と、`seig` のパターン値が `tenc` と異なる入力は対象外として拒否する
   - `SencBox` は IV サイズを `tenc` から受け取る `SencBox::decode_with_iv_size()` でデコードする
-  - wasm の暗号化情報の JSON 対応は対象外
   - @voluntas
 
 ### misc

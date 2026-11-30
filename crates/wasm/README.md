@@ -10,11 +10,11 @@ JavaScript / TypeScript から直接呼び出すことができます。
 
 - 生ポインタの受け渡しは行わず、文字列・バイト列・ハンドル型だけを境界に出す
 - メモリの確保と解放は wasm-bindgen が管理する
-- `.d.ts` は wasm-bindgen が生成するため、手書きの型定義は持たない
+- `.d.ts` は wasm-bindgen が生成する。JSON API の型は `typescript_custom_section` で補い、npm パッケージでは Node 用エントリーの型を再エクスポートする
 
 トラック情報・サンプル情報・サンプルエントリーは JSON 文字列として受け渡します。バイナリデータ（SPS / PPS / NALU 等）は数値配列として表現します。
 
-## クラス一覧
+## クラス / 関数一覧
 
 | クラス | 用途 |
 |---|---|
@@ -25,6 +25,11 @@ JavaScript / TypeScript から直接呼び出すことができます。
 | `Fmp4FileDemuxer` | fMP4 ファイル全体のデマルチプレックス |
 | `Mp4FileKindDetector` | MP4 / fMP4 ファイルの種別判定 |
 | `version()` | ライブラリのバージョン |
+| `webCodecsSampleEntry()` | WebCodecs 連携用の低レベル API。`@shiguredo/mp4/webcodecs` の内部で使う |
+
+`webCodecsSampleEntry()` は WebCodecs 専用の低レベル関数です。通常は npm パッケージの `@shiguredo/mp4/webcodecs` が提供する `WebCodecsFmp4Muxer` を使ってください。
+
+`crates/wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。npm 利用者向けの説明は `crates/wasm/js/README.md` を参照してください。
 
 ## ビルド方法
 
@@ -83,7 +88,22 @@ CI ではリリース物と同じく `wasm-opt` を適用した後にテスト�
 
 ### サイズ
 
-`wasm-opt -Oz --strip-debug` 適用後の `.wasm` は約 508 KiB、gzip 後は約 192 KiB です（binaryen 133 で計測）。これに加えて Node.js 向けの `.js` が約 25 KB、`.d.ts` が約 8 KB になります。
+`wasm-opt -Oz --strip-debug` 適用後の `.wasm` は約 679 KiB、gzip 後は約 259 KiB です（binaryen 125 / 133 で計測）。これに加えて Node.js 向けの `.js` が約 36 KB、ブラウザー向けの `.js` が約 39 KB、`.d.ts` が約 12〜21 KB になります。
+
+### npm パッケージ
+
+`crates/wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。
+
+```bash
+cd crates/wasm/js
+vp install
+vp run build
+vp test run
+```
+
+`vp run build` は `crates/wasm/pkg/web/` の生成物を `dist/` に配置します。先に `cargo build`、`wasm-bindgen --target web`、`wasm-opt` を実行してください。npm への公開はまだ行っていません。
+
+WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する高レベル API は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` です。詳細は `crates/wasm/js/README.md` を参照してください。
 
 ## 使い方
 
@@ -241,11 +261,15 @@ fMP4 の初期化セグメントとメディアセグメントを生成します
 | メソッド | 説明 |
 |---|---|
 | `constructor(creationTimestampSecs: number)` | マルチプレクサを作成する。u64 の範囲を超える値は例外 |
-| `static withOptions(optionsJson: string)` | オプション JSON からマルチプレクサを作成する。`creationTimestampSecs` とトラックごとの `edit_list` を指定できる。不正な JSON や上限超過は例外 |
+| `static withOptions(optionsJson: string)` | オプション JSON からマルチプレクサを作成する。`creationTimestampSecs`、トラックごとの `edit_list`、`psshBoxes`、`styp`、`cmaf` を指定できる。不正な JSON や上限超過は例外 |
 | `createMediaSegment(samplesJson: string, sampleData: Uint8Array \| number[]): Uint8Array` | メディアセグメント全体を返す |
 | `createMediaSegmentWithSidx(samplesJson: string, sampleData: Uint8Array \| number[]): Uint8Array` | `sidx` 付きのメディアセグメント全体を返す |
 | `initSegment(): Uint8Array` | 初期化セグメントを返す。メディアセグメントを 1 つ以上生成した後に呼ぶ |
 | `mfra(): Uint8Array` | ランダムアクセス用の `mfra` ボックスを返す |
+
+`styp` を指定すると、`createMediaSegment()` / `createMediaSegmentWithSidx()` の返り値の先頭に `styp` が付きます。`cmaf` に `"cmfc"` を指定すると、初期化セグメントの `ftyp` が `cmfc`、メディアセグメントの `styp` が `cmfs` になります。`styp` と `cmaf` は同時に指定できません。
+
+`psshBoxes` を指定すると、初期化セグメントの `moov` に `pssh` ボックスが書き込まれます。
 
 以下の例は説明のための擬似コードです。`samplesJson` と `sampleData` は、デマルチプレックス結果などから用意してください。
 
@@ -262,6 +286,27 @@ const init = muxer.initSegment();
 muxer.free();
 ```
 
+### `webCodecsSampleEntry()`
+
+WebCodecs の `VideoEncoder` / `AudioEncoder` が返す `decoderConfig.description` から、`Fmp4SegmentMuxer` に渡せるサンプルエントリー JSON を生成する低レベル API です。通常は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` を使ってください。
+
+```js
+const sampleEntry = JSON.parse(webCodecsSampleEntry(JSON.stringify({
+  kind: "video",
+  codec: "avc1.42E01E",
+  width: 1280,
+  height: 720,
+  description: Array.from(decoderConfig.description),
+})));
+```
+
+対応する codec は次のとおりです。
+
+- 映像: `avc1` / `avc3`、`hev1` / `hvc1`、`av01`、`vp8`、`vp09`
+- 音声: `mp4a` (AAC-LC)、`opus` (OpusHead)、`flac` (`fLaC` + STREAMINFO)
+
+`description` はコーデック設定のバイト列（`avcC` / `hvcC` / `av1C` / `vpcC` / AAC の AudioSpecificConfig / OpusHead / FLAC の `fLaC` + STREAMINFO）です。`vp8` と `opus` は省略できます。`flac` は必須です。`vp09` は `description` がない場合、`vp09.PP.LL.DD` の codec 文字列から `vpcC` の既定値を組み立てます。
+
 ### `Fmp4SegmentDemuxer`
 
 fMP4 の初期化セグメントとメディアセグメントを読み取ります。
@@ -272,6 +317,9 @@ fMP4 の初期化セグメントとメディアセグメントを読み取りま
 | `handleInitSegment(data: Uint8Array \| number[])` | 初期化セグメントを読み込む |
 | `tracks(): string` | トラック情報を JSON の配列で返す |
 | `handleMediaSegment(data: Uint8Array \| number[]): string` | メディアセグメントを読み込み、サンプル情報を JSON の配列で返す |
+| `handleMediaSegmentWithFileOffset(data: Uint8Array \| number[], fileOffset: number): string` | ファイル全体を読むデマルチプレクサ向けに、`data` の先頭がファイル先頭から何バイト目かを指定して読む |
+| `psshBoxes(): string` | 初期化セグメントに含まれる `pssh` ボックス群を JSON の配列で返す。処理前は空配列 |
+| `styp(): string \| undefined` | 直前の成功したメディアセグメントの先頭の `styp` を JSON で返す。ない場合は `undefined` |
 
 ### `Fmp4FileDemuxer`
 
@@ -284,6 +332,7 @@ fMP4 ファイル全体（`styp` / `moof` / `mdat` が並んだファイル）�
 | `handleInput(position: number, data: Uint8Array \| number[])` | 入力データを供給する。`position` が負値や小数の場合と、入力が不正な場合は例外 |
 | `tracks(): string` | トラック情報を JSON の配列で返す |
 | `nextSample(): string \| undefined` | 次のサンプルを JSON で返す。終端では `undefined` |
+| `psshBoxes(): string` | 初期化セグメントに含まれる `pssh` ボックス群を JSON の配列で返す。処理前は空配列 |
 
 `requiredInput()` が `undefined` を返す間は `nextSample()` でサンプルを取り出せます。`nextSample()` が `undefined` を返し、かつ `requiredInput()` も `undefined` なら終端です。入力が必要な間は `requiredInput()` が `{"position": .., "size": ..}` を返すので、その範囲を `handleInput()` に渡してください。
 
@@ -313,6 +362,8 @@ wasm-bindgen が生成したクラスは `free()` で明示的に解放するか
 ### TypeScript の設定
 
 生成される `.d.ts` は `Symbol.dispose` を含むため、TypeScript の `lib` に `ESNext.Disposable` を追加してください。
+
+`.d.ts` には JSON API の型 (`TrackInfo` / `Sample` / `PsshBox` / `StypBox` / `EncryptionInfo` など) も含まれます。各メソッドは JSON 文字列を返すため、`JSON.parse()` の結果にこれらの型を付けて利用してください。
 
 ## JSON スキーマ
 
@@ -392,6 +443,20 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
 {
   "reservedMoovBoxSize": 0,
   "creationTimestampSecs": 0,
+  "psshBoxes": [
+    {
+      "version": 0,
+      "systemId": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+      "kids": [],
+      "data": [1, 2, 3]
+    }
+  ],
+  "styp": {
+    "majorBrand": "cmfs",
+    "minorVersion": 0,
+    "compatibleBrands": ["cmfs", "iso6"]
+  },
+  "cmaf": null,
   "video": {
     "edit_list": {
       "movie_timescale": 1000,
@@ -412,8 +477,37 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
 
 - `reservedMoovBoxSize` は `Mp4FileMuxer` のみで使います
 - `creationTimestampSecs` は両方で使います
+- `psshBoxes` / `styp` / `cmaf` は `Fmp4SegmentMuxer` のみで使います。`Mp4FileMuxer` に指定すると例外になります
+- `styp` と `cmaf` は同時に指定できません。`cmaf` に指定できる値は `"cmfc"` だけです
 - `video` / `audio` / `subtitle` の `edit_list` の形式は `tracks()` が返すものと同じです。`media_timescale` は mux するトラックの `timescale` と一致させる必要があり、一致しない場合は例外になります
 - JSON の深さは 128、長さは 8 MiB が上限です
+
+### `pssh` / `styp`
+
+`psshBoxes()` は次の形式の配列を返します。`styp()` は `styp` がある場合だけ次の形式のオブジェクトを返します。
+
+```json
+[
+  {
+    "version": 0,
+    "systemId": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+    "kids": [],
+    "data": [1, 2, 3]
+  }
+]
+```
+
+```json
+{
+  "majorBrand": "cmfs",
+  "minorVersion": 0,
+  "compatibleBrands": ["cmfs", "iso6"]
+}
+```
+
+- `systemId` と `kids` の各要素は 16 バイトの数値配列です
+- `version` は 0 または 1 です。version 0 では `kids` は空でなければなりません
+- `majorBrand` / `compatibleBrands` は 4 文字の文字列です
 
 ### サンプル情報
 
@@ -428,7 +522,13 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
   "duration": 512,
   "composition_time_offset": null,
   "data_offset": 48,
-  "data_size": 796
+  "data_size": 796,
+  "encryption_info": {
+    "iv": [1, 2, 3, 4, 5, 6, 7, 8],
+    "subsamples": [{ "bytesOfClearData": 16, "bytesOfProtectedData": 780 }],
+    "kid": null,
+    "constantIv": null
+  }
 }
 ```
 
@@ -436,6 +536,7 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
 - `seek()` の直後と、2 個目以降のメディアセグメントの先頭では、同じトラックの直前のサンプルを返していないため `sample_entry` が省略されることがあります。ファイル先頭のサンプルや sample entry が変わるサンプルでは含まれます。その位置から mux を開始する場合は、それまでに受け取った `sample_entry` を保持して渡してください
 - `composition_time_offset` は `null` か整数です。`null` は `ctts` / `trun` にコンポジション時間オフセットが存在しないことを意味します
 - `data_offset` は file demuxer ではファイル先頭からの絶対位置、segment demuxer では渡したメディアセグメント先頭からの相対位置です
+- `encryption_info` は CENC で保護されたサンプルだけに含まれます。`kid` / `constantIv` が `null` の場合は `tenc` の既定値を使うことを表します
 
 ### マルチプレックス用サンプル
 
@@ -450,13 +551,21 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
   "composition_time_offset": null,
   "data_offset": 0,
   "data_size": 12345,
-  "sample_entry": { "kind": "avc1", "width": 1920, "height": 1080, "..." : "..." }
+  "sample_entry": { "kind": "avc1", "width": 1920, "height": 1080, "..." : "..." },
+  "encryption_info": {
+    "iv": [1, 2, 3, 4, 5, 6, 7, 8],
+    "subsamples": [],
+    "kid": null,
+    "constantIv": null
+  }
 }
 ```
 
 - `sample_entry` は各トラックの最初のサンプルでは必須です。以降は省略可能で、省略した場合は同じトラックの直前のサンプルと同じ値が使われます
 - `composition_time_offset` は省略するか `null` を指定すると、コンポジション時間オフセットなしとして扱われます。値は i32 の最小値から u32 の最大値まで指定できます
 - 同じトラック内で負値と i32 の最大値を超える値を混在させることはできません。混在させると例外になります
+- `encryption_info` は CENC で保護されたサンプルの場合だけ指定します。`tenc` の `default_is_protected` と整合しない場合は例外になります
+- `Mp4FileMuxer` は暗号化サンプルに対応していません。CENC を扱う場合は `Fmp4SegmentMuxer` を使用してください
 
 ### fMP4 メディアセグメント用サンプル
 
@@ -471,7 +580,13 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
     "keyframe": true,
     "composition_time_offset": null,
     "data_size": 1024,
-    "sample_entry": { "kind": "avc1", "width": 1920, "height": 1080, "..." : "..." }
+    "sample_entry": { "kind": "avc1", "width": 1920, "height": 1080, "..." : "..." },
+    "encryption_info": {
+      "iv": [1, 2, 3, 4, 5, 6, 7, 8],
+      "subsamples": [],
+      "kid": null,
+      "constantIv": null
+    }
   }
 ]
 ```
@@ -693,6 +808,43 @@ ES 記述子の `esId` / `streamPriority` / `dependsOnEsId` / `urlString` / `ocr
   "ftab": [{ "font_id": 1, "font_name": [65, 114, 105, 97, 108] }]
 }
 ```
+
+#### ENCV / ENCA (CENC)
+
+CENC で保護された映像・音声のサンプルエントリーです。`sinf` は必須で、`schm` / `schi` / `tenc` は Core の `EncvBox` / `EncaBox` の書き込み時に検証されます。
+
+```json
+{
+  "kind": "encv",
+  "width": 1920,
+  "height": 1080,
+  "sinf": {
+    "originalFormat": "avc1",
+    "schm": {
+      "schemeType": "cenc",
+      "schemeVersion": 65536,
+      "schemeUri": null
+    },
+    "schi": {
+      "tenc": {
+        "defaultIsProtected": 1,
+        "defaultPerSampleIvSize": 8,
+        "defaultKid": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "defaultConstantIv": null,
+        "defaultCryptByteBlock": null,
+        "defaultSkipByteBlock": null
+      },
+      "unknownBoxes": []
+    },
+    "unknownBoxes": []
+  },
+  "unknownBoxes": [
+    { "type": "avcC", "data": [1, 100, 0, 30, 255, 225, 0, 4, 103, 66, 0, 30, 1, 0, 4, 104, 206, 60, 0] }
+  ]
+}
+```
+
+`enca` は `kind` を `"enca"` にし、映像共通フィールドの代わりに `channelCount` / `sampleRate` / `sampleSize` を指定します。`originalFormat` には保護前の 4CC（`avc1` / `mp4a` など）を指定します。`unknownBoxes` にはコーデック設定ボックス（`avcC` / `hvcC` / `esds` など）を入れます。
 
 ## Examples
 

@@ -1,0 +1,73 @@
+{
+  "name": "@shiguredo/mp4",
+  "version": "2026.6.0-canary.3",
+  "description": "MP4 library for JavaScript and TypeScript",
+  "homepage": "https://github.com/shiguredo/mp4-rs",
+  "bugs": "https://github.com/shiguredo/mp4-rs/issues",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shiguredo/mp4-rs.git"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": [
+    "./dist/node.js"
+  ],
+  "main": "./dist/node.js",
+  "module": "./dist/mp4_wasm.js",
+  "types": "./dist/node.d.ts",
+  "exports": {
+    ".": {
+      "node": {
+        "types": "./dist/node.d.ts",
+        "default": "./dist/node.js"
+      },
+      "browser": {
+        "types": "./dist/mp4_wasm.d.ts",
+        "default": "./dist/mp4_wasm.js"
+      },
+      "default": {
+        "types": "./dist/mp4_wasm.d.ts",
+        "default": "./dist/mp4_wasm.js"
+      }
+    },
+    "./webcodecs": {
+      "types": "./dist/webcodecs.d.ts",
+      "default": "./dist/webcodecs.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "sync-version": "node scripts/sync-version.mjs",
+    "check": "vp check",
+    "format": "vp fmt",
+    "typecheck": "vp exec tsc --noEmit",
+    "test": "vp test run",
+    "test:node": "vp test run --project node",
+    "test:browser": "vp test run --project browser",
+    "test:install": "node scripts/test-install.mjs",
+    "pack:check": "npm pack --dry-run --json",
+    "prepack": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "@vitest/browser-playwright": "5.1.1",
+    "playwright": "1.65.1",
+    "typescript": "7.0.2",
+    "vite-plus": "1.8.0",
+    "vitest": "5.1.1"
+  },
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "packageManager": "pnpm@11.28.5"
+}

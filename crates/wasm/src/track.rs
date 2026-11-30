@@ -81,6 +81,19 @@ fn media_rate_to_f64(value: shiguredo_mp4::FixedPointNumber<i16, i16>) -> f64 {
     f64::from(value.integer) + f64::from(value.fraction as u16) / 65536.0
 }
 
+/// デマルチプレックスしたサンプルの一覧を JSON の配列に変換する
+pub(crate) fn fmt_sample_array(samples: &[Sample<'_>]) -> String {
+    nojson::json(|f| {
+        f.array(|f| {
+            for sample in samples {
+                f.element(nojson::json(|f| fmt_sample(f, sample)))?;
+            }
+            Ok(())
+        })
+    })
+    .to_string()
+}
+
 /// デマルチプレックスしたサンプルを JSON に変換する
 pub(crate) fn fmt_sample(
     f: &mut nojson::JsonFormatter<'_, '_>,
@@ -102,6 +115,12 @@ pub(crate) fn fmt_sample(
         f.member("composition_time_offset", sample.composition_time_offset)?;
         f.member("data_offset", sample.data_offset)?;
         f.member("data_size", sample.data_size)?;
+        if let Some(encryption_info) = &sample.encryption_info {
+            f.member(
+                "encryption_info",
+                nojson::json(|f| crate::cenc::fmt_sample_encryption_info(f, encryption_info)),
+            )?;
+        }
         Ok(())
     })
 }

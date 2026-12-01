@@ -56,19 +56,25 @@ panic は起きないはずであり、起きた場合は本 crate のバグで�
 `Mp4FileDemuxer` / `Fmp4FileDemuxer` / `Mp4FileKindDetector` の `required_input()` が返す `RequiredInput::size` は、入力のボックスヘッダーに書かれた宣言サイズに由来する。宣言サイズは入力の作成者が決められるため、最大で `usize::MAX` まで返り得る。
 
 ```rust
+# let required = shiguredo_mp4::demux::RequiredInput { position: 0, size: Some(16) };
 // これをやると宣言サイズ分のメモリの確保を試みる
 let buf = vec![0u8; required.size.unwrap()];
+# let _ = buf;
 ```
 
 そのため、`size` はヒントとして扱い、実際に読める量に丸める必要がある。
 
 ```rust
+# let required = shiguredo_mp4::demux::RequiredInput { position: 0, size: Some(16) };
+# let file: &[u8] = &[];
+# let start = 0usize;
 let end = required
     .size
     .map(|size| start.saturating_add(size))
     .unwrap_or(file.len())
     .min(file.len());
 let data = file.get(start..end).unwrap_or(&[]);
+# let _ = data;
 ```
 
 `size` が `None` の場合は「ファイル末尾まで」を意味する。

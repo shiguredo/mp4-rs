@@ -13,3 +13,7 @@ pub mod hybrid_mp4 {}
 /// 字幕トラックの取り扱いについての補足ドキュメント
 #[doc = include_str!("../docs/subtitle.md")]
 pub mod subtitle {}
+
+/// 不正な入力に対する振る舞いについての補足ドキュメント
+#[doc = include_str!("../docs/robustness.md")]
+pub mod robustness {}

@@ -331,6 +331,9 @@
   - パニック安全性は fuzzing の役割であり、削除した PBT が扱う型にはそれぞれ fuzz ターゲットがある
   - `fuzz_basic_types` で、ボックスが使う `FixedPointNumber` の型の組み合わせをすべて decode / encode する
   - @voluntas
+- [FIX] `canary.py` が npm パッケージのバージョンを更新しないのを修正する
+  - `canary.py` でバージョンを上げるときに `crates/wasm/js/package.json` の `version` も同じ値に更新し、コミットに含める
+  - @voluntas
 - [FIX] Release ワークフローが同一タグの重複実行で失敗するのを防ぐ
   - `concurrency` で重複実行をキャンセルし、リリース作成を冪等化する
   - アセットの `gh release upload` に `--clobber` を追加する

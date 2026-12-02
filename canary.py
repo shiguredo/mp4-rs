@@ -1,4 +1,5 @@
 import argparse
+import json
 import re
 import subprocess
 from typing import Optional
@@ -89,6 +90,29 @@ def update_version(file_path: str, dry_run: bool) -> Optional[str]:
     return new_version
 
 
+# crates/wasm/js/package.json の version を Cargo.toml と同じ値に更新する
+# sync-version.mjs と同じく 2 スペースインデントと末尾の改行で書き出す
+def update_package_json_version(
+    file_path: str, new_version: str, dry_run: bool
+) -> None:
+    with open(file_path, "r", encoding="utf-8") as f:
+        package_json: dict[str, object] = json.load(f)
+
+    if "version" not in package_json:
+        raise ValueError(f"Version not found in {file_path}")
+
+    package_json["version"] = new_version
+
+    if dry_run:
+        print(f"Dry-run: Would update version in {file_path} to {new_version}")
+        return
+
+    with open(file_path, "w", encoding="utf-8") as f:
+        f.write(json.dumps(package_json, ensure_ascii=False, indent=2) + "\n")
+
+    print(f"Version updated in {file_path} to {new_version}")
+
+
 # cargo update shiguredo_mp4 を実行
 # fuzz はルートの workspace から exclude されて独自の Cargo.lock を持つため、fuzz でも実行する
 def run_cargo_update(dry_run: bool) -> None:
@@ -104,13 +128,19 @@ def run_cargo_update(dry_run: bool) -> None:
 
 # git コミット、タグ、プッシュを実行
 def git_commit_version(new_version: str, dry_run: bool) -> None:
+    commit_paths: list[str] = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "fuzz/Cargo.lock",
+        "crates/wasm/js/package.json",
+    ]
+
     if dry_run:
-        print("Dry-run: Would run 'git add Cargo.toml Cargo.lock fuzz/Cargo.lock'")
+        joined_paths: str = " ".join(commit_paths)
+        print(f"Dry-run: Would run 'git add {joined_paths}'")
         print(f"Dry-run: Would run '[canary] Bump version to {new_version}'")
     else:
-        subprocess.run(
-            ["git", "add", "Cargo.toml", "Cargo.lock", "fuzz/Cargo.lock"], check=True
-        )
+        subprocess.run(["git", "add", *commit_paths], check=True)
         subprocess.run(
             ["git", "commit", "-m", f"[canary] Bump version to {new_version}"],
             check=True,
@@ -143,12 +173,16 @@ def main() -> None:
     args = parser.parse_args()
 
     cargo_toml_path: str = "Cargo.toml"
+    package_json_path: str = "crates/wasm/js/package.json"
 
     # バージョン更新
     new_version: Optional[str] = update_version(cargo_toml_path, args.dry_run)
 
     if not new_version:
         return  # ユーザーが確認をキャンセルした場合、処理を中断
+
+    # npm パッケージのバージョンも Cargo.toml に合わせる
+    update_package_json_version(package_json_path, new_version, args.dry_run)
 
     # cargo update shiguredo_mp4 を実行
     run_cargo_update(args.dry_run)

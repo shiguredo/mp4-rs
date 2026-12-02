@@ -1,7 +1,14 @@
 [package]
 name = "wasm"
-version = "0.1.0"
+# 公開しない内部クレートなので 0.0.0 とする
+version = "0.0.0"
 edition = "2024"
+rust-version = "1.95"
+description = "WebAssembly bindings for shiguredo_mp4"
+readme = "README.md"
+homepage = "https://github.com/shiguredo/mp4-rs"
+repository = "https://github.com/shiguredo/mp4-rs"
+license = "Apache-2.0"
 publish = false
 
 [lib]

@@ -14,6 +14,18 @@ JavaScript / TypeScript から直接呼び出すことができます。
 
 トラック情報・サンプル情報・サンプルエントリーは JSON 文字列として受け渡します。バイナリデータ（SPS / PPS / NALU 等）は数値配列として表現します。
 
+## ディレクトリ構成
+
+| パス | 用途 |
+|---|---|
+| `src/` | wasm-bindgen のバインディング実装 |
+| `build.rs` | ルートの `Cargo.toml` からバージョンを埋め込むビルドスクリプト |
+| `js/` | npm パッケージ `@shiguredo/mp4` |
+| `pkg/` | wasm-bindgen の生成物（Git 管理外） |
+| `tests/` | Node.js から wasm を直接呼ぶ統合テスト |
+| `examples/` | Node.js 向けの最小サンプル |
+| `scripts/build-wasm.sh` | wasm のビルド、バインディング生成、最適化 |
+
 ## クラス / 関数一覧
 
 | クラス | 用途 |
@@ -31,9 +43,13 @@ JavaScript / TypeScript から直接呼び出すことができます。
 
 `crates/wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。npm 利用者向けの説明は `crates/wasm/js/README.md` を参照してください。
 
+`crates/wasm` は公開しない内部クレートのため、Cargo パッケージのバージョンは `0.0.0` です。npm パッケージのバージョンは mp4-rs 本体のリリースバージョンに合わせ、`crates/wasm/js` で `vp run sync-version` を実行して同期します。
+
 ## ビルド方法
 
 ```bash
+# リポジトリルートで実行する
+
 # WebAssembly ターゲットをインストール（初回のみ）
 rustup target add wasm32-unknown-unknown
 
@@ -41,26 +57,22 @@ rustup target add wasm32-unknown-unknown
 # バージョンは Cargo.lock に固定された wasm-bindgen クレートと完全に一致させる必要がある
 cargo install wasm-bindgen-cli --version 0.2.130
 
-# WebAssembly をビルド
-cargo build -p wasm --target wasm32-unknown-unknown --profile release-wasm
+# wasm-opt (binaryen) を導入する
+# CI と Release では binaryen の version_125 を使用している
+# Linux x86_64 の例。ほかの環境では binaryen のリリースから version_125 の
+# アーカイブを取得し、付属の .sha256 で検証して wasm-opt を PATH の通った場所に置く
+curl -L -o /tmp/binaryen.tar.gz https://github.com/WebAssembly/binaryen/releases/download/version_125/binaryen-version_125-x86_64-linux.tar.gz
+echo "7c3bc16599c8274a04d34a504fe4be2047884f900e0e2da2f6fb9cd667183be4  /tmp/binaryen.tar.gz" | sha256sum -c -
+tar xzf /tmp/binaryen.tar.gz -C /tmp
+# このシェルでのみ PATH に追加する。シェルを開き直した場合は再実行する
+export PATH="/tmp/binaryen-version_125/bin:$PATH"
 
-# Node.js 向けのバインディングを生成
-wasm-bindgen --target nodejs \
-  --out-dir crates/wasm/pkg/node \
-  target/wasm32-unknown-unknown/release-wasm/mp4_wasm.wasm
+# Node.js / ブラウザー向けの生成と wasm-opt の最適化をまとめて実行
+crates/wasm/scripts/build-wasm.sh all
 
-# ブラウザ向けのバインディングを生成
-wasm-bindgen --target web \
-  --out-dir crates/wasm/pkg/web \
-  target/wasm32-unknown-unknown/release-wasm/mp4_wasm.wasm
-
-# サイズを最適化する（生成した .wasm に対して行う）
-# --enable-bulk-memory は core のビルドが bulk memory 命令を使うため必要
-for target in node web; do
-  wasm-opt -Oz --strip-debug --enable-bulk-memory \
-    -o "crates/wasm/pkg/$target/mp4_wasm_bg.wasm" \
-    "crates/wasm/pkg/$target/mp4_wasm_bg.wasm"
-done
+# 片方だけ生成する場合
+crates/wasm/scripts/build-wasm.sh node
+crates/wasm/scripts/build-wasm.sh web
 ```
 
 生成したバインディングは次のコマンドでテストできます。
@@ -69,7 +81,7 @@ done
 # Node.js 向け（node ターゲットの生成後）
 node --test crates/wasm/tests/wasm_api.test.mjs
 
-# ブラウザ向け（web ターゲットの生成後。Node.js 上で initSync() して確認する）
+# ブラウザー向け（web ターゲットの生成後。Node.js 上で initSync() して確認する）
 node --test crates/wasm/tests/wasm_web.test.mjs
 ```
 
@@ -88,7 +100,7 @@ CI ではリリース物と同じく `wasm-opt` を適用した後にテスト�
 
 ### サイズ
 
-`wasm-opt -Oz --strip-debug` 適用後の `.wasm` は約 679 KiB、gzip 後は約 259 KiB です（binaryen 125 / 133 で計測）。これに加えて Node.js 向けの `.js` が約 36 KB、ブラウザー向けの `.js` が約 39 KB、`.d.ts` が約 12〜21 KB になります。
+`wasm-opt -Oz --strip-debug` 適用後の `.wasm` は約 679 KiB、gzip 後は約 259 KiB です（binaryen version_125 / version_133 で計測）。これに加えて Node.js 向けの `.js` が約 36 KB、ブラウザー向けの `.js` が約 39 KB、`.d.ts` が約 12〜21 KB になります。
 
 ### npm パッケージ
 
@@ -101,7 +113,7 @@ vp run build
 vp test run
 ```
 
-`vp run build` は `crates/wasm/pkg/web/` の生成物を `dist/` に配置します。先に `cargo build`、`wasm-bindgen --target web`、`wasm-opt` を実行してください。npm への公開はまだ行っていません。
+`vp run build` は `crates/wasm/pkg/web/` の生成物を `dist/` に配置します。先にリポジトリルートで `crates/wasm/scripts/build-wasm.sh web` を実行してください。npm への公開はまだ行っていません。
 
 WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する高レベル API は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` です。詳細は `crates/wasm/js/README.md` を参照してください。
 
@@ -125,7 +137,7 @@ const {
 
 以降の例は、この import が済んでいる前提で書いています。
 
-### ブラウザ
+### ブラウザー
 
 ```js
 import init, { Mp4FileDemuxer } from './pkg/web/mp4_wasm.js';

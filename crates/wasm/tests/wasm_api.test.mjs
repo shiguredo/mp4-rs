@@ -7,9 +7,8 @@
  * # 実行方法
  *
  * ```bash
- * cargo build -p wasm --target wasm32-unknown-unknown --profile release-wasm
- * wasm-bindgen --target nodejs --out-dir crates/wasm/pkg/node \
- *   target/wasm32-unknown-unknown/release-wasm/mp4_wasm.wasm
+ * # リポジトリルートで実行する
+ * crates/wasm/scripts/build-wasm.sh node
  * node --test crates/wasm/tests/wasm_api.test.mjs
  * ```
  */

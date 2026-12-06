@@ -1,6 +1,8 @@
 //! MP4 のボックスのエンコードおよびデコードを行うためのライブラリ
 #![no_std]
 #![warn(missing_docs)]
+// MP4 データの処理を安全な Rust に限定する。
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

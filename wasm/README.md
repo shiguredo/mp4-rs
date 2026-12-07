@@ -20,7 +20,6 @@ JavaScript / TypeScript から直接呼び出すことができます。
 |---|---|
 | `src/` | wasm-bindgen のバインディング実装 |
 | `build.rs` | ルートの `Cargo.toml` からバージョンを埋め込むビルドスクリプト |
-| `js/` | npm パッケージ `@shiguredo/mp4` |
 | `pkg/` | wasm-bindgen の生成物（Git 管理外） |
 | `tests/` | Node.js から wasm を直接呼ぶ統合テスト |
 | `examples/` | Node.js 向けの最小サンプル |
@@ -41,9 +40,9 @@ JavaScript / TypeScript から直接呼び出すことができます。
 
 `webCodecsSampleEntry()` は WebCodecs 専用の低レベル関数です。通常は npm パッケージの `@shiguredo/mp4/webcodecs` が提供する `WebCodecsFmp4Muxer` を使ってください。
 
-`wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。npm 利用者向けの説明は [npm パッケージの README](js/README.md) を参照してください。
+ルート直下の `js/` が `pkg/web/` の生成物を使って npm パッケージ `@shiguredo/mp4` を組み立てます。npm パッケージの利用方法、ビルド、テストは [npm パッケージの README](../js/README.md) を参照してください。
 
-`wasm` は公開しない内部クレートのため、Cargo パッケージのバージョンは `0.0.0` です。npm パッケージのバージョンは mp4-rs 本体のリリースバージョンに合わせ、`wasm/js` で `vp run sync-version` を実行して同期します。
+`wasm` は公開しない内部クレートのため、Cargo パッケージのバージョンは `0.0.0` です。`version()` は mp4-rs 本体のリリースバージョンを返します。
 
 ## ビルド方法
 
@@ -101,21 +100,6 @@ CI ではリリース物と同じく `wasm-opt` を適用した後にテスト�
 ### サイズ
 
 `wasm-opt -Oz --strip-debug` 適用後の `.wasm` は約 679 KiB、gzip 後は約 259 KiB です（binaryen version_125 / version_133 で計測）。これに加えて Node.js 向けの `.js` が約 36 KB、ブラウザー向けの `.js` が約 39 KB、`.d.ts` が約 12〜21 KB になります。
-
-### npm パッケージ
-
-`wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。
-
-```bash
-cd wasm/js
-vp install
-vp run build
-vp test run
-```
-
-`vp run build` は `wasm/pkg/web/` の生成物を `dist/` に配置します。先にリポジトリルートで `wasm/scripts/build-wasm.sh web` を実行してください。npm への公開はまだ行っていません。
-
-WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する高レベル API は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` です。詳細は [npm パッケージの README](js/README.md) を参照してください。
 
 ## 使い方
 

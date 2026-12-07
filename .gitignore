@@ -4,10 +4,10 @@
 /wasm/pkg/
 
 # npm パッケージの生成物
-/wasm/js/node_modules/
-/wasm/js/dist/
-/wasm/js/coverage/
-/wasm/js/playwright-report/
-/wasm/js/.vitest/
-/wasm/js/test-results/
-/wasm/js/*.tgz
+/js/node_modules/
+/js/dist/
+/js/coverage/
+/js/playwright-report/
+/js/.vitest/
+/js/test-results/
+/js/*.tgz

@@ -2,12 +2,12 @@ import { defineConfig } from "vite-plus";
 
 export default defineConfig({
   fmt: {
-    ignorePatterns: ["dist/**", "node_modules/**", "templates/**"],
+    ignorePatterns: ["dist/**", "node_modules/**", "src/**"],
   },
   lint: {
-    // ビルド用の Node ESM スクリプトは型注釈を持たないため、type-aware lint の対象外にする。
-    // 実行は CI の `vp run build` / `vp run test:install` で検証する。
-    ignorePatterns: ["dist/**", "node_modules/**", "templates/**", "scripts/**"],
+    // 手書きのエントリーは生成物と同じ階層に配置したあとに import が解決する。
+    // 梱包後のエントリーとビルド用の Node ESM スクリプトは CI のテストで検証する。
+    ignorePatterns: ["dist/**", "node_modules/**", "src/**", "scripts/**"],
     options: {
       typeAware: true,
       typeCheck: true,

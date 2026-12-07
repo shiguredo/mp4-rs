@@ -2,7 +2,7 @@
 //!
 //! `Mp4FileMuxer` と `Fmp4SegmentMuxer` は同じサンプル JSON を受け取る
 //! （`Fmp4SegmentMuxer` は `data_offset` を使わない）ため、解釈をここに集約する。
-//! スキーマは `crates/wasm/README.md` に記載している。
+//! スキーマは `wasm/README.md` に記載している。
 use std::num::NonZeroU32;
 
 use shiguredo_mp4::{

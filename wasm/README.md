@@ -6,7 +6,7 @@ JavaScript / TypeScript から直接呼び出すことができます。
 
 ## アーキテクチャ
 
-`crates/wasm` は `shiguredo_mp4` クレートを `wasm32-unknown-unknown` ターゲット向けにビルドし、[wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen) で JavaScript / TypeScript 向けのバインディングを生成します。
+`wasm` は `shiguredo_mp4` クレートを `wasm32-unknown-unknown` ターゲット向けにビルドし、[wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen) で JavaScript / TypeScript 向けのバインディングを生成します。
 
 - 生ポインタの受け渡しは行わず、文字列・バイト列・ハンドル型だけを境界に出す
 - メモリの確保と解放は wasm-bindgen が管理する
@@ -41,9 +41,9 @@ JavaScript / TypeScript から直接呼び出すことができます。
 
 `webCodecsSampleEntry()` は WebCodecs 専用の低レベル関数です。通常は npm パッケージの `@shiguredo/mp4/webcodecs` が提供する `WebCodecsFmp4Muxer` を使ってください。
 
-`crates/wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。npm 利用者向けの説明は `crates/wasm/js/README.md` を参照してください。
+`wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。npm 利用者向けの説明は [npm パッケージの README](js/README.md) を参照してください。
 
-`crates/wasm` は公開しない内部クレートのため、Cargo パッケージのバージョンは `0.0.0` です。npm パッケージのバージョンは mp4-rs 本体のリリースバージョンに合わせ、`crates/wasm/js` で `vp run sync-version` を実行して同期します。
+`wasm` は公開しない内部クレートのため、Cargo パッケージのバージョンは `0.0.0` です。npm パッケージのバージョンは mp4-rs 本体のリリースバージョンに合わせ、`wasm/js` で `vp run sync-version` を実行して同期します。
 
 ## ビルド方法
 
@@ -68,21 +68,21 @@ tar xzf /tmp/binaryen.tar.gz -C /tmp
 export PATH="/tmp/binaryen-version_125/bin:$PATH"
 
 # Node.js / ブラウザー向けの生成と wasm-opt の最適化をまとめて実行
-crates/wasm/scripts/build-wasm.sh all
+wasm/scripts/build-wasm.sh all
 
 # 片方だけ生成する場合
-crates/wasm/scripts/build-wasm.sh node
-crates/wasm/scripts/build-wasm.sh web
+wasm/scripts/build-wasm.sh node
+wasm/scripts/build-wasm.sh web
 ```
 
 生成したバインディングは次のコマンドでテストできます。
 
 ```bash
 # Node.js 向け（node ターゲットの生成後）
-node --test crates/wasm/tests/wasm_api.test.mjs
+node --test wasm/tests/wasm_api.test.mjs
 
 # ブラウザー向け（web ターゲットの生成後。Node.js 上で initSync() して確認する）
-node --test crates/wasm/tests/wasm_web.test.mjs
+node --test wasm/tests/wasm_web.test.mjs
 ```
 
 CI ではリリース物と同じく `wasm-opt` を適用した後にテストしています。`wasm-opt` は [binaryen](https://github.com/WebAssembly/binaryen) の `version_125` を CI と Release で使用しています。手元のバージョンが異なると出力サイズも変わるため、リリース物を再現する場合は同じバージョンを使用してください。
@@ -104,18 +104,18 @@ CI ではリリース物と同じく `wasm-opt` を適用した後にテスト�
 
 ### npm パッケージ
 
-`crates/wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。
+`wasm/js/` に npm パッケージ `@shiguredo/mp4` の定義があります。
 
 ```bash
-cd crates/wasm/js
+cd wasm/js
 vp install
 vp run build
 vp test run
 ```
 
-`vp run build` は `crates/wasm/pkg/web/` の生成物を `dist/` に配置します。先にリポジトリルートで `crates/wasm/scripts/build-wasm.sh web` を実行してください。npm への公開はまだ行っていません。
+`vp run build` は `wasm/pkg/web/` の生成物を `dist/` に配置します。先にリポジトリルートで `wasm/scripts/build-wasm.sh web` を実行してください。npm への公開はまだ行っていません。
 
-WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する高レベル API は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` です。詳細は `crates/wasm/js/README.md` を参照してください。
+WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する高レベル API は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` です。詳細は [npm パッケージの README](js/README.md) を参照してください。
 
 ## 使い方
 
@@ -861,8 +861,8 @@ CENC で保護された映像・音声のサンプルエントリーです。`si
 ## Examples
 
 - デマルチプレックスの例:
-  - `node crates/wasm/examples/demux.js /path/to/input.mp4`
+  - `node wasm/examples/demux.js /path/to/input.mp4`
   - MP4 ファイルを読み込み、トラック情報とサンプルデータを抽出
 - マルチプレックスの例:
-  - `node crates/wasm/examples/mux.js /path/to/output.mp4`
+  - `node wasm/examples/mux.js /path/to/output.mp4`
   - Opus オーディオトラック（無音）を含む MP4 ファイルを作成

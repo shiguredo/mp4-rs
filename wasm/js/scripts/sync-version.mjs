@@ -5,7 +5,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const packageDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const repositoryRoot = resolve(packageDirectory, "../../..");
+const repositoryRoot = resolve(packageDirectory, "../..");
 
 function readCargoVersion(manifestPath) {
   const text = readFileSync(manifestPath, "utf8");

@@ -90,7 +90,7 @@ def update_version(file_path: str, dry_run: bool) -> Optional[str]:
     return new_version
 
 
-# crates/wasm/js/package.json の version を Cargo.toml と同じ値に更新する
+# npm パッケージの version を Cargo.toml と同じ値に更新する
 # sync-version.mjs と同じく 2 スペースインデントと末尾の改行で書き出す
 def update_package_json_version(
     file_path: str, new_version: str, dry_run: bool
@@ -132,7 +132,7 @@ def git_commit_version(new_version: str, dry_run: bool) -> None:
         "Cargo.toml",
         "Cargo.lock",
         "fuzz/Cargo.lock",
-        "crates/wasm/js/package.json",
+        "wasm/js/package.json",
     ]
 
     if dry_run:
@@ -173,7 +173,7 @@ def main() -> None:
     args = parser.parse_args()
 
     cargo_toml_path: str = "Cargo.toml"
-    package_json_path: str = "crates/wasm/js/package.json"
+    package_json_path: str = "wasm/js/package.json"
 
     # バージョン更新
     new_version: Optional[str] = update_version(cargo_toml_path, args.dry_run)

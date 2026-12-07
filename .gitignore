@@ -1,13 +1,13 @@
 /target
 
 # wasm-bindgen の生成物
-/crates/wasm/pkg/
+/wasm/pkg/
 
 # npm パッケージの生成物
-/crates/wasm/js/node_modules/
-/crates/wasm/js/dist/
-/crates/wasm/js/coverage/
-/crates/wasm/js/playwright-report/
-/crates/wasm/js/.vitest/
-/crates/wasm/js/test-results/
-/crates/wasm/js/*.tgz
+/wasm/js/node_modules/
+/wasm/js/dist/
+/wasm/js/coverage/
+/wasm/js/playwright-report/
+/wasm/js/.vitest/
+/wasm/js/test-results/
+/wasm/js/*.tgz

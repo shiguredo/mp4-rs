@@ -46,7 +46,7 @@
   - `webCodecsSampleEntry()` が `decoderConfig.description` からサンプルエントリー JSON を構築する
   - npm パッケージの `@shiguredo/mp4/webcodecs` に `WebCodecsFmp4Muxer` を追加する
   - 映像は AVC / HEVC / AV1 / VP8 / VP9、音声は AAC-LC / Opus / FLAC に対応する
-- [ADD] `crates/wasm/js` に npm パッケージ `@shiguredo/mp4` の雛形を追加する
+- [ADD] `wasm/js` に npm パッケージ `@shiguredo/mp4` の雛形を追加する
   - ESM のみのパッケージとし、Node.js 22.14 以上では Node 用の同期初期化ラッパーにより `require()` も利用できる
   - npm への公開は未実施
   - @voluntas
@@ -66,13 +66,13 @@
   - C ABI 関数 42 個と `#[repr(C)]` 型 23 個、`include/mp4.h`、C サンプルを削除する
   - CI の `build-c-api` ジョブと Windows の MSVC 検証、Release の 8 プラットフォーム向け C API ビルドを削除する
   - @voluntas
-- [CHANGE] `crates/wasm` を wasm-bindgen ベースの API に変更する
+- [CHANGE] Wasm クレートを wasm-bindgen ベースの API に変更する
   - 生ポインタと手書きの C ABI を廃止し、`Mp4FileDemuxer` / `Mp4FileMuxer` / `Mp4FileMuxerOutput` / `Fmp4SegmentMuxer` / `Fmp4SegmentDemuxer` / `Fmp4FileDemuxer` / `Mp4FileKindDetector` のクラスと `version()` 関数を公開する
   - wasm が公開していた C ABI 関数 56 個（`c-api` 由来の 42 個と wasm 固有の 14 個）をすべて削除する
     - 代表的なものは `mp4_alloc` / `mp4_free` / `mp4_vec_ptr` / `mp4_vec_len` / `mp4_vec_free` / `mp4_mux_sample_from_json` / `mp4_mux_sample_free` / `mp4_demux_sample_to_json` / `mp4_demux_track_info_to_json` / `mp4_library_version` / `mp4_estimate_maximum_moov_box_size`
     - `mp4_estimate_maximum_moov_box_size` の代替は用意しない。faststart 用の予約サイズは利用側で決める
     - `c-api` クレート自体の削除は別途行う
-  - `crates/wasm` が `c-api` クレートに依存しなくなり、`shiguredo_mp4` を直接使うようになる
+  - `c-api` クレートに依存しなくなり、`shiguredo_mp4` を直接使うようになる
   - ファイル位置とサイズは JavaScript の数値で受け渡す。`u64` を BigInt で扱う必要がなくなる
     - 負値・小数・`NaN` を渡した場合は例外になる
   - メソッド名は JavaScript の慣習に合わせて camelCase になる
@@ -299,8 +299,10 @@
 
 ### misc
 
+- [CHANGE] Wasm クレートをリポジトリルート直下の `wasm/` に移す
+  - @voluntas
 - [UPDATE] wasm のビルド手順とクレート情報を整備する
-  - `ci.yml` の `test-wasm` / `build-wasm` / `test-npm` と `release.yml` の `upload-wasm-assets` で重複していた wasm のビルド、wasm-bindgen の生成、wasm-opt の最適化を `crates/wasm/scripts/build-wasm.sh` に統一する
+  - `ci.yml` の `test-wasm` / `build-wasm` / `test-npm` と `release.yml` の `upload-wasm-assets` で重複していた wasm のビルド、wasm-bindgen の生成、wasm-opt の最適化を `wasm/scripts/build-wasm.sh` に統一する
   - `publish = false` の内部クレートのため、Cargo パッケージのバージョンを 0.0.0 にして `rust-version` / `description` / `readme` / `homepage` / `repository` / `license` を追加する
   - @voluntas
 - [UPDATE] CI の runner image を最新のものに切り替える
@@ -332,7 +334,7 @@
   - `fuzz_basic_types` で、ボックスが使う `FixedPointNumber` の型の組み合わせをすべて decode / encode する
   - @voluntas
 - [FIX] `canary.py` が npm パッケージのバージョンを更新しないのを修正する
-  - `canary.py` でバージョンを上げるときに `crates/wasm/js/package.json` の `version` も同じ値に更新し、コミットに含める
+  - `canary.py` でバージョンを上げるときに `wasm/js/package.json` の `version` も同じ値に更新し、コミットに含める
   - @voluntas
 - [FIX] Release ワークフローが同一タグの重複実行で失敗するのを防ぐ
   - `concurrency` で重複実行をキャンセルし、リリース作成を冪等化する

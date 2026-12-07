@@ -11,14 +11,14 @@ license = "Apache-2.0"
 categories = ["no-std"]
 
 # npm パッケージのソースは crates.io の配布物には含めない
-exclude = ["crates/wasm/js"]
+exclude = ["wasm/js"]
 
 [workspace]
 members = [
-  "crates/wasm",
   "examples/dump_wasm",
   "examples/transcode_wasm",
   "pbt",
+  "wasm",
 ]
 exclude = ["fuzz"]
 

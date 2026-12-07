@@ -18,7 +18,7 @@ use wasm_bindgen::prelude::*;
 /// これは `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` が使う低レベル API である。
 /// 通常は `WebCodecsFmp4Muxer` を使うこと。
 ///
-/// 入力 JSON の形式は `crates/wasm/README.md` に記載している。
+/// 入力 JSON の形式は `wasm/README.md` に記載している。
 /// `description` は `decoderConfig.description` のバイト列をそのまま指定する。
 #[wasm_bindgen(js_name = webCodecsSampleEntry)]
 pub fn web_codecs_sample_entry(config_json: &str) -> Result<String, JsError> {

@@ -2,7 +2,7 @@
 //!
 //! JavaScript 側に返す小さな構造体を JSON 文字列へ変換する。
 //! マルチプレクサへ渡すサンプル JSON の解釈は `crate::mux_sample` が担当する。
-//! スキーマは `crates/wasm/README.md` に記載している。
+//! スキーマは `wasm/README.md` に記載している。
 use shiguredo_mp4::{
     TrackKind,
     demux::{RequiredInput, Sample, TrackInfo},

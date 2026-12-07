@@ -1,7 +1,7 @@
 //! muxer の JSON オプション解析
 //!
 //! `Mp4FileMuxer.withOptions()` と `Fmp4SegmentMuxer.withOptions()` が共有する。
-//! スキーマは `crates/wasm/README.md` に記載している。
+//! スキーマは `wasm/README.md` に記載している。
 use std::num::NonZeroU32;
 use std::time::Duration;
 

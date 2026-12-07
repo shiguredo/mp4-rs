@@ -81,7 +81,7 @@ jobs:
           locked_version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = \"\(.*\)\"$/\1/p;}' Cargo.lock)
           if [ "$locked_version" != "0.2.130" ]; then
             echo "Cargo.lock has wasm-bindgen ${locked_version}, but this workflow installs 0.2.130" >&2
-            echo "Update ci.yml, release.yml and crates/wasm/README.md together" >&2
+            echo "Update ci.yml, release.yml and wasm/README.md together" >&2
             exit 1
           fi
           curl -L -o wasm-bindgen.tar.gz https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
@@ -97,11 +97,11 @@ jobs:
           sudo mv binaryen-version_125/bin/wasm-opt /usr/local/bin/
 
       - name: Build node bindings
-        run: crates/wasm/scripts/build-wasm.sh node
+        run: wasm/scripts/build-wasm.sh node
 
       - name: Run mux.js test
         run: |
-          node crates/wasm/examples/mux.js /tmp/test_output.mp4
+          node wasm/examples/mux.js /tmp/test_output.mp4
           if [ ! -f /tmp/test_output.mp4 ]; then
             echo "Error: mux.js did not create output file"
             exit 1
@@ -110,17 +110,17 @@ jobs:
 
       - name: Run demux.js test
         run: |
-          node crates/wasm/examples/demux.js /tmp/test_output.mp4
+          node wasm/examples/demux.js /tmp/test_output.mp4
           echo "demux.js completed successfully"
 
       - name: Run API tests
-        run: node --test crates/wasm/tests/wasm_api.test.mjs
+        run: node --test wasm/tests/wasm_api.test.mjs
 
       - name: Build web bindings
-        run: crates/wasm/scripts/build-wasm.sh web
+        run: wasm/scripts/build-wasm.sh web
 
       - name: Run web API tests
-        run: node --test crates/wasm/tests/wasm_web.test.mjs
+        run: node --test wasm/tests/wasm_web.test.mjs
 
   build-wasm:
     name: Build WebAssembly
@@ -144,7 +144,7 @@ jobs:
           locked_version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = \"\(.*\)\"$/\1/p;}' Cargo.lock)
           if [ "$locked_version" != "0.2.130" ]; then
             echo "Cargo.lock has wasm-bindgen ${locked_version}, but this workflow installs 0.2.130" >&2
-            echo "Update ci.yml, release.yml and crates/wasm/README.md together" >&2
+            echo "Update ci.yml, release.yml and wasm/README.md together" >&2
             exit 1
           fi
           curl -L -o wasm-bindgen.tar.gz https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
@@ -160,12 +160,12 @@ jobs:
           sudo mv binaryen-version_125/bin/wasm-opt /usr/local/bin/
 
       - name: Build bindings
-        run: crates/wasm/scripts/build-wasm.sh all
+        run: wasm/scripts/build-wasm.sh all
 
       - name: Prepare artifacts
         run: |
           mkdir -p artifacts
-          cp -r crates/wasm/pkg artifacts/
+          cp -r wasm/pkg artifacts/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -202,7 +202,7 @@ jobs:
           locked_version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = \"\(.*\)\"$/\1/p;}' Cargo.lock)
           if [ "$locked_version" != "0.2.130" ]; then
             echo "Cargo.lock has wasm-bindgen ${locked_version}, but this workflow installs 0.2.130" >&2
-            echo "Update ci.yml, release.yml and crates/wasm/README.md together" >&2
+            echo "Update ci.yml, release.yml and wasm/README.md together" >&2
             exit 1
           fi
           curl -L -o wasm-bindgen.tar.gz https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
@@ -218,45 +218,45 @@ jobs:
           sudo mv binaryen-version_125/bin/wasm-opt /usr/local/bin/
 
       - name: Build web bindings
-        run: crates/wasm/scripts/build-wasm.sh web
+        run: wasm/scripts/build-wasm.sh web
 
       - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: ${{ matrix.node }}
           cache: true
-          working-directory: crates/wasm/js
+          working-directory: wasm/js
 
       - name: Install npm dependencies
         run: vp install --frozen-lockfile
-        working-directory: crates/wasm/js
+        working-directory: wasm/js
 
       - name: Install Playwright Chromium
         run: vp exec playwright install --with-deps chromium
-        working-directory: crates/wasm/js
+        working-directory: wasm/js
 
       - name: Build npm package
         run: vp run build
-        working-directory: crates/wasm/js
+        working-directory: wasm/js
 
       - name: Check
         run: vp check
-        working-directory: crates/wasm/js
+        working-directory: wasm/js
 
       - name: Type check
         run: vp exec tsc --noEmit
-        working-directory: crates/wasm/js
+        working-directory: wasm/js
 
       - name: Test Node.js
         run: vp test run --project node
-        working-directory: crates/wasm/js
+        working-directory: wasm/js
 
       - name: Test browser
         run: vp test run --project browser
-        working-directory: crates/wasm/js
+        working-directory: wasm/js
 
       - name: Test package installation
         run: vp run test:install
-        working-directory: crates/wasm/js
+        working-directory: wasm/js
 
   miri:
     name: Miri (WebAssembly)

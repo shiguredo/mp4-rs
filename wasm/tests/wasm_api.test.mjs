@@ -1,15 +1,15 @@
 /**
  * wasm-bindgen API の統合テスト
  *
- * `crates/wasm/pkg/node` に生成したバインディングを Node.js から呼び出し、
+ * `wasm/pkg/node` に生成したバインディングを Node.js から呼び出し、
  * mux / demux / fMP4 / 種別判定が往復することを検証する。
  *
  * # 実行方法
  *
  * ```bash
  * # リポジトリルートで実行する
- * crates/wasm/scripts/build-wasm.sh node
- * node --test crates/wasm/tests/wasm_api.test.mjs
+ * wasm/scripts/build-wasm.sh node
+ * node --test wasm/tests/wasm_api.test.mjs
  * ```
  */
 import assert from 'node:assert/strict';
@@ -21,10 +21,10 @@ const require = createRequire(import.meta.url);
 const wasm = require('../pkg/node/mp4_wasm.js');
 
 /** テストデータのディレクトリ */
-const TESTDATA_DIR = new URL('../../../tests/testdata/', import.meta.url);
+const TESTDATA_DIR = new URL('../../tests/testdata/', import.meta.url);
 
 /** リポジトリルートの Cargo.toml */
-const ROOT_CARGO_TOML = new URL('../../../Cargo.toml', import.meta.url);
+const ROOT_CARGO_TOML = new URL('../../Cargo.toml', import.meta.url);
 
 /** テストデータを読み込む */
 function readTestData(name) {

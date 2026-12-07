@@ -125,7 +125,7 @@ Sample implementations using WebAssembly are available on GitHub Pages.
 
 ### npm Package
 
-The npm package definition for `@shiguredo/mp4` is in `crates/wasm/js`. It is ESM-only and supports Node.js 22.14 or later and browsers. The `WebCodecsFmp4Muxer` for creating fMP4 from WebCodecs `EncodedVideoChunk` / `EncodedAudioChunk` is available from `@shiguredo/mp4/webcodecs`. It is not published to npm yet.
+The npm package definition for `@shiguredo/mp4` is in `wasm/js`. It is ESM-only and supports Node.js 22.14 or later and browsers. The `WebCodecsFmp4Muxer` for creating fMP4 from WebCodecs `EncodedVideoChunk` / `EncodedAudioChunk` is available from `@shiguredo/mp4/webcodecs`. It is not published to npm yet.
 
 ## Specifications
 

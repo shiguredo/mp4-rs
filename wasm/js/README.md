@@ -112,7 +112,7 @@ try {
 
 `requiredInput()` の `size` が `null` の場合は、ファイル末尾までのデータが必要であることを表します。
 
-マルチプレックスの例は [crates/wasm/examples/mux.js](https://github.com/shiguredo/mp4-rs/blob/develop/crates/wasm/examples/mux.js) を参照してください。
+マルチプレックスの例は [mux.js](https://github.com/shiguredo/mp4-rs/blob/develop/wasm/examples/mux.js) を参照してください。
 
 ## API
 
@@ -128,7 +128,7 @@ try {
 | `version()`           | ライブラリのバージョン                                                                           |
 | `WebCodecsFmp4Muxer`  | WebCodecs の EncodedVideoChunk / EncodedAudioChunk から fMP4 を生成 (`@shiguredo/mp4/webcodecs`) |
 
-トラック情報・サンプル情報・サンプルエントリーは JSON 文字列で受け渡します。JSON のスキーマと各メソッドの詳細は [WebAssembly API のドキュメント](https://github.com/shiguredo/mp4-rs/blob/develop/crates/wasm/README.md) を参照してください。
+トラック情報・サンプル情報・サンプルエントリーは JSON 文字列で受け渡します。JSON のスキーマと各メソッドの詳細は [WebAssembly API のドキュメント](https://github.com/shiguredo/mp4-rs/blob/develop/wasm/README.md) を参照してください。
 
 ## メモリの解放
 
@@ -144,7 +144,7 @@ using demuxer = new Mp4FileDemuxer();
 
 ## CENC / CMAF
 
-CENC で保護されたサンプルを扱う場合は、`encv` / `enca` のサンプルエントリーに `sinf` (`schm` / `schi` / `tenc`) を含め、各サンプルに `encryption_info` を指定します。CENC は fMP4 の `Fmp4SegmentMuxer` / `Fmp4SegmentDemuxer` で扱い、非フラグメント MP4 の `Mp4FileMuxer` は対応していません。詳細な JSON スキーマは [WebAssembly API のドキュメント](https://github.com/shiguredo/mp4-rs/blob/develop/crates/wasm/README.md) を参照してください。
+CENC で保護されたサンプルを扱う場合は、`encv` / `enca` のサンプルエントリーに `sinf` (`schm` / `schi` / `tenc`) を含め、各サンプルに `encryption_info` を指定します。CENC は fMP4 の `Fmp4SegmentMuxer` / `Fmp4SegmentDemuxer` で扱い、非フラグメント MP4 の `Mp4FileMuxer` は対応していません。詳細な JSON スキーマは [WebAssembly API のドキュメント](https://github.com/shiguredo/mp4-rs/blob/develop/wasm/README.md) を参照してください。
 
 fMP4 の `Fmp4SegmentMuxer.withOptions()` では次のオプションを指定できます。
 
@@ -248,22 +248,22 @@ B フレームを含む映像では `compositionTimeOffset` に PTS と DTS の�
 
 wasm-bindgen の CLI は `Cargo.lock` に固定されたクレートと同じバージョンを使用してください。CI と Release では binaryen の `version_125` を使用しています。
 
-wasm-bindgen と wasm-opt の導入手順は `crates/wasm/README.md` の「ビルド方法」を参照してください。
+wasm-bindgen と wasm-opt の導入手順は [WebAssembly API のビルド方法](https://github.com/shiguredo/mp4-rs/blob/develop/wasm/README.md#ビルド方法) を参照してください。
 
 ```bash
 # リポジトリルートで実行する
-crates/wasm/scripts/build-wasm.sh web
+wasm/scripts/build-wasm.sh web
 ```
 
 wasm の生成後、このディレクトリで npm パッケージの成果物を作ります。
 
 ```bash
-cd crates/wasm/js
+cd wasm/js
 vp install
 vp run build
 ```
 
-`vp run build` は `crates/wasm/pkg/web/` の生成物を `dist/` にコピーします。`package.json` のバージョンがルートの `Cargo.toml` と一致しない場合は失敗するため、必要に応じて `vp run sync-version` を実行してください。
+`vp run build` は `wasm/pkg/web/` の生成物を `dist/` にコピーします。`package.json` のバージョンがルートの `Cargo.toml` と一致しない場合は失敗するため、必要に応じて `vp run sync-version` を実行してください。
 
 ### テスト
 

@@ -20,6 +20,6 @@ name = "mp4_wasm"
 # JSON の入出力に使用する
 nojson = "0.3"
 # コアライブラリ本体
-shiguredo_mp4 = { path = "../.." }
+shiguredo_mp4 = { path = ".." }
 # JavaScript / TypeScript 向けの型付きバインディングを生成するために使用する
 wasm-bindgen = "0.2"

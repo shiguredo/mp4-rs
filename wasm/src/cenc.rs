@@ -5,7 +5,7 @@
 //! JSON との相互変換をまとめる。
 //!
 //! フィールド名は JavaScript 向けに camelCase とし、バイト列は数値配列で表す。
-//! スキーマは `crates/wasm/README.md` に記載している。
+//! スキーマは `wasm/README.md` に記載している。
 use shiguredo_mp4::boxes::{Brand, PsshBox, SampleEncryptionInfo, StypBox, Subsample};
 
 /// JSON のオブジェクトから省略可能なメンバーを読み取る

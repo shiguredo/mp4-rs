@@ -56,10 +56,10 @@ export interface WebCodecsFmp4MuxerOptions {
 export interface WebCodecsVideoChunkOptions {
     /** `EncodedVideoChunk.duration` が null の場合に使う duration (マイクロ秒)。 */
     duration?: number;
-    /** PTS と DTS の差 (マイクロ秒)。省略時は timestamp とデコード順から計算する。 */
+    /** PTS と DTS の差 (マイクロ秒)。省略時は timestamp とデコード順から計算する。AV1 では非ゼロを指定できない。 */
     compositionTimeOffset?: number;
-    /** `VideoEncoder` の `output` が返す `decoderConfig`。description の遅延取得に使う。 */
-    decoderConfig?: Pick<VideoDecoderConfig, "description" | "codedWidth" | "codedHeight">;
+    /** `VideoEncoder` の `output` が返す `decoderConfig`。description と VP9 の色空間を取得する。 */
+    decoderConfig?: Pick<VideoDecoderConfig, "description" | "codedWidth" | "codedHeight" | "colorSpace">;
 }
 
 /**
@@ -85,6 +85,7 @@ export class WebCodecsFmp4Muxer {
 
     /**
      * `EncodedVideoChunk` を 1 つ追加する。
+     * AV1 で description を省略した場合は、最初のチャンクにキーフレームを渡す。
      */
     addVideoChunk(chunk: EncodedVideoChunk, options?: WebCodecsVideoChunkOptions): void;
 

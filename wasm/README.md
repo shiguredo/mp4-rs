@@ -313,7 +313,7 @@ muxer.free();
 
 ### `webCodecsSampleEntry()`
 
-WebCodecs の `VideoEncoder` / `AudioEncoder` が返す `decoderConfig.description` から、`Fmp4SegmentMuxer` に渡せるサンプルエントリー JSON を生成する低レベル API です。通常は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` を使ってください。
+WebCodecs のコーデック設定から、`Fmp4SegmentMuxer` に渡せるサンプルエントリー JSON を生成する低レベル API です。通常は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` を使ってください。
 
 ```js
 const sampleEntry = JSON.parse(webCodecsSampleEntry(JSON.stringify({
@@ -330,7 +330,10 @@ const sampleEntry = JSON.parse(webCodecsSampleEntry(JSON.stringify({
 - 映像: `avc1` / `avc3`、`hev1` / `hvc1`、`av01`、`vp8`、`vp09`
 - 音声: `mp4a` (AAC-LC)、`opus` (OpusHead)、`flac` (`fLaC` + STREAMINFO)
 
-`description` はコーデック設定のバイト列（`avcC` / `hvcC` / `av1C` / `vpcC` / AAC の AudioSpecificConfig / OpusHead / FLAC の `fLaC` + STREAMINFO）です。`vp8` と `opus` は省略できます。`flac` は必須です。`vp09` は `description` がない場合、`vp09.PP.LL.DD` の codec 文字列から `vpcC` の既定値を組み立てます。
+`description` は、外側のボックスヘッダーを除いたコーデック設定のバイト列 (`avcC` / `hvcC` / `av1C` / `vpcC` / AAC の AudioSpecificConfig / OpusHead / FLAC の `fLaC` + STREAMINFO) です。`vp8` と `opus` では省略できます。`flac` では必須です。
+
+- `av01` で `description` がない場合は、最初の AV1 キーチャンクのバイト列 (`Uint8Array`) を第 2 引数に渡します。`av1C` と幅 / 高さをシーケンスヘッダーから構築します
+- `vp09` で `description` がない場合は、`vp09.PP.LL.DD` または色情報を含む完全なコーデック文字列から `vpcC` を構築します。JSON の `colorSpace` に `decoderConfig.colorSpace` を渡した場合は、認識できる色空間の項目をコーデック文字列の値より優先します。クロマサブサンプリングはコーデック文字列で指定します
 
 ### `Fmp4SegmentDemuxer`
 

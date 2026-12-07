@@ -27,6 +27,7 @@
     "noErrorTruncation": true,
     "newLine": "LF"
   },
+  "files": ["dist/webcodecs.js"],
   "include": ["tests/**/*.ts", "scripts/**/*.mjs", "vite.config.ts", "vitest.config.ts"],
   "exclude": ["node_modules", "dist"]
 }

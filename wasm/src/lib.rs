@@ -7,7 +7,7 @@
 //!
 //! トラック情報・サンプル情報・サンプルエントリーは JSON 文字列として受け渡す。
 //! バイナリデータ（SPS / PPS / NALU 等）は数値配列として表現する。
-//! JSON のスキーマは `crates/wasm/README.md` に記載している。
+//! JSON のスキーマは `wasm/README.md` に記載している。
 #![warn(missing_docs)]
 // 生ポインタを扱わないため、unsafe の混入を禁止する
 #![forbid(unsafe_code)]

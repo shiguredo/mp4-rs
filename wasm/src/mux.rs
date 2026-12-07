@@ -90,7 +90,7 @@ impl Mp4FileMuxer {
     /// JSON のオプションからマルチプレクサを作成する
     ///
     /// `new()` と異なり、ファイル作成時刻とトラックごとの編集リストを指定できる。
-    /// スキーマは `crates/wasm/README.md` に記載している。
+    /// スキーマは `wasm/README.md` に記載している。
     #[wasm_bindgen(js_name = withOptions)]
     pub fn with_options(
         #[wasm_bindgen(js_name = optionsJson)] options_json: &str,

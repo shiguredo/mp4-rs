@@ -5,8 +5,8 @@
  *
  * ```bash
  * # リポジトリルートで実行する
- * crates/wasm/scripts/build-wasm.sh node
- * node crates/wasm/examples/demux.js /path/to/input.mp4
+ * wasm/scripts/build-wasm.sh node
+ * node wasm/examples/demux.js /path/to/input.mp4
  * ```
  */
 import fs from 'node:fs';

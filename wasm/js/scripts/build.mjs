@@ -5,8 +5,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const packageDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const repositoryRoot = resolve(packageDirectory, "../../..");
-const wasmDirectory = resolve(repositoryRoot, "crates/wasm/pkg/web");
+const repositoryRoot = resolve(packageDirectory, "../..");
+const wasmDirectory = resolve(packageDirectory, "../pkg/web");
 const distributionDirectory = resolve(packageDirectory, "dist");
 
 const wasmFiles = ["mp4_wasm.js", "mp4_wasm_bg.wasm", "mp4_wasm.d.ts", "mp4_wasm_bg.wasm.d.ts"];
@@ -45,7 +45,7 @@ function main() {
     const sourcePath = join(wasmDirectory, fileName);
     if (!existsSync(sourcePath)) {
       throw new Error(
-        `missing ${sourcePath}. Build the wasm package first by running crates/wasm/scripts/build-wasm.sh web from the repository root.`,
+        `missing ${sourcePath}. Build the wasm package first by running wasm/scripts/build-wasm.sh web from the repository root.`,
       );
     }
   }

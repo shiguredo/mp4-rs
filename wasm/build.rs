@@ -5,7 +5,7 @@ use std::path::Path;
 fn main() {
     // ルートの Cargo.toml が変わったら再ビルドされるようにする
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set");
-    let root_manifest = Path::new(&manifest_dir).join("../../Cargo.toml");
+    let root_manifest = Path::new(&manifest_dir).join("../Cargo.toml");
     println!("cargo::rerun-if-changed={}", root_manifest.display());
 
     let version = read_root_version(&root_manifest);

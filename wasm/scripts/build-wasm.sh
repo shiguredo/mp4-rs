@@ -35,13 +35,13 @@ case "${1:-all}" in
     ;;
 esac
 
-repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repository_root"
 
 # ビルドには時間がかかるため、依存不足は先に検出する
 for command_name in cargo wasm-bindgen wasm-opt; do
   if ! command -v "$command_name" >/dev/null 2>&1; then
-    echo "$command_name not found. See crates/wasm/README.md for setup." >&2
+    echo "$command_name not found. See wasm/README.md for setup." >&2
     exit 1
   fi
 done
@@ -74,7 +74,7 @@ for target in "${targets[@]}"; do
       ;;
   esac
 
-  out_dir="crates/wasm/pkg/$target"
+  out_dir="wasm/pkg/$target"
   mkdir -p "$out_dir"
 
   echo "Generating $target bindings..."

@@ -174,6 +174,12 @@ export interface WebCodecsSampleEntryConfig {
     kind: "video" | "audio";
     codec: string;
     description?: number[] | null;
+    colorSpace?: {
+        primaries?: string | null;
+        transfer?: string | null;
+        matrix?: string | null;
+        fullRange?: boolean | null;
+    } | null;
     width?: number;
     height?: number;
     sampleRate?: number;

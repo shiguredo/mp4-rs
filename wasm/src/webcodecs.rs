@@ -1,9 +1,7 @@
 //! WebCodecs のコーデック設定から fMP4 のサンプルエントリーを構築する
 //!
-//! WebCodecs の `VideoEncoder` / `AudioEncoder` が返す `decoderConfig.description`
-//! は、MP4 のサンプルエントリーに格納する設定ボックスの中身そのものである。
-//! このモジュールは、その中身を既存の MP4 ボックスとして読み取り、wasm の
-//! JSON API が受け取れるサンプルエントリー JSON に変換する。
+//! コーデックに応じて、`decoderConfig`、コーデック文字列、キーチャンクから設定を読み取り、
+//! Wasm のマルチプレクサーが受け取るサンプルエントリーの JSON に変換する。
 mod audio;
 mod video;
 
@@ -19,16 +17,21 @@ use wasm_bindgen::prelude::*;
 /// 通常は `WebCodecsFmp4Muxer` を使うこと。
 ///
 /// 入力 JSON の形式は `wasm/README.md` に記載している。
-/// `description` は `decoderConfig.description` のバイト列をそのまま指定する。
+/// コーデックが `decoderConfig.description` を返す場合は、そのバイト列を `description` に指定する。
+/// AV1 で `description` がない場合は、最初のキーフレームの `EncodedVideoChunk` のバイト列を
+/// `key_chunk` に指定する。VP9 では `decoderConfig.colorSpace` を `colorSpace` に指定できる。
 #[wasm_bindgen(js_name = webCodecsSampleEntry)]
-pub fn web_codecs_sample_entry(config_json: &str) -> Result<String, JsError> {
-    build_sample_entry(config_json).map_err(|error| JsError::new(&error))
+pub fn web_codecs_sample_entry(
+    config_json: &str,
+    key_chunk: Option<Vec<u8>>,
+) -> Result<String, JsError> {
+    build_sample_entry(config_json, key_chunk.as_deref()).map_err(|error| JsError::new(&error))
 }
 
 /// WebCodecs の設定 JSON を検証し、サンプルエントリー JSON を組み立てる
 ///
 /// `JsError` をテストから直接生成できないため、エラーを文字列で返す内部関数に分離する。
-fn build_sample_entry(config_json: &str) -> Result<String, String> {
+fn build_sample_entry(config_json: &str, key_chunk: Option<&[u8]>) -> Result<String, String> {
     crate::json_limit::check(config_json)
         .map_err(|error| format!("failed to parse config JSON: {error}"))?;
     let raw_json = nojson::RawJson::parse(config_json)
@@ -58,7 +61,7 @@ fn build_sample_entry(config_json: &str) -> Result<String, String> {
         .to_ascii_lowercase();
 
     match kind.as_str() {
-        "video" => video::build(value, &codec, &codec_prefix),
+        "video" => video::build(value, &codec, &codec_prefix, key_chunk),
         "audio" => audio::build(value, &codec, &codec_prefix),
         _ => Err(format!("unsupported WebCodecs kind: {kind}")),
     }
@@ -69,6 +72,23 @@ pub(super) fn parse_description(
     value: nojson::RawJsonValue<'_, '_>,
     required: bool,
 ) -> Result<Vec<u8>, String> {
+    match parse_optional_description(value)? {
+        Some(description) => Ok(description),
+        None if required => Err(
+            "description is required for this codec; pass decoderConfig.description".to_string(),
+        ),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// `description` が明示されている場合だけそのバイト列を返す
+///
+/// キーが無い場合と `null` の場合は `None` を返す。空配列は「明示された空の
+/// 設定」として `Some(Vec::new())` を返す。AV1 の場合はこの区別を使い、明示された
+/// 空配列をキーフレームからの自動生成で補わない。
+pub(super) fn parse_optional_description(
+    value: nojson::RawJsonValue<'_, '_>,
+) -> Result<Option<Vec<u8>>, String> {
     match value
         .to_member("description")
         .map_err(|error| error.to_string())?
@@ -78,12 +98,9 @@ pub(super) fn parse_description(
             let description: Vec<u8> = member
                 .try_into()
                 .map_err(|error: nojson::JsonParseError| error.to_string())?;
-            Ok(description)
+            Ok(Some(description))
         }
-        _ if required => Err(
-            "description is required for this codec; pass decoderConfig.description".to_string(),
-        ),
-        _ => Ok(Vec::new()),
+        _ => Ok(None),
     }
 }
 

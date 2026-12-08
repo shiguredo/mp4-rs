@@ -40,7 +40,7 @@ JavaScript / TypeScript から直接呼び出すことができます。
 
 `webCodecsSampleEntry()` は WebCodecs 専用の低レベル関数です。通常は npm パッケージの `@shiguredo/mp4/webcodecs` が提供する `WebCodecsFmp4Muxer` を使ってください。
 
-ルート直下の `js/` が `pkg/web/` の生成物を使って npm パッケージ `@shiguredo/mp4` を組み立てます。npm パッケージの利用方法、ビルド、テストは [npm パッケージの README](../js/README.md) を参照してください。
+リポジトリ直下の `js/` は、ブラウザー向けの Wasm 生成物を使って npm パッケージ `@shiguredo/mp4` を組み立てます。[npm パッケージのビルドとテスト](#npm-パッケージのビルドとテスト) と [npm パッケージの利用方法](../js/README.md) を参照してください。
 
 `wasm` は公開しない内部クレートのため、Cargo パッケージのバージョンは `0.0.0` です。`version()` は mp4-rs 本体のリリースバージョンを返します。
 
@@ -100,6 +100,35 @@ CI ではリリース物と同じく `wasm-opt` を適用した後にテスト�
 ### サイズ
 
 `wasm-opt -Oz --strip-debug` 適用後の `.wasm` は約 679 KiB、gzip 後は約 259 KiB です（binaryen version_125 / version_133 で計測）。これに加えて Node.js 向けの `.js` が約 36 KB、ブラウザー向けの `.js` が約 39 KB、`.d.ts` が約 12〜21 KB になります。
+
+### npm パッケージのビルドとテスト
+
+Vite+ の `vp` と上記の Wasm ツールを用意し、リポジトリ直下で次を実行します。
+
+```bash
+wasm/scripts/build-wasm.sh web
+cd js
+vp install --frozen-lockfile
+vp run build
+```
+
+`vp run build` は、ブラウザー向けの Wasm 生成物と手書きのエントリーを `dist/` にまとめます。npm パッケージと Rust 本体のバージョンが一致しない場合は、`vp run sync-version` で同期してください。Rust 本体のバージョンを変更した場合は、Wasm も生成し直してください。
+
+`js/` で整形、型、Node.js と Chromium での動作、梱包後の読み込みを確認します。
+
+```bash
+vp check
+vp run typecheck
+vp exec playwright install chromium
+vp run test
+vp run test:install
+```
+
+`vp run test:install` は梱包物を別のプロジェクトにインストールし、CommonJS の `require()`、ESM の `import`、WebCodecs のサブパスから読み込めることを検証します。
+
+別のプロジェクトで使う tarball は `js/` で `npm pack` を実行して作ります。`prepack` がパッケージを組み立て直すため、先に Wasm を生成してください。梱包内容だけを確認するには `vp run pack:check` を実行します。
+
+移設前の `wasm/js/` に残った生成物は使いません。必要なものだけ退避し、旧生成物は Git に追加しないでください。
 
 ## 使い方
 

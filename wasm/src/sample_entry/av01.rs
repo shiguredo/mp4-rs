@@ -1,4 +1,4 @@
-//! AV1 サンプルエントリー（`av01`）の JSON 変換を提供するモジュール
+//! AV1 サンプルエントリー (`av01`) の JSON 変換
 
 use shiguredo_mp4::Uint;
 use shiguredo_mp4::boxes::{Av01Box, Av1cBox};
@@ -7,7 +7,7 @@ use shiguredo_mp4::boxes::{Av01Box, Av1cBox};
 pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Av01Box) -> std::fmt::Result {
     f.object(|f| {
         f.member("kind", "av01")?;
-        crate::boxes::fmt_visual_sample_entry_fields(f, &data.visual)?;
+        super::fmt_visual_sample_entry_fields(f, &data.visual)?;
         f.member("seqProfile", data.av1c_box.seq_profile.get())?;
         f.member("seqLevelIdx0", data.av1c_box.seq_level_idx_0.get())?;
         f.member("seqTier0", data.av1c_box.seq_tier_0.get())?;
@@ -32,7 +32,7 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Av01Box) ->
         }
         // configOBUs はバイト列をそのまま数値配列として出力する
         f.member("configObus", data.av1c_box.config_obus.as_slice())?;
-        crate::boxes::fmt_unknown_boxes(f, &data.unknown_boxes)
+        super::fmt_unknown_boxes(f, &data.unknown_boxes)
     })
 }
 
@@ -40,30 +40,28 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Av01Box) ->
 pub(crate) fn parse_json(
     value: nojson::RawJsonValue<'_, '_>,
 ) -> Result<Av01Box, nojson::JsonParseError> {
-    let visual = crate::boxes::parse_visual_sample_entry_fields(value)?;
-    let seq_profile: Uint<u8, 3, 5> = crate::boxes::uint_u8_member(value, "seqProfile")?;
+    let visual = super::parse_visual_sample_entry_fields(value)?;
+    let seq_profile: Uint<u8, 3, 5> = super::uint_u8_member(value, "seqProfile")?;
     // 3..=7 は予約値
     if seq_profile.get() > 2 {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "seqProfile",
             "seqProfile must be 0, 1, or 2",
         ));
     }
-    let seq_level_idx_0: Uint<u8, 5, 0> = crate::boxes::uint_u8_member(value, "seqLevelIdx0")?;
-    let seq_tier_0: Uint<u8, 1, 7> = crate::boxes::uint_u8_member(value, "seqTier0")?;
-    let high_bitdepth: Uint<u8, 1, 6> = crate::boxes::uint_u8_member(value, "highBitdepth")?;
-    let twelve_bit: Uint<u8, 1, 5> = crate::boxes::uint_u8_member(value, "twelveBit")?;
-    let monochrome: Uint<u8, 1, 4> = crate::boxes::uint_u8_member(value, "monochrome")?;
-    let chroma_subsampling_x: Uint<u8, 1, 3> =
-        crate::boxes::uint_u8_member(value, "chromaSubsamplingX")?;
-    let chroma_subsampling_y: Uint<u8, 1, 2> =
-        crate::boxes::uint_u8_member(value, "chromaSubsamplingY")?;
+    let seq_level_idx_0: Uint<u8, 5, 0> = super::uint_u8_member(value, "seqLevelIdx0")?;
+    let seq_tier_0: Uint<u8, 1, 7> = super::uint_u8_member(value, "seqTier0")?;
+    let high_bitdepth: Uint<u8, 1, 6> = super::uint_u8_member(value, "highBitdepth")?;
+    let twelve_bit: Uint<u8, 1, 5> = super::uint_u8_member(value, "twelveBit")?;
+    let monochrome: Uint<u8, 1, 4> = super::uint_u8_member(value, "monochrome")?;
+    let chroma_subsampling_x: Uint<u8, 1, 3> = super::uint_u8_member(value, "chromaSubsamplingX")?;
+    let chroma_subsampling_y: Uint<u8, 1, 2> = super::uint_u8_member(value, "chromaSubsamplingY")?;
     let chroma_sample_position: Uint<u8, 2, 0> =
-        crate::boxes::uint_u8_member(value, "chromaSamplePosition")?;
+        super::uint_u8_member(value, "chromaSamplePosition")?;
     // 3 は予約値
     if chroma_sample_position.get() == 3 {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "chromaSamplePosition",
             "chromaSamplePosition must be 0, 1, or 2",
@@ -71,7 +69,7 @@ pub(crate) fn parse_json(
     }
     // キーがない省略可能なフィールドは None になる
     let initial_presentation_delay_minus_one: Option<Uint<u8, 4, 0>> =
-        crate::boxes::optional_uint_u8_member(value, "initialPresentationDelayMinusOne")?;
+        super::optional_uint_u8_member(value, "initialPresentationDelayMinusOne")?;
     let config_obus: Vec<u8> = value.to_member("configObus")?.required()?.try_into()?;
 
     let av1c_box = Av1cBox {
@@ -91,7 +89,7 @@ pub(crate) fn parse_json(
     Ok(Av01Box {
         visual,
         av1c_box,
-        unknown_boxes: crate::boxes::parse_unknown_boxes(value, &[b"av1C"])?,
+        unknown_boxes: super::parse_unknown_boxes(value, &[b"av1C"])?,
     })
 }
 
@@ -106,7 +104,7 @@ mod tests {
     /// 初期表示遅延を持たないサンプルエントリーになる。
     fn build_av01_box(initial_presentation_delay_minus_one: Option<u8>) -> Av01Box {
         Av01Box {
-            visual: crate::boxes::build_visual_sample_entry_fields(3840, 2160),
+            visual: crate::sample_entry::build_visual_sample_entry_fields(3840, 2160),
             av1c_box: Av1cBox {
                 seq_profile: Uint::new(0),
                 seq_level_idx_0: Uint::new(13),

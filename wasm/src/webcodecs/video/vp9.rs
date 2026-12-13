@@ -3,7 +3,7 @@
 use shiguredo_mp4::Uint;
 use shiguredo_mp4::boxes::{Vp09Box, VpccBox};
 
-use crate::boxes_vp09 as vp09;
+use crate::sample_entry::vp09;
 use crate::webcodecs::{decode_description, format_sample_entry, parse_description};
 
 use super::parse_visual_fields;

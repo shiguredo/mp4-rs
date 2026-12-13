@@ -8,7 +8,7 @@ use shiguredo_mp4::{
     demux::{RequiredInput, Sample, TrackInfo},
 };
 
-use crate::boxes::fmt_json as fmt_json_sample_entry;
+use crate::sample_entry::fmt_json as fmt_json_sample_entry;
 
 /// トラック種別を JavaScript 向けの文字列に変換する
 pub(crate) fn track_kind_str(kind: TrackKind) -> &'static str {

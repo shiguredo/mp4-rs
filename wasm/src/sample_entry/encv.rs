@@ -1,16 +1,16 @@
-//! CENC で保護された映像サンプルエントリー（`encv`）の JSON 変換
+//! CENC で保護された映像サンプルエントリー (`encv`) の JSON 変換
 use shiguredo_mp4::boxes::EncvBox;
 
 /// `encv` を JSON オブジェクトとしてフォーマットする
 pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &EncvBox) -> std::fmt::Result {
     f.object(|f| {
         f.member("kind", "encv")?;
-        crate::boxes::fmt_visual_sample_entry_fields(f, &data.visual)?;
+        super::fmt_visual_sample_entry_fields(f, &data.visual)?;
         f.member(
             "sinf",
-            nojson::json(|f| crate::boxes_cenc_entry::fmt_sinf(f, &data.sinf_box)),
+            nojson::json(|f| super::cenc_entry::fmt_sinf(f, &data.sinf_box)),
         )?;
-        crate::boxes::fmt_unknown_boxes(f, &data.unknown_boxes)
+        super::fmt_unknown_boxes(f, &data.unknown_boxes)
     })
 }
 
@@ -18,10 +18,10 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &EncvBox) ->
 pub(crate) fn parse_json(
     value: nojson::RawJsonValue<'_, '_>,
 ) -> Result<EncvBox, nojson::JsonParseError> {
-    let visual = crate::boxes::parse_visual_sample_entry_fields(value)?;
+    let visual = super::parse_visual_sample_entry_fields(value)?;
     let sinf_value = value.to_member("sinf")?.required()?;
-    let sinf_box = crate::boxes_cenc_entry::parse_sinf(sinf_value)?;
-    let unknown_boxes = crate::boxes::parse_unknown_boxes(value, &[b"sinf"])?;
+    let sinf_box = super::cenc_entry::parse_sinf(sinf_value)?;
+    let unknown_boxes = super::parse_unknown_boxes(value, &[b"sinf"])?;
     Ok(EncvBox {
         visual,
         sinf_box,
@@ -63,7 +63,7 @@ mod tests {
     #[test]
     fn test_encv_roundtrip() {
         let encv = EncvBox {
-            visual: crate::boxes::build_visual_sample_entry_fields(640, 480),
+            visual: crate::sample_entry::build_visual_sample_entry_fields(640, 480),
             sinf_box: build_sinf(),
             unknown_boxes: Vec::new(),
         };

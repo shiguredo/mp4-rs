@@ -16,7 +16,7 @@ use shiguredo_mp4::bitstream::av1::{
 };
 use shiguredo_mp4::boxes::{Av01Box, Av1cBox};
 
-use crate::boxes_av01 as av01;
+use crate::sample_entry::av01;
 use crate::webcodecs::{decode_description, format_sample_entry, parse_optional_description};
 
 use super::parse_visual_fields;

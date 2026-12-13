@@ -1,4 +1,4 @@
-//! tx3g サンプルエントリーの JSON 変換を提供する wasm 専用モジュール
+//! 3GPP Timed Text サンプルエントリー (`tx3g`) の JSON 変換
 
 use shiguredo_mp4::boxes::{BoxRecord, FontRecord, FtabBox, StyleRecord, Tx3gBox};
 
@@ -54,7 +54,7 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Tx3gBox) ->
                 })
             }),
         )?;
-        crate::boxes::fmt_unknown_boxes(f, &data.unknown_boxes)
+        super::fmt_unknown_boxes(f, &data.unknown_boxes)
     })
 }
 
@@ -73,7 +73,7 @@ pub(crate) fn parse_json(
     // 要素ごとに FontRecord へ変換する
     // ftab の entry_count は 16 ビット
     if value.to_member("ftab")?.required()?.to_array()?.count() > usize::from(u16::MAX) {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "ftab",
             "ftab must contain at most 65535 entries",
@@ -139,7 +139,7 @@ pub(crate) fn parse_json(
         .try_into()?;
 
     Ok(Tx3gBox {
-        data_reference_index: crate::boxes::parse_non_zero_u16_member(
+        data_reference_index: super::parse_non_zero_u16_member(
             value,
             "dataReferenceIndex",
             Tx3gBox::DEFAULT_DATA_REFERENCE_INDEX,
@@ -165,7 +165,7 @@ pub(crate) fn parse_json(
         ftab_box: FtabBox {
             entries: ftab_entries,
         },
-        unknown_boxes: crate::boxes::parse_unknown_boxes(value, &[])?,
+        unknown_boxes: super::parse_unknown_boxes(value, &[])?,
     })
 }
 

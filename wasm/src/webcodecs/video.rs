@@ -7,6 +7,8 @@ use shiguredo_mp4::boxes::{
     Avc1Box, AvccBox, Hev1Box, Hvc1Box, HvccBox, VisualSampleEntryFields, Vp08Box, VpccBox,
 };
 
+use crate::sample_entry::{avc1, hev1, hvc1, vp08};
+
 use super::{decode_description, format_sample_entry, parse_description};
 
 /// 映像コーデックの設定 JSON からサンプルエントリー JSON を構築する
@@ -25,9 +27,7 @@ pub(super) fn build(
                 avcc_box,
                 unknown_boxes: Vec::new(),
             };
-            Ok(format_sample_entry(|f| {
-                crate::boxes_avc1::fmt_json(f, &sample_entry)
-            }))
+            Ok(format_sample_entry(|f| avc1::fmt_json(f, &sample_entry)))
         }
         "hev1" | "hvc1" => {
             let description = parse_description(value, true)?;
@@ -39,18 +39,14 @@ pub(super) fn build(
                     hvcc_box,
                     unknown_boxes: Vec::new(),
                 };
-                Ok(format_sample_entry(|f| {
-                    crate::boxes_hvc1::fmt_json(f, &sample_entry)
-                }))
+                Ok(format_sample_entry(|f| hvc1::fmt_json(f, &sample_entry)))
             } else {
                 let sample_entry = Hev1Box {
                     visual,
                     hvcc_box,
                     unknown_boxes: Vec::new(),
                 };
-                Ok(format_sample_entry(|f| {
-                    crate::boxes_hev1::fmt_json(f, &sample_entry)
-                }))
+                Ok(format_sample_entry(|f| hev1::fmt_json(f, &sample_entry)))
             }
         }
         "av01" => av1::build(value, key_chunk),
@@ -71,9 +67,7 @@ pub(super) fn build(
                 },
                 unknown_boxes: Vec::new(),
             };
-            Ok(format_sample_entry(|f| {
-                crate::boxes_vp08::fmt_json(f, &sample_entry)
-            }))
+            Ok(format_sample_entry(|f| vp08::fmt_json(f, &sample_entry)))
         }
         "vp09" => vp9::build(value, codec),
         _ => Err(format!(

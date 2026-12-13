@@ -8,6 +8,8 @@ use shiguredo_mp4::boxes::{
     AudioSampleEntryFields, DflaBox, DopsBox, FlacBox, FlacMetadataBlock, Mp4aBox, OpusBox,
 };
 
+use crate::sample_entry::{flac, mp4a, opus};
+
 use super::{format_sample_entry, parse_description};
 
 /// 音声コーデックの設定 JSON からサンプルエントリー JSON を構築する
@@ -19,21 +21,15 @@ pub(super) fn build(
     match codec_prefix {
         "mp4a" => {
             let sample_entry = build_mp4a_sample_entry(value)?;
-            Ok(format_sample_entry(|f| {
-                crate::boxes_mp4a::fmt_json(f, &sample_entry)
-            }))
+            Ok(format_sample_entry(|f| mp4a::fmt_json(f, &sample_entry)))
         }
         "opus" => {
             let sample_entry = build_opus_sample_entry(value)?;
-            Ok(format_sample_entry(|f| {
-                crate::boxes_opus::fmt_json(f, &sample_entry)
-            }))
+            Ok(format_sample_entry(|f| opus::fmt_json(f, &sample_entry)))
         }
         "flac" => {
             let sample_entry = build_flac_sample_entry(value)?;
-            Ok(format_sample_entry(|f| {
-                crate::boxes_flac::fmt_json(f, &sample_entry)
-            }))
+            Ok(format_sample_entry(|f| flac::fmt_json(f, &sample_entry)))
         }
         _ => Err(format!(
             "unsupported WebCodecs codec: kind=audio, codec={codec}"

@@ -1,7 +1,7 @@
 //! CENC / CMAF 関連の JSON 変換
 //!
 //! `pssh` / `styp` / サンプル単位の暗号化情報を JSON と相互変換する。
-//! 保護されたサンプルエントリーの `sinf` は `boxes_cenc_entry` で扱う。
+//! 保護されたサンプルエントリーの `sinf` は `sample_entry::cenc_entry` で扱う。
 //!
 //! フィールド名は JavaScript 向けに camelCase とし、バイト列は数値配列で表す。
 //! スキーマは `wasm/README.md` に記載している。

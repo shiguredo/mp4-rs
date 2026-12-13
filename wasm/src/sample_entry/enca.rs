@@ -1,16 +1,16 @@
-//! CENC で保護された音声サンプルエントリー（`enca`）の JSON 変換
+//! CENC で保護された音声サンプルエントリー (`enca`) の JSON 変換
 use shiguredo_mp4::boxes::EncaBox;
 
 /// `enca` を JSON オブジェクトとしてフォーマットする
 pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &EncaBox) -> std::fmt::Result {
     f.object(|f| {
         f.member("kind", "enca")?;
-        crate::boxes::fmt_audio_sample_entry_fields(f, &data.audio)?;
+        super::fmt_audio_sample_entry_fields(f, &data.audio)?;
         f.member(
             "sinf",
-            nojson::json(|f| crate::boxes_cenc_entry::fmt_sinf(f, &data.sinf_box)),
+            nojson::json(|f| super::cenc_entry::fmt_sinf(f, &data.sinf_box)),
         )?;
-        crate::boxes::fmt_unknown_boxes(f, &data.unknown_boxes)
+        super::fmt_unknown_boxes(f, &data.unknown_boxes)
     })
 }
 
@@ -18,10 +18,10 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &EncaBox) ->
 pub(crate) fn parse_json(
     value: nojson::RawJsonValue<'_, '_>,
 ) -> Result<EncaBox, nojson::JsonParseError> {
-    let audio = crate::boxes::parse_audio_sample_entry_fields(value)?;
+    let audio = super::parse_audio_sample_entry_fields(value)?;
     let sinf_value = value.to_member("sinf")?.required()?;
-    let sinf_box = crate::boxes_cenc_entry::parse_sinf(sinf_value)?;
-    let unknown_boxes = crate::boxes::parse_unknown_boxes(value, &[b"sinf"])?;
+    let sinf_box = super::cenc_entry::parse_sinf(sinf_value)?;
+    let unknown_boxes = super::parse_unknown_boxes(value, &[b"sinf"])?;
     Ok(EncaBox {
         audio,
         sinf_box,

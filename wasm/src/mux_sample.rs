@@ -117,7 +117,7 @@ fn optional_sample_entry(
     match value.to_member("sample_entry")?.optional() {
         None => Ok(None),
         Some(member) if member.kind() == nojson::JsonValueKind::Null => Ok(None),
-        Some(member) => Ok(Some(crate::boxes::parse_json(member)?)),
+        Some(member) => Ok(Some(crate::sample_entry::parse_json(member)?)),
     }
 }
 

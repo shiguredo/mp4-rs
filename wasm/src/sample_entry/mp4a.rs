@@ -1,4 +1,4 @@
-//! MP4A（AAC）サンプルエントリー（`mp4a`）の JSON 変換を提供する wasm 専用モジュール
+//! MPEG-4 Audio サンプルエントリー (`mp4a`) の JSON 変換
 
 use shiguredo_mp4::Uint;
 use shiguredo_mp4::boxes::{AudioSampleEntryFields, EsdsBox, Mp4aBox};
@@ -17,7 +17,7 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Mp4aBox) ->
         f.member("channelCount", data.audio.channelcount)?;
         f.member(
             "sampleRate",
-            crate::boxes::sample_rate_to_json(data.audio.samplerate),
+            super::sample_rate_to_json(data.audio.samplerate),
         )?;
         f.member("sampleSize", data.audio.samplesize)?;
         f.member(
@@ -60,7 +60,7 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Mp4aBox) ->
             "upStream",
             data.esds_box.es.dec_config_descr.up_stream.as_bool(),
         )?;
-        crate::boxes::fmt_unknown_boxes(f, &data.unknown_boxes)
+        super::fmt_unknown_boxes(f, &data.unknown_boxes)
     })
 }
 
@@ -72,7 +72,7 @@ pub(crate) fn parse_json(
     value: nojson::RawJsonValue<'_, '_>,
 ) -> Result<Mp4aBox, nojson::JsonParseError> {
     let channel_count: u16 = value.to_member("channelCount")?.required()?.try_into()?;
-    let sample_rate = crate::boxes::sample_rate_from_json(value)?;
+    let sample_rate = super::sample_rate_from_json(value)?;
     let sample_size: u16 = value.to_member("sampleSize")?.required()?.try_into()?;
 
     let buffer_size_db_value = value.to_member("bufferSizeDb")?.required()?;
@@ -95,7 +95,7 @@ pub(crate) fn parse_json(
     };
     // es_id の 0 は予約されている
     if es_id == 0 {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "esId",
             "esId must be greater than or equal to 1",
@@ -192,13 +192,13 @@ pub(crate) fn parse_json(
 
     Ok(Mp4aBox {
         audio: AudioSampleEntryFields {
-            data_reference_index: crate::boxes::parse_audio_data_reference_index(value)?,
+            data_reference_index: super::parse_audio_data_reference_index(value)?,
             channelcount: channel_count,
             samplesize: sample_size,
             samplerate: sample_rate,
         },
         esds_box,
-        unknown_boxes: crate::boxes::parse_unknown_boxes(value, &[b"esds"])?,
+        unknown_boxes: super::parse_unknown_boxes(value, &[b"esds"])?,
     })
 }
 

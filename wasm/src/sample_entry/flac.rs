@@ -1,4 +1,4 @@
-//! FLAC サンプルエントリー（`fLaC`）の JSON 変換を提供する wasm 専用モジュール
+//! FLAC サンプルエントリー (`fLaC`) の JSON 変換
 
 use shiguredo_mp4::Uint;
 use shiguredo_mp4::boxes::{AudioSampleEntryFields, DflaBox, FlacBox, FlacMetadataBlock};
@@ -14,7 +14,7 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &FlacBox) ->
         f.member("channelCount", data.audio.channelcount)?;
         f.member(
             "sampleRate",
-            crate::boxes::sample_rate_to_json(data.audio.samplerate),
+            super::sample_rate_to_json(data.audio.samplerate),
         )?;
         f.member("sampleSize", data.audio.samplesize)?;
         // 既存の JSON 表現に合わせて STREAMINFO のブロックデータだけを公開する。
@@ -42,7 +42,7 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &FlacBox) ->
                 }),
             )?;
         }
-        crate::boxes::fmt_unknown_boxes(f, &data.unknown_boxes)
+        super::fmt_unknown_boxes(f, &data.unknown_boxes)
     })
 }
 
@@ -81,7 +81,7 @@ pub(crate) fn parse_json(
     value: nojson::RawJsonValue<'_, '_>,
 ) -> Result<FlacBox, nojson::JsonParseError> {
     let channel_count: u16 = value.to_member("channelCount")?.required()?.try_into()?;
-    let sample_rate = crate::boxes::sample_rate_from_json(value)?;
+    let sample_rate = super::sample_rate_from_json(value)?;
     let sample_size: u16 = value.to_member("sampleSize")?.required()?.try_into()?;
     // `metadataBlocks` があればそれを優先し、無ければ従来の `streaminfoData` から
     // STREAMINFO 1 個だけのブロック列を組み立てる
@@ -122,13 +122,13 @@ pub(crate) fn parse_json(
 
     Ok(FlacBox {
         audio: AudioSampleEntryFields {
-            data_reference_index: crate::boxes::parse_audio_data_reference_index(value)?,
+            data_reference_index: super::parse_audio_data_reference_index(value)?,
             channelcount: channel_count,
             samplesize: sample_size,
             samplerate: sample_rate,
         },
         dfla_box: DflaBox { metadata_blocks },
-        unknown_boxes: crate::boxes::parse_unknown_boxes(value, &[b"dfLa"])?,
+        unknown_boxes: super::parse_unknown_boxes(value, &[b"dfLa"])?,
     })
 }
 

@@ -1,4 +1,34 @@
+// @ts-check
 import { Fmp4SegmentMuxer, webCodecsSampleEntry } from "./mp4_wasm.js";
+
+/**
+ * @import {
+ *     Fmp4SegmentMuxerOptions,
+ *     MuxSample,
+ *     SampleEntry,
+ *     WebCodecsSampleEntryConfig,
+ * } from "./mp4_wasm.js"
+ */
+/**
+ * @import {
+ *     WebCodecsAudioChunkOptions,
+ *     WebCodecsAudioTrackConfig,
+ *     WebCodecsFmp4MuxerOptions,
+ *     WebCodecsVideoChunkOptions,
+ *     WebCodecsVideoTrackConfig,
+ * } from "./webcodecs.d.ts"
+ */
+
+/** @typedef {{ video: WebCodecsVideoTrackConfig, audio: WebCodecsAudioTrackConfig }} TrackConfig */
+/**
+ * @template {keyof TrackConfig} Kind
+ * @typedef {object} Track
+ * @property {Kind} kind
+ * @property {TrackConfig[Kind]} config
+ * @property {SampleEntry | null} sampleEntry
+ * @property {number} nextDts
+ */
+/** @typedef {Track<"video"> | Track<"audio">} ConfiguredTrack */
 
 // WebCodecs の timestamp / duration はマイクロ秒なので、fMP4 の timescale も
 // マイクロ秒に揃える。これにより duration をそのままサンプルに写せる。
@@ -7,13 +37,14 @@ const TIMESCALE = 1_000_000;
 /**
  * WebCodecs のコーデック設定からサンプルエントリー JSON を構築する。
  *
- * @param {object} track
- * @param {string} track.kind
- * @param {object} track.config
+ * @param {ConfiguredTrack} track
  * @param {unknown} description
- * @returns {object}
+ * @param {VideoColorSpaceInit | undefined} colorSpace
+ * @param {Uint8Array | undefined} keyChunk
+ * @returns {SampleEntry}
  */
-function createSampleEntry(track, description) {
+function createSampleEntry(track, description, colorSpace, keyChunk) {
+    /** @type {WebCodecsSampleEntryConfig} */
     const config = {
         kind: track.kind,
         codec: track.config.codec,
@@ -32,7 +63,11 @@ function createSampleEntry(track, description) {
     if (description !== undefined && description !== null) {
         config.description = descriptionToArray(description);
     }
-    return JSON.parse(webCodecsSampleEntry(JSON.stringify(config)));
+    if (colorSpace !== undefined) {
+        config.colorSpace = colorSpace;
+    }
+    // Wasm は SampleEntry の JSON を返すか、構築できない場合は例外を投げる。
+    return JSON.parse(webCodecsSampleEntry(JSON.stringify(config), keyChunk));
 }
 
 /**
@@ -77,11 +112,40 @@ function copyChunkData(chunk) {
 }
 
 /**
+ * トラックの設定を解決し、AV1 の設定のためにコピーしたデータは mux にも再利用する。
+ *
+ * @param {ConfiguredTrack} track
+ * @param {EncodedVideoChunk | EncodedAudioChunk} chunk
+ * @param {WebCodecsVideoChunkOptions["decoderConfig"]} decoderConfig
+ */
+function resolveSampleEntry(track, chunk, decoderConfig) {
+    if (track.sampleEntry !== null) {
+        return { sampleEntry: track.sampleEntry, keyChunk: undefined };
+    }
+    const description = track.config.description ?? decoderConfig?.description;
+    const codec = track.kind === "video"
+        ? track.config.codec.split(".", 1)[0]?.toLowerCase()
+        : undefined;
+    let keyChunk;
+    // AV1 WebCodecs Registration §3–4 では description を使わず、キーフレームに設定を含める。
+    // この登録資料はドラフトであり、将来の改訂で変わる可能性がある。
+    if (codec === "av01" && (description === undefined || description === null)) {
+        if (chunk.type !== "key") {
+            throw new Error("AV1 requires a key chunk before adding delta chunks");
+        }
+        keyChunk = copyChunkData(chunk);
+    }
+    const colorSpace = codec === "vp09" ? decoderConfig?.colorSpace : undefined;
+    return { sampleEntry: createSampleEntry(track, description, colorSpace, keyChunk), keyChunk };
+}
+
+/**
  * トラックの状態を作る。
  *
- * @param {"video" | "audio"} kind
- * @param {object} config
- * @returns {{ kind: "video" | "audio", config: object, sampleEntry: object | null, nextDts: number }}
+ * @template {keyof TrackConfig} Kind
+ * @param {Kind} kind
+ * @param {TrackConfig[Kind]} config
+ * @returns {Track<Kind>}
  */
 function createTrack(kind, config) {
     return {
@@ -118,14 +182,17 @@ export class WebCodecsFmp4Muxer {
     #muxer;
     #video;
     #audio;
+    /** @type {MuxSample[]} */
     #samples = [];
+    /** @type {Uint8Array[]} */
     #chunks = [];
     #chunkSize = 0;
+    /** @type {number | null} */
     #timestampOrigin = null;
     #freed = false;
 
     /**
-     * @param {import("./webcodecs.d.ts").WebCodecsFmp4MuxerOptions} options
+     * @param {WebCodecsFmp4MuxerOptions} options
      */
     constructor(options) {
         if (options === undefined || options === null || typeof options !== "object") {
@@ -141,6 +208,7 @@ export class WebCodecsFmp4Muxer {
             assertAudioConfig(options.audio);
         }
 
+        /** @type {Fmp4SegmentMuxerOptions} */
         const muxerOptions = { ...(options.muxerOptions ?? {}) };
         if (options.creationTimestampSecs !== undefined) {
             muxerOptions.creationTimestampSecs = options.creationTimestampSecs;
@@ -156,57 +224,20 @@ export class WebCodecsFmp4Muxer {
      * EncodedVideoChunk を 1 つ追加する。
      *
      * @param {EncodedVideoChunk} chunk
-     * @param {import("./webcodecs.d.ts").WebCodecsVideoChunkOptions} [options]
+     * @param {WebCodecsVideoChunkOptions} [options]
      */
     addVideoChunk(chunk, options = {}) {
-        this.#assertOpen();
-        const track = this.#video;
-        if (track === null) {
-            throw new Error("video track is not configured");
-        }
-        this.#ensureSampleEntry(track, options.decoderConfig);
-        const timestamp = normalizeTimestamp(chunk.timestamp);
-        const duration = chunk.duration ?? options.duration;
-        const origin = this.#timestampOrigin ?? timestamp;
-        this.#timestampOrigin ??= timestamp;
-        // WebCodecs は DTS を公開しないため、デコード順に duration を積み上げた値を
-        // DTS とみなし、PTS との差を composition_time_offset にする。
-        const compositionTimeOffset = options.compositionTimeOffset ??
-            Math.round(timestamp - origin - track.nextDts);
-        const data = copyChunkData(chunk);
-        this.#addSample(track, {
-            keyframe: chunk.type === "key",
-            duration,
-            compositionTimeOffset,
-            data,
-        });
+        this.#addChunk("video", chunk, options);
     }
 
     /**
      * EncodedAudioChunk を 1 つ追加する。
      *
      * @param {EncodedAudioChunk} chunk
-     * @param {import("./webcodecs.d.ts").WebCodecsAudioChunkOptions} [options]
+     * @param {WebCodecsAudioChunkOptions} [options]
      */
     addAudioChunk(chunk, options = {}) {
-        this.#assertOpen();
-        const track = this.#audio;
-        if (track === null) {
-            throw new Error("audio track is not configured");
-        }
-        this.#ensureSampleEntry(track, options.decoderConfig);
-        const timestamp = normalizeTimestamp(chunk.timestamp);
-        const duration = chunk.duration ?? options.duration;
-        const origin = this.#timestampOrigin ?? timestamp;
-        this.#timestampOrigin ??= timestamp;
-        const compositionTimeOffset = Math.round(timestamp - origin - track.nextDts);
-        const data = copyChunkData(chunk);
-        this.#addSample(track, {
-            keyframe: true,
-            duration,
-            compositionTimeOffset,
-            data,
-        });
+        this.#addChunk("audio", chunk, options);
     }
 
     /**
@@ -263,6 +294,49 @@ export class WebCodecsFmp4Muxer {
         this.#chunkSize = 0;
     }
 
+    /**
+     * @param {keyof TrackConfig} kind
+     * @param {EncodedVideoChunk | EncodedAudioChunk} chunk
+     * @param {WebCodecsVideoChunkOptions} options
+     */
+    #addChunk(kind, chunk, options) {
+        this.#assertOpen();
+        const track = kind === "video" ? this.#video : this.#audio;
+        if (track === null) {
+            throw new Error(`${kind} track is not configured`);
+        }
+        const { sampleEntry, keyChunk } = resolveSampleEntry(track, chunk, options.decoderConfig);
+        const timestamp = normalizeTimestamp(chunk.timestamp);
+        const duration = chunk.duration ?? options.duration;
+        const origin = this.#timestampOrigin ?? timestamp;
+        // WebCodecs は DTS を公開しないため、デコード順に duration を積み上げた値を
+        // DTS とみなし、PTS との差を composition_time_offset にする。
+        const timestampOffset = Math.round(timestamp - origin - track.nextDts);
+        const explicitOffset = kind === "video" ? options.compositionTimeOffset : undefined;
+        const compositionTimeOffset = explicitOffset ?? timestampOffset;
+        const isAv1 = sampleEntry.kind === "av01";
+        // AV1 Codec ISO Media File Format Binding v1.3.0 §2.4 は、fMP4 の表示時刻オフセットを禁止する。
+        // タイムスタンプを黙って変えず、ゼロの場合にもフィールドを出力しない。将来の改訂では変わり得る。
+        if (isAv1 && (timestampOffset !== 0 || compositionTimeOffset !== 0)) {
+            throw new Error(
+                "AV1 chunk timestamp must match the accumulated durations with no compositionTimeOffset" +
+                    `: expected ${origin + track.nextDts}, got ${timestamp} (offset ${compositionTimeOffset})`,
+            );
+        }
+        const data = keyChunk ?? copyChunkData(chunk);
+        this.#addSample(track, {
+            sampleEntry,
+            keyframe: kind === "audio" || chunk.type === "key",
+            duration,
+            compositionTimeOffset: isAv1 ? null : compositionTimeOffset,
+            data,
+        });
+        // 拒否したチャンクの設定や時刻を、次のチャンクに引き継がない。
+        track.sampleEntry = sampleEntry;
+        this.#timestampOrigin ??= timestamp;
+    }
+
+    /** @param {boolean} withSidx */
     #createMediaSegment(withSidx) {
         this.#assertOpen();
         if (this.#samples.length === 0) {
@@ -279,21 +353,24 @@ export class WebCodecsFmp4Muxer {
         return segment;
     }
 
-    #ensureSampleEntry(track, decoderConfig) {
-        if (track.sampleEntry !== null) {
-            return;
-        }
-        const description = track.config.description ?? decoderConfig?.description;
-        track.sampleEntry = createSampleEntry(track, description);
-    }
-
+    /**
+     * @param {ConfiguredTrack} track
+     * @param {object} sample
+     * @param {SampleEntry} sample.sampleEntry
+     * @param {boolean} sample.keyframe
+     * @param {number | undefined} sample.duration
+     * @param {number | null} sample.compositionTimeOffset
+     * @param {Uint8Array} sample.data
+     */
     #addSample(track, sample) {
         const duration = Number(sample.duration);
         if (!Number.isFinite(duration) || duration <= 0) {
             throw new Error("sample duration must be a positive finite number");
         }
-        const compositionTimeOffset = Number(sample.compositionTimeOffset ?? 0);
-        if (!Number.isInteger(compositionTimeOffset)) {
+        const compositionTimeOffset = sample.compositionTimeOffset === null
+            ? null
+            : Number(sample.compositionTimeOffset);
+        if (compositionTimeOffset !== null && !Number.isInteger(compositionTimeOffset)) {
             throw new Error("compositionTimeOffset must be an integer");
         }
         if (sample.data.length === 0) {
@@ -303,7 +380,7 @@ export class WebCodecsFmp4Muxer {
         this.#samples.push({
             track_kind: track.kind,
             timescale: TIMESCALE,
-            sample_entry: track.sampleEntry,
+            sample_entry: sample.sampleEntry,
             duration: roundedDuration,
             keyframe: sample.keyframe,
             composition_time_offset: compositionTimeOffset,
@@ -321,6 +398,7 @@ export class WebCodecsFmp4Muxer {
     }
 }
 
+/** @param {unknown} timestamp */
 function normalizeTimestamp(timestamp) {
     const value = Number(timestamp);
     if (!Number.isFinite(value) || value < 0) {
@@ -329,6 +407,7 @@ function normalizeTimestamp(timestamp) {
     return value;
 }
 
+/** @param {WebCodecsVideoTrackConfig} config */
 function assertVideoConfig(config) {
     if (typeof config.codec !== "string" || config.codec.length === 0) {
         throw new TypeError("video.codec is required");
@@ -341,6 +420,7 @@ function assertVideoConfig(config) {
     }
 }
 
+/** @param {WebCodecsAudioTrackConfig} config */
 function assertAudioConfig(config) {
     if (typeof config.codec !== "string" || config.codec.length === 0) {
         throw new TypeError("audio.codec is required");

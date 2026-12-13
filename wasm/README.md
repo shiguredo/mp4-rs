@@ -10,7 +10,7 @@ JavaScript / TypeScript から直接呼び出すことができます。
 
 - 生ポインタの受け渡しは行わず、文字列・バイト列・ハンドル型だけを境界に出す
 - メモリの確保と解放は wasm-bindgen が管理する
-- `.d.ts` は wasm-bindgen が生成する。JSON API の型は `typescript_custom_section` で補い、npm パッケージでは Node 用エントリーの型を再エクスポートする
+- Wasm API の型定義は wasm-bindgen が生成し、JSON API の型は `typescript_custom_section` で補う。npm パッケージでは Node.js 用エントリーからこれらの型を再エクスポートし、WebCodecs 用のサブパスには手書きの型定義を提供する
 
 トラック情報・サンプル情報・サンプルエントリーは JSON 文字列として受け渡します。バイナリデータ（SPS / PPS / NALU 等）は数値配列として表現します。
 
@@ -300,7 +300,7 @@ fMP4 の初期化セグメントとメディアセグメントを生成します
 
 `sampleData` はサンプルの出現順に連結したペイロードです。muxer が要求する並び順への並べ替えはこの関数が行うため、返り値をそのまま書き込めば完全なメディアセグメントになります。
 
-`initSegment()` は「メディアセグメントを 1 つ以上生成した後」に呼ぶ必要があります。先に呼ぶと `No tracks have been observed yet` で失敗します。
+`createMediaSegment()` と `createMediaSegmentWithSidx()` には、サンプルを 1 つ以上渡してください。`initSegment()` と `mfra()` は、メディアセグメントを 1 つ以上生成する前に呼ぶと `No tracks have been observed yet` で失敗します。`mfra()` は初期化セグメントのサイズを使って位置を計算するため、ファイルの先頭に置く初期化セグメントを確定してから呼んでください。
 
 サンプル JSON に時刻は含まれないため、muxer はデコード時刻を 0 から積み上げます。途中のセグメントだけを新しい `Fmp4SegmentMuxer` に渡すと `tfdt` は 0 起点になります。途中セグメントの時刻を保つには、1 個目から順に同じ muxer に渡してください。
 
@@ -313,7 +313,7 @@ muxer.free();
 
 ### `webCodecsSampleEntry()`
 
-WebCodecs の `VideoEncoder` / `AudioEncoder` が返す `decoderConfig.description` から、`Fmp4SegmentMuxer` に渡せるサンプルエントリー JSON を生成する低レベル API です。通常は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` を使ってください。
+WebCodecs のコーデック設定から、`Fmp4SegmentMuxer` に渡せるサンプルエントリー JSON を生成する低レベル API です。通常は `@shiguredo/mp4/webcodecs` の `WebCodecsFmp4Muxer` を使ってください。
 
 ```js
 const sampleEntry = JSON.parse(webCodecsSampleEntry(JSON.stringify({
@@ -330,7 +330,11 @@ const sampleEntry = JSON.parse(webCodecsSampleEntry(JSON.stringify({
 - 映像: `avc1` / `avc3`、`hev1` / `hvc1`、`av01`、`vp8`、`vp09`
 - 音声: `mp4a` (AAC-LC)、`opus` (OpusHead)、`flac` (`fLaC` + STREAMINFO)
 
-`description` はコーデック設定のバイト列（`avcC` / `hvcC` / `av1C` / `vpcC` / AAC の AudioSpecificConfig / OpusHead / FLAC の `fLaC` + STREAMINFO）です。`vp8` と `opus` は省略できます。`flac` は必須です。`vp09` は `description` がない場合、`vp09.PP.LL.DD` の codec 文字列から `vpcC` の既定値を組み立てます。
+`description` は、外側のボックスヘッダーを除いたコーデック設定のバイト列 (`avcC` / `hvcC` / `av1C` / `vpcC` / AAC の AudioSpecificConfig / OpusHead / FLAC の `fLaC` + STREAMINFO) です。`vp8` では `description` を使いません。`opus` では省略できます。`flac` では必須です。
+
+- `av01` で `description` がない場合は、最初の AV1 キーチャンクのバイト列 (`Uint8Array`) を第 2 引数に渡します。`av1C` と幅 / 高さをシーケンスヘッダーから構築します
+- `vp09` で `description` がない場合は、`vp09.PP.LL.DD` または色情報を含む完全なコーデック文字列から `vpcC` を構築します。JSON の `colorSpace` に `decoderConfig.colorSpace` を渡した場合は、認識できる色空間の項目をコーデック文字列の値より優先します。クロマサブサンプリングはコーデック文字列で指定します
+  - プロファイル 0 / 1 は 8 ビット、2 / 3 は 10 または 12 ビットです。プロファイル 0 / 2 は 4:2:0 (00 / 01)、1 / 3 は 4:2:2 (02) または 4:4:4 (03) を指定します。色情報を省略した場合の既定値 (01) も含め、この組み合わせに合わない指定は拒否します
 
 ### `Fmp4SegmentDemuxer`
 

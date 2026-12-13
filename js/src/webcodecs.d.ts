@@ -56,10 +56,10 @@ export interface WebCodecsFmp4MuxerOptions {
 export interface WebCodecsVideoChunkOptions {
     /** `EncodedVideoChunk.duration` が null の場合に使う duration (マイクロ秒)。 */
     duration?: number;
-    /** PTS と DTS の差 (マイクロ秒)。省略時は timestamp とデコード順から計算する。 */
+    /** PTS と DTS の差 (マイクロ秒)。省略時は timestamp とデコード順から計算する。AV1 では非ゼロを指定できない。 */
     compositionTimeOffset?: number;
-    /** `VideoEncoder` の `output` が返す `decoderConfig`。description の遅延取得に使う。 */
-    decoderConfig?: Pick<VideoDecoderConfig, "description" | "codedWidth" | "codedHeight">;
+    /** `VideoEncoder` の `output` が返す `decoderConfig`。description と VP9 の色空間を取得する。 */
+    decoderConfig?: Pick<VideoDecoderConfig, "description" | "codedWidth" | "codedHeight" | "colorSpace">;
 }
 
 /**
@@ -76,6 +76,7 @@ export interface WebCodecsAudioChunkOptions {
  * WebCodecs の EncodedVideoChunk / EncodedAudioChunk から fMP4 を生成する。
  *
  * ブラウザーではインスタンスを作る前に wasm の `init()` を完了させてください。
+ * Node.js ではインスタンスを作る前に `@shiguredo/mp4` を読み込んでください。
  */
 export class WebCodecsFmp4Muxer {
     /**
@@ -85,6 +86,7 @@ export class WebCodecsFmp4Muxer {
 
     /**
      * `EncodedVideoChunk` を 1 つ追加する。
+     * AV1 で description を省略した場合は、最初のチャンクにキーフレームを渡す。
      */
     addVideoChunk(chunk: EncodedVideoChunk, options?: WebCodecsVideoChunkOptions): void;
 
@@ -94,12 +96,12 @@ export class WebCodecsFmp4Muxer {
     addAudioChunk(chunk: EncodedAudioChunk, options?: WebCodecsAudioChunkOptions): void;
 
     /**
-     * 保留中のサンプルからメディアセグメントを生成する。
+     * 保留中のサンプルからメディアセグメントを生成する。サンプルが 1 つ以上必要。
      */
     createMediaSegment(): Uint8Array;
 
     /**
-     * 保留中のサンプルから `sidx` 付きメディアセグメントを生成する。
+     * 保留中のサンプルから `sidx` 付きメディアセグメントを生成する。サンプルが 1 つ以上必要。
      */
     createMediaSegmentWithSidx(): Uint8Array;
 
@@ -112,6 +114,7 @@ export class WebCodecsFmp4Muxer {
 
     /**
      * ランダムアクセス用の `mfra` ボックスを返す。
+     * メディアセグメントを 1 つ以上生成し、ファイルの先頭に置く初期化セグメントを確定してから呼ぶ。
      */
     mfra(): Uint8Array;
 

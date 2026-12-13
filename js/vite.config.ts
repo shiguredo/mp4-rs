@@ -5,8 +5,9 @@ export default defineConfig({
     ignorePatterns: ["dist/**", "node_modules/**", "src/**"],
   },
   lint: {
-    // 手書きのエントリーは生成物と同じ階層に配置したあとに import が解決する。
-    // 梱包後のエントリーとビルド用の Node ESM スクリプトは CI のテストで検証する。
+    // 同名の .d.ts があっても手書きの .js を検査するため、tsconfig の files に明示する。
+    // tsc は rootDirs を使って dist に生成した Wasm の型定義を参照する。
+    // ビルド用の Node ESM スクリプトは CI のテストで検証する。
     ignorePatterns: ["dist/**", "node_modules/**", "src/**", "scripts/**"],
     options: {
       typeAware: true,
@@ -28,6 +29,8 @@ export default defineConfig({
       "typescript/no-floating-promises": "error",
       "typescript/consistent-type-imports": "error",
       "typescript/consistent-type-exports": "error",
+      // 型専用の import と実行時の import を分けても重複扱いしない
+      "no-duplicate-imports": ["error", { allowSeparateTypeImports: true }],
       eqeqeq: "error",
       "no-var": "error",
       "no-debugger": "error",

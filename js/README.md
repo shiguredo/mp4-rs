@@ -106,6 +106,8 @@ try {
 #### WebCodecs から fMP4 を作る
 
 WebCodecs でエンコードした映像から、fMP4 の初期化セグメントと最初のメディアセグメントを作ります。
+AV1 (`av01.0.01M.08` など) または VP9 (`vp09.00.10.08` など) を使う前に、対象の設定を `VideoEncoder.isConfigSupported()` で確認してください。
+このパッケージはエンコードを行わず、エンコーダーの出力を fMP4 に格納します。
 
 ```typescript
 import { WebCodecsFmp4Muxer, type WebCodecsVideoTrackConfig } from "@shiguredo/mp4/webcodecs";
@@ -121,9 +123,10 @@ function muxFirstVideoSegment(
 ) {
   const muxer = new WebCodecsFmp4Muxer({ video });
   try {
+    // 最初の映像フレームは encoder.encode(frame, { keyFrame: true }) でエンコードする
     // キーフレームを先頭に、VideoEncoder が出力した順にチャンクを追加する
     for (const { chunk, metadata } of outputs) {
-      // メタデータにコーデック設定があれば、チャンクと一緒に渡す
+      // コーデック設定や VP9 の色空間があれば、チャンクと一緒に渡す
       const decoderConfig = metadata?.decoderConfig;
       muxer.addVideoChunk(chunk, decoderConfig === undefined ? undefined : { decoderConfig });
     }
@@ -139,10 +142,20 @@ function muxFirstVideoSegment(
 ```
 
 後続のセグメントも作る場合は、時刻を引き継ぐために同じマルチプレクサーを使い続けます。音声を含める場合は、音声トラックを設定し、エンコード済みの音声チャンクを追加します。
+チャンクに `duration` がない場合は、`addVideoChunk()` または `addAudioChunk()` のオプションにマイクロ秒で指定します。
+各トラックの設定は、最初のチャンクを追加したときに確定します。トラックの `description` は `decoderConfig.description` より優先されます。途中でコーデック設定を変える場合は、新しいマルチプレクサーと初期化セグメントを作ります。
+
+- AV1 は `description` を渡さなくても、最初のキーフレームのシーケンスヘッダーから設定を読み取ります。AV1 の表示時刻オフセットは指定せず、共通の時刻原点から各チャンクの `duration` を足した値に `timestamp` を合わせてください。音声を先に追加する場合は、最初の音声と映像の `timestamp` を揃えてください
+  - 1 チャンクに 1 つの Temporal Unit を渡してください。エンコーダーの出力をそのまま保存するため、[AV1 の格納仕様 §2.4](https://aomediacodec.github.io/av1-isobmff/#sampleformat) で非推奨の Temporal Delimiter OBU が含まれていても削除しません
+- VP9 で `description` を省略する場合は、色空間を保持するためにエンコーダーが返す `metadata.decoderConfig` を渡してください。色空間の項目が未指定の場合は、コーデック文字列の値を使います
+  - エンコーダーが受け付けても、プロファイルとビット深度やクロマサブサンプリングが矛盾するコーデック文字列は拒否します。色情報を省略すると 4:2:0 になるため、プロファイル 1 / 3 では 4:2:2 または 4:4:4 を含む完全な文字列を指定してください
+- ファイルとして保存する場合は、初期化セグメント、メディアセグメントの順に連結します。生成した fMP4 の再生対応は、プレーヤーとコーデックの組み合わせに依存します
 
 ### Node.js で使う場合
 
-MP4 / fMP4 の読み書きは Node.js 22.14 以降でも利用できます。パッケージの読み込み時に WebAssembly を初期化するため、明示的な初期化は不要です。
+MP4 / fMP4 の読み書きは Node.js 22.14 以降でも利用できます。`@shiguredo/mp4` を読み込むと WebAssembly が初期化されるため、`init()` を呼ぶ必要はありません。
+
+`@shiguredo/mp4/webcodecs` だけを読み込んでも WebAssembly は初期化されません。`WebCodecsFmp4Muxer` を作る前に `import "@shiguredo/mp4";` または `require("@shiguredo/mp4");` を実行してください。
 
 ## ライセンス
 

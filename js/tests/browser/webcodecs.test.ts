@@ -50,13 +50,14 @@ function createFlacDescription(): Uint8Array {
 
 interface TrackInfo {
   track_id: number;
-  sample_entry?: {
-    kind: string;
-  };
+  kind: string;
 }
 
 interface SampleInfo {
   track_id: number;
+  timestamp: number;
+  duration: number;
+  keyframe: boolean;
   composition_time_offset: number | null;
   sample_entry?: {
     kind: string;
@@ -184,7 +185,7 @@ test("WebCodecs の FLAC の EncodedAudioChunk から fMP4 を生成できる", 
   }
 });
 
-test("WebCodecs の timestamp から composition offset を計算する", async () => {
+test("WebCodecs の映像と音声は時刻原点を共有し、DTS は別々に進める", async () => {
   await init();
 
   const muxer = new WebCodecsFmp4Muxer({
@@ -193,6 +194,10 @@ test("WebCodecs の timestamp から composition offset を計算する", async 
       width: 640,
       height: 480,
       description: AVC_DESCRIPTION,
+    },
+    audio: {
+      codec: "opus",
+      description: OPUS_HEAD,
     },
   });
   try {
@@ -205,7 +210,17 @@ test("WebCodecs の timestamp から composition offset を計算する", async 
         data: new Uint8Array([0, 0, 0, 1]),
       }),
     );
-    // 2 番目の PTS は DTS より 3000 マイクロ秒進んでいる。
+    // 音声の最初の PTS は映像の時刻原点より 1500 マイクロ秒後になる。
+    // duration はオプションから補い、チャンクの type にかかわらず同期サンプルにする。
+    muxer.addAudioChunk(
+      new EncodedAudioChunk({
+        type: "delta",
+        timestamp: 91500,
+        data: new Uint8Array([248, 255, 254]),
+      }),
+      { duration: 20000 },
+    );
+    // 2 番目の映像の PTS は、音声とは独立した映像の DTS より 3000 マイクロ秒進む。
     muxer.addVideoChunk(
       new EncodedVideoChunk({
         type: "delta",
@@ -217,10 +232,29 @@ test("WebCodecs の timestamp から composition offset を計算する", async 
     const mediaSegment = muxer.createMediaSegment();
     const initSegment = muxer.initSegment();
 
-    const { samples } = demuxSegments(initSegment, mediaSegment);
-    assert.equal(samples.length, 2);
-    assert.equal(samples[0]?.composition_time_offset, 0);
-    assert.equal(samples[1]?.composition_time_offset, 3000);
+    const { tracks, samples } = demuxSegments(initSegment, mediaSegment);
+    assert.lengthOf(tracks, 2);
+    assert.lengthOf(samples, 3);
+    const videoTrack = tracks.find((track) => track.kind === "video");
+    const audioTrack = tracks.find((track) => track.kind === "audio");
+    const videoSamples = samples.filter((sample) => sample.track_id === videoTrack?.track_id);
+    const audioSamples = samples.filter((sample) => sample.track_id === audioTrack?.track_id);
+    assert.deepEqual(
+      videoSamples.map((sample) => [
+        sample.timestamp,
+        sample.composition_time_offset,
+        sample.keyframe,
+      ]),
+      [
+        [0, 0, true],
+        [3000, 3000, false],
+      ],
+    );
+    assert.lengthOf(audioSamples, 1);
+    assert.equal(audioSamples[0]?.timestamp, 0);
+    assert.equal(audioSamples[0]?.composition_time_offset, 1500);
+    assert.equal(audioSamples[0]?.duration, 20000);
+    assert.equal(audioSamples[0]?.keyframe, true);
   } finally {
     muxer.free();
   }

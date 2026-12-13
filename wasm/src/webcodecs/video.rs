@@ -1,8 +1,10 @@
 //! WebCodecs の映像コーデック設定から映像サンプルエントリーを構築する
+mod av1;
+mod vp9;
+
 use shiguredo_mp4::Uint;
 use shiguredo_mp4::boxes::{
-    Av01Box, Av1cBox, Avc1Box, AvccBox, Hev1Box, Hvc1Box, HvccBox, VisualSampleEntryFields,
-    Vp08Box, Vp09Box, VpccBox,
+    Avc1Box, AvccBox, Hev1Box, Hvc1Box, HvccBox, VisualSampleEntryFields, Vp08Box, VpccBox,
 };
 
 use super::{decode_description, format_sample_entry, parse_description};
@@ -12,6 +14,7 @@ pub(super) fn build(
     value: nojson::RawJsonValue<'_, '_>,
     codec: &str,
     codec_prefix: &str,
+    key_chunk: Option<&[u8]>,
 ) -> Result<String, String> {
     match codec_prefix {
         "avc1" | "avc3" => {
@@ -50,18 +53,7 @@ pub(super) fn build(
                 }))
             }
         }
-        "av01" => {
-            let description = parse_description(value, true)?;
-            let av1c_box: Av1cBox = decode_description(b"av1C", &description)?;
-            let sample_entry = Av01Box {
-                visual: parse_visual_fields(value)?,
-                av1c_box,
-                unknown_boxes: Vec::new(),
-            };
-            Ok(format_sample_entry(|f| {
-                crate::boxes_av01::fmt_json(f, &sample_entry)
-            }))
-        }
+        "av01" => av1::build(value, key_chunk),
         "vp8" => {
             // VP8 は WebCodecs でも codec 設定を必要としない。
             let sample_entry = Vp08Box {
@@ -83,20 +75,7 @@ pub(super) fn build(
                 crate::boxes_vp08::fmt_json(f, &sample_entry)
             }))
         }
-        "vp09" => {
-            let vpcc_box = match parse_description(value, false)? {
-                description if description.is_empty() => parse_vp09_codec_string(codec)?,
-                description => decode_description(b"vpcC", &description)?,
-            };
-            let sample_entry = Vp09Box {
-                visual: parse_visual_fields(value)?,
-                vpcc_box,
-                unknown_boxes: Vec::new(),
-            };
-            Ok(format_sample_entry(|f| {
-                crate::boxes_vp09::fmt_json(f, &sample_entry)
-            }))
-        }
+        "vp09" => vp9::build(value, codec),
         _ => Err(format!(
             "unsupported WebCodecs codec: kind=video, codec={codec}"
         )),
@@ -133,42 +112,5 @@ fn parse_visual_fields(
         frame_count: VisualSampleEntryFields::DEFAULT_FRAME_COUNT,
         compressorname: VisualSampleEntryFields::NULL_COMPRESSORNAME,
         depth: VisualSampleEntryFields::DEFAULT_DEPTH,
-    })
-}
-
-/// VP9 の codec 文字列 (`vp09.PP.LL.DD`) から `vpcC` の既定値を組み立てる
-fn parse_vp09_codec_string(codec: &str) -> Result<VpccBox, String> {
-    let mut parts = codec.split('.');
-    if parts.next() != Some("vp09") {
-        return Err(format!("invalid VP9 codec string: {codec}"));
-    }
-    let profile = parts
-        .next()
-        .ok_or_else(|| format!("invalid VP9 codec string: {codec}"))?
-        .parse::<u8>()
-        .map_err(|_| format!("invalid VP9 profile: {codec}"))?;
-    let level = parts
-        .next()
-        .ok_or_else(|| format!("invalid VP9 codec string: {codec}"))?
-        .parse::<u8>()
-        .map_err(|_| format!("invalid VP9 level: {codec}"))?;
-    let bit_depth = parts
-        .next()
-        .ok_or_else(|| format!("invalid VP9 codec string: {codec}"))?
-        .parse::<u8>()
-        .map_err(|_| format!("invalid VP9 bit depth: {codec}"))?;
-    if !matches!(bit_depth, 8 | 10 | 12) {
-        return Err(format!("invalid VP9 bit depth: {bit_depth}"));
-    }
-    Ok(VpccBox {
-        profile,
-        level,
-        bit_depth: Uint::new(bit_depth),
-        chroma_subsampling: Uint::new(1),
-        video_full_range_flag: Uint::new(0),
-        colour_primaries: 1,
-        transfer_characteristics: 1,
-        matrix_coefficients: 1,
-        codec_initialization_data: Vec::new(),
     })
 }

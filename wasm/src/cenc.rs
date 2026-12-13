@@ -1,8 +1,7 @@
 //! CENC / CMAF 関連の JSON 変換
 //!
-//! `pssh` / `styp` / サンプル単位の暗号化情報 / `sinf` は、
-//! Rust 側の型をそのまま JavaScript に渡せないため、このモジュールで
-//! JSON との相互変換をまとめる。
+//! `pssh` / `styp` / サンプル単位の暗号化情報を JSON と相互変換する。
+//! 保護されたサンプルエントリーの `sinf` は `boxes_cenc_entry` で扱う。
 //!
 //! フィールド名は JavaScript 向けに camelCase とし、バイト列は数値配列で表す。
 //! スキーマは `wasm/README.md` に記載している。
@@ -120,15 +119,6 @@ fn parse_bytes<const N: usize>(
     Ok(array)
 }
 
-/// 固定長のバイト列を JSON に出力する
-fn fmt_bytes(
-    f: &mut nojson::JsonObjectFormatter<'_, '_, '_>,
-    name: &str,
-    bytes: &[u8],
-) -> std::fmt::Result {
-    f.member(name, bytes)
-}
-
 /// `pssh` ボックスを JSON に出力する
 pub(crate) fn fmt_pssh_box(
     f: &mut nojson::JsonFormatter<'_, '_>,
@@ -136,7 +126,7 @@ pub(crate) fn fmt_pssh_box(
 ) -> std::fmt::Result {
     f.object(|f| {
         f.member("version", pssh.version)?;
-        fmt_bytes(f, "systemId", &pssh.system_id)?;
+        f.member("systemId", pssh.system_id.as_slice())?;
         f.member(
             "kids",
             nojson::array(|f| {
@@ -146,7 +136,7 @@ pub(crate) fn fmt_pssh_box(
                 Ok(())
             }),
         )?;
-        fmt_bytes(f, "data", &pssh.data)
+        f.member("data", pssh.data.as_slice())
     })
 }
 
@@ -272,7 +262,7 @@ pub(crate) fn fmt_sample_encryption_info(
     info: &SampleEncryptionInfo,
 ) -> std::fmt::Result {
     f.object(|f| {
-        fmt_bytes(f, "iv", &info.iv)?;
+        f.member("iv", info.iv.as_slice())?;
         f.member(
             "subsamples",
             nojson::array(|f| {

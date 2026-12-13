@@ -43,9 +43,12 @@
   - `.d.ts` に JSON API の型定義を追加する
   - @voluntas
 - [ADD] WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する API を追加する
-  - `webCodecsSampleEntry()` が `decoderConfig.description` からサンプルエントリー JSON を構築する
+  - `webCodecsSampleEntry()` が `decoderConfig` やキーチャンクからサンプルエントリー JSON を構築する
   - npm パッケージの `@shiguredo/mp4/webcodecs` に `WebCodecsFmp4Muxer` を追加する
   - 映像は AVC / HEVC / AV1 / VP8 / VP9、音声は AAC-LC / Opus / FLAC に対応する
+  - AV1 は `description` がなければ最初のキーフレームから設定を作り、VP9 は `decoderConfig.colorSpace` とコーデック文字列の色情報を保持する
+  - VP9 のコーデック文字列から設定を作るときに、プロファイルと矛盾するビット深度やクロマサブサンプリングを拒否する
+  - @voluntas
 - [ADD] `js/` に npm パッケージ `@shiguredo/mp4` の雛形を追加する
   - ESM のみのパッケージとし、Node.js 22.14 以上では Node 用の同期初期化ラッパーにより `require()` も利用できる
   - npm への公開は未実施
@@ -304,6 +307,10 @@
 - [UPDATE] wasm のビルド手順とクレート情報を整備する
   - `ci.yml` の `test-wasm` / `build-wasm` / `test-npm` と `release.yml` の `upload-wasm-assets` で重複していた wasm のビルド、wasm-bindgen の生成、wasm-opt の最適化を `wasm/scripts/build-wasm.sh` に統一する
   - `publish = false` の内部クレートのため、Cargo パッケージのバージョンを 0.0.0 にして `rust-version` / `description` / `readme` / `homepage` / `repository` / `license` を追加する
+  - @voluntas
+- [UPDATE] Wasm のメディアセグメント作成と npm パッケージの手書きエントリーを整備する
+  - メディアセグメント作成の準備処理を共通化する
+  - WebCodecs の映像と音声のチャンク追加処理を共通化し、手書きの JavaScript エントリーを型検査に含める
   - @voluntas
 - [UPDATE] CI の runner image を最新のものに切り替える
   - `ubuntu-24.04` / `ubuntu-24.04-arm` を `ubuntu-26.04` / `ubuntu-26.04-arm` にする

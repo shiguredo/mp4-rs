@@ -8,7 +8,7 @@ fail_fast = true
 default_stages = ["pre-commit"]
 # prek install で pre-commit と pre-push の両方の Git フックを入れる
 default_install_hook_types = ["pre-commit", "pre-push"]
-exclude = { glob = ["target/**", "fuzz/target/**", "wasm/js/node_modules/**", "wasm/js/dist/**", "wasm/js/pnpm-lock.yaml"] }
+exclude = { glob = ["target/**", "fuzz/target/**", "js/node_modules/**", "js/dist/**", "js/pnpm-lock.yaml"] }
 
 # prek 組み込みフック (オフラインで動作する Rust ネイティブ実装)
 [[repos]]
@@ -100,9 +100,9 @@ priority = 20
 [[repos.hooks]]
 id = "npm-check"
 name = "vp check (npm)"
-entry = "bash -c 'cd wasm/js && ./node_modules/.bin/vp check'"
+entry = "bash -c 'cd js && ./node_modules/.bin/vp check'"
 language = "system"
-files = "wasm/js/"
+files = "^js/"
 pass_filenames = false
 priority = 30
 
@@ -110,9 +110,9 @@ priority = 30
 [[repos.hooks]]
 id = "npm-typecheck"
 name = "tsc --noEmit (npm)"
-entry = "bash -c 'cd wasm/js && ./node_modules/.bin/vp exec tsc --noEmit'"
+entry = "bash -c 'cd js && ./node_modules/.bin/vp exec tsc --noEmit'"
 language = "system"
-files = "wasm/js/"
+files = "^js/"
 pass_filenames = false
 priority = 40
 
@@ -120,9 +120,9 @@ priority = 40
 [[repos.hooks]]
 id = "npm-test"
 name = "vp test run --project node (npm)"
-entry = "bash -c 'cd wasm/js && ./node_modules/.bin/vp test run --project node'"
+entry = "bash -c 'cd js && ./node_modules/.bin/vp test run --project node'"
 language = "system"
-files = "wasm/js/"
+files = "^js/"
 pass_filenames = false
 stages = ["pre-push"]
 priority = 50

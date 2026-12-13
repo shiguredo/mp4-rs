@@ -224,39 +224,39 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: true
-          working-directory: wasm/js
+          working-directory: js
 
       - name: Install npm dependencies
         run: vp install --frozen-lockfile
-        working-directory: wasm/js
+        working-directory: js
 
       - name: Install Playwright Chromium
         run: vp exec playwright install --with-deps chromium
-        working-directory: wasm/js
+        working-directory: js
 
       - name: Build npm package
         run: vp run build
-        working-directory: wasm/js
+        working-directory: js
 
       - name: Check
         run: vp check
-        working-directory: wasm/js
+        working-directory: js
 
       - name: Type check
         run: vp exec tsc --noEmit
-        working-directory: wasm/js
+        working-directory: js
 
       - name: Test Node.js
         run: vp test run --project node
-        working-directory: wasm/js
+        working-directory: js
 
       - name: Test browser
         run: vp test run --project browser
-        working-directory: wasm/js
+        working-directory: js
 
       - name: Test package installation
         run: vp run test:install
-        working-directory: wasm/js
+        working-directory: js
 
   miri:
     name: Miri (WebAssembly)

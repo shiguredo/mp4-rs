@@ -4,10 +4,10 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 
-const packageDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+import { packageDirectory } from "./package-info.mjs";
+
 const fixturePath = resolve(packageDirectory, "tests/fixtures/black-h264-video.mp4");
 
 const requireTestScript = `const assert = require("node:assert/strict");

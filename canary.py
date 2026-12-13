@@ -132,7 +132,7 @@ def git_commit_version(new_version: str, dry_run: bool) -> None:
         "Cargo.toml",
         "Cargo.lock",
         "fuzz/Cargo.lock",
-        "wasm/js/package.json",
+        "js/package.json",
     ]
 
     if dry_run:
@@ -173,7 +173,7 @@ def main() -> None:
     args = parser.parse_args()
 
     cargo_toml_path: str = "Cargo.toml"
-    package_json_path: str = "wasm/js/package.json"
+    package_json_path: str = "js/package.json"
 
     # バージョン更新
     new_version: Optional[str] = update_version(cargo_toml_path, args.dry_run)

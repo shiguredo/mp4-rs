@@ -46,7 +46,7 @@
   - `webCodecsSampleEntry()` が `decoderConfig.description` からサンプルエントリー JSON を構築する
   - npm パッケージの `@shiguredo/mp4/webcodecs` に `WebCodecsFmp4Muxer` を追加する
   - 映像は AVC / HEVC / AV1 / VP8 / VP9、音声は AAC-LC / Opus / FLAC に対応する
-- [ADD] `wasm/js` に npm パッケージ `@shiguredo/mp4` の雛形を追加する
+- [ADD] `js/` に npm パッケージ `@shiguredo/mp4` の雛形を追加する
   - ESM のみのパッケージとし、Node.js 22.14 以上では Node 用の同期初期化ラッパーにより `require()` も利用できる
   - npm への公開は未実施
   - @voluntas
@@ -334,7 +334,7 @@
   - `fuzz_basic_types` で、ボックスが使う `FixedPointNumber` の型の組み合わせをすべて decode / encode する
   - @voluntas
 - [FIX] `canary.py` が npm パッケージのバージョンを更新しないのを修正する
-  - `canary.py` でバージョンを上げるときに `wasm/js/package.json` の `version` も同じ値に更新し、コミットに含める
+  - `canary.py` でバージョンを上げるときに npm パッケージの `version` も同じ値に更新し、コミットに含める
   - @voluntas
 - [FIX] Release ワークフローが同一タグの重複実行で失敗するのを防ぐ
   - `concurrency` で重複実行をキャンセルし、リリース作成を冪等化する

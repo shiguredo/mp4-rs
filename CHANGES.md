@@ -307,6 +307,10 @@
   - `ci.yml` の `test-wasm` / `build-wasm` / `test-npm` と `release.yml` の `upload-wasm-assets` で重複していた wasm のビルド、wasm-bindgen の生成、wasm-opt の最適化を `wasm/scripts/build-wasm.sh` に統一する
   - `publish = false` の内部クレートのため、Cargo パッケージのバージョンを 0.0.0 にして `rust-version` / `description` / `readme` / `homepage` / `repository` / `license` を追加する
   - @voluntas
+- [UPDATE] Wasm のメディアセグメント作成と npm パッケージの手書きエントリーを整備する
+  - メディアセグメント作成の準備処理を共通化する
+  - WebCodecs の映像と音声のチャンク追加処理を共通化し、手書きの JavaScript エントリーを型検査に含める
+  - @voluntas
 - [UPDATE] CI の runner image を最新のものに切り替える
   - `ubuntu-24.04` / `ubuntu-24.04-arm` を `ubuntu-26.04` / `ubuntu-26.04-arm` にする
   - `windows-2025` を Visual Studio 2026 のイメージである `windows-2025-vs2026` にする

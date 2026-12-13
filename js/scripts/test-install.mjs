@@ -10,10 +10,9 @@ import { packageDirectory } from "./package-info.mjs";
 
 const fixturePath = resolve(packageDirectory, "tests/fixtures/black-h264-video.mp4");
 
-const requireTestScript = `const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const { Mp4FileDemuxer, version } = require("@shiguredo/mp4");
-
+// 読み込み方だけを変え、どちらの経路でも同じ MP4 を読み取れることを検証する。
+function demuxTestScript(loadingMode) {
+  return `
 const mp4Path = process.env.MP4_PATH;
 assert.ok(mp4Path, "MP4_PATH is required");
 const bytes = new Uint8Array(fs.readFileSync(mp4Path));
@@ -30,37 +29,22 @@ try {
   const sample = JSON.parse(demuxer.nextSample());
   assert.equal(tracks.length, 1);
   assert.equal(sample.track_id, tracks[0].track_id);
-  console.log(\`CommonJS require passed: version=\${version()}\`);
+  console.log(\`${loadingMode} passed: version=\${version()}\`);
 } finally {
   demuxer.free();
 }
 `;
+}
+
+const requireTestScript = `const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { Mp4FileDemuxer, version } = require("@shiguredo/mp4");
+${demuxTestScript("CommonJS require")}`;
 
 const importTestScript = `import assert from "node:assert/strict";
 import fs from "node:fs";
 import { Mp4FileDemuxer, version } from "@shiguredo/mp4";
-
-const mp4Path = process.env.MP4_PATH;
-assert.ok(mp4Path, "MP4_PATH is required");
-const bytes = new Uint8Array(fs.readFileSync(mp4Path));
-const demuxer = new Mp4FileDemuxer();
-try {
-  for (;;) {
-    const requiredJson = demuxer.requiredInput();
-    if (requiredJson === undefined) break;
-    const required = JSON.parse(requiredJson);
-    const end = required.size === null ? bytes.length : required.position + required.size;
-    demuxer.handleInput(required.position, bytes.subarray(required.position, end));
-  }
-  const tracks = JSON.parse(demuxer.tracks());
-  const sample = JSON.parse(demuxer.nextSample());
-  assert.equal(tracks.length, 1);
-  assert.equal(sample.track_id, tracks[0].track_id);
-  console.log(\`ESM import passed: version=\${version()}\`);
-} finally {
-  demuxer.free();
-}
-
+${demuxTestScript("ESM import")}
 const { WebCodecsFmp4Muxer } = await import("@shiguredo/mp4/webcodecs");
 assert.equal(typeof WebCodecsFmp4Muxer, "function");
 console.log("WebCodecs subpath import passed");

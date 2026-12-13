@@ -19,10 +19,12 @@
 //! `data_size` の合計は `sample_data` の長さと一致している必要がある。
 //! サンプルデータはサンプルの出現順に連結されていてよい。
 //! 実際の `mdat` ペイロードの配置は、このモジュールが muxer の要求に合わせて並べ替える。
+use shiguredo_mp4::TrackKind;
 use shiguredo_mp4::mux::{Fmp4SegmentMuxer as Inner, Sample, SegmentMuxerOptions};
 use wasm_bindgen::prelude::*;
 
 use crate::convert::{js_error, to_u64};
+use crate::mux_options::MP4_EPOCH_OFFSET_SECS;
 use crate::mux_sample;
 
 /// fMP4 の初期化セグメントとメディアセグメントを生成する
@@ -44,7 +46,6 @@ impl Fmp4SegmentMuxer {
             to_u64(creation_timestamp_secs, "creationTimestampSecs").map_err(js_error)?;
         // MP4 の時刻は 1904 年 1 月 1 日からの秒数であり、変換時にこの定数を加算する。
         // 加算が u64 を超えないよう、上限をここで抑える
-        const MP4_EPOCH_OFFSET_SECS: u64 = 2_082_844_800;
         if creation_timestamp_secs > u64::MAX - MP4_EPOCH_OFFSET_SECS {
             return Err(JsError::new("creationTimestampSecs is too large"));
         }
@@ -98,12 +99,7 @@ impl Fmp4SegmentMuxer {
         #[wasm_bindgen(js_name = samplesJson)] samples_json: &str,
         #[wasm_bindgen(js_name = sampleData)] sample_data: &[u8],
     ) -> Result<Vec<u8>, JsError> {
-        crate::json_limit::check(samples_json)
-            .map_err(|error| JsError::new(&format!("failed to parse samples JSON: {error}")))?;
-        let samples_with_ranges = parse_json_samples(samples_json)
-            .map_err(|error| JsError::new(&format!("failed to parse samples JSON: {error}")))?;
-        let (samples, payload) = arrange_payload(samples_with_ranges, sample_data)
-            .map_err(|message| JsError::new(&message))?;
+        let (samples, payload) = prepare_media_segment(samples_json, sample_data)?;
         let metadata = self
             .inner
             .create_media_segment_metadata(&samples)
@@ -120,12 +116,7 @@ impl Fmp4SegmentMuxer {
         #[wasm_bindgen(js_name = samplesJson)] samples_json: &str,
         #[wasm_bindgen(js_name = sampleData)] sample_data: &[u8],
     ) -> Result<Vec<u8>, JsError> {
-        crate::json_limit::check(samples_json)
-            .map_err(|error| JsError::new(&format!("failed to parse samples JSON: {error}")))?;
-        let samples_with_ranges = parse_json_samples(samples_json)
-            .map_err(|error| JsError::new(&format!("failed to parse samples JSON: {error}")))?;
-        let (samples, payload) = arrange_payload(samples_with_ranges, sample_data)
-            .map_err(|message| JsError::new(&message))?;
+        let (samples, payload) = prepare_media_segment(samples_json, sample_data)?;
         let metadata = self
             .inner
             .create_media_segment_metadata_with_sidx(&samples)
@@ -162,6 +153,18 @@ fn concat(mut metadata: Vec<u8>, payload: Vec<u8>) -> Vec<u8> {
     metadata
 }
 
+/// コアを呼び出す前にサンプルの JSON を読み取り、ペイロードを配置する
+fn prepare_media_segment(
+    samples_json: &str,
+    sample_data: &[u8],
+) -> Result<(Vec<Sample>, Vec<u8>), JsError> {
+    crate::json_limit::check(samples_json)
+        .map_err(|error| JsError::new(&format!("failed to parse samples JSON: {error}")))?;
+    let samples = parse_json_samples(samples_json)
+        .map_err(|error| JsError::new(&format!("failed to parse samples JSON: {error}")))?;
+    arrange_payload(samples, sample_data).map_err(js_error)
+}
+
 /// JSON から読み取ったサンプル 1 件分の情報
 struct SampleWithSize {
     metadata: mux_sample::MuxSampleMetadata,
@@ -186,16 +189,20 @@ fn parse_json_samples(text: &str) -> Result<Vec<SampleWithSize>, nojson::JsonPar
 /// サンプルデータをトラック単位に並べ替え、各サンプルの `data_offset` を確定する
 ///
 /// muxer は同一トラックのペイロードが連続した 1 区間に並んでいることを前提とするため、
-/// トラックの初出順にペイロードを連結し直す。
+/// トラックの初出順にペイロードを連結し直す。この順序は `sidx` の参照先にも使われる。
 fn arrange_payload(
     samples: Vec<SampleWithSize>,
     sample_data: &[u8],
 ) -> Result<(Vec<Sample>, Vec<u8>), String> {
-    let mut ranges = Vec::new();
+    let mut tracks: Vec<(TrackKind, Vec<_>)> = Vec::new();
     let mut offset = 0usize;
-    for sample in &samples {
+    for SampleWithSize {
+        metadata,
+        data_size,
+    } in samples
+    {
         let end = offset
-            .checked_add(sample.data_size)
+            .checked_add(data_size)
             .ok_or_else(|| "sample data size overflow".to_string())?;
         if end > sample_data.len() {
             return Err(format!(
@@ -203,7 +210,13 @@ fn arrange_payload(
                 sample_data.len()
             ));
         }
-        ranges.push(&sample_data[offset..end]);
+        let track_kind = metadata.track_kind;
+        let sample = (metadata, &sample_data[offset..end]);
+        if let Some((_, track_samples)) = tracks.iter_mut().find(|(kind, _)| *kind == track_kind) {
+            track_samples.push(sample);
+        } else {
+            tracks.push((track_kind, vec![sample]));
+        }
         offset = end;
     }
     // 余剰バイトを取りこぼすと、呼び出し側の data_size の誤りに気付けない
@@ -214,29 +227,19 @@ fn arrange_payload(
         ));
     }
 
-    let mut ordered_kinds = Vec::new();
-    for sample in &samples {
-        if !ordered_kinds.contains(&sample.metadata.track_kind) {
-            ordered_kinds.push(sample.metadata.track_kind);
-        }
-    }
-
     let mut arranged_payload = Vec::new();
     let mut next_offset = 0u64;
     let mut mux_samples = Vec::new();
-    for track_kind in ordered_kinds {
-        for (sample, payload) in samples.iter().zip(ranges.iter()) {
-            if sample.metadata.track_kind != track_kind {
-                continue;
-            }
+    for (track_kind, track_samples) in tracks {
+        for (metadata, payload) in track_samples {
             mux_samples.push(Sample {
-                encryption_info: sample.metadata.encryption_info.clone(),
-                track_kind: sample.metadata.track_kind,
-                sample_entry: sample.metadata.sample_entry.clone(),
-                keyframe: sample.metadata.keyframe,
-                timescale: sample.metadata.timescale,
-                duration: sample.metadata.duration,
-                composition_time_offset: sample.metadata.composition_time_offset,
+                encryption_info: metadata.encryption_info,
+                track_kind,
+                sample_entry: metadata.sample_entry,
+                keyframe: metadata.keyframe,
+                timescale: metadata.timescale,
+                duration: metadata.duration,
+                composition_time_offset: metadata.composition_time_offset,
                 data_offset: next_offset,
                 data_size: payload.len(),
             });
@@ -253,7 +256,6 @@ fn arrange_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shiguredo_mp4::TrackKind;
 
     /// テスト用のサンプルメタデータを構築する
     fn build_sample(track_kind: TrackKind, data_size: usize) -> SampleWithSize {

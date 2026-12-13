@@ -5,7 +5,7 @@ export default defineConfig({
     ignorePatterns: ["dist/**", "node_modules/**", "src/**"],
   },
   lint: {
-    // WebCodecs のエントリーは import を解決できる組み立て後の配置で型検査する。
+    // 手書きのエントリーは import を解決できる組み立て後の配置で型検査する。
     // ビルド用の Node ESM スクリプトは CI のテストで検証する。
     ignorePatterns: ["dist/**", "node_modules/**", "src/**", "scripts/**"],
     options: {

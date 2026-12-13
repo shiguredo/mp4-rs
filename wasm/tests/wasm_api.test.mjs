@@ -564,8 +564,17 @@ test('fMP4 のメディアセグメントを mux して demux できる', () => 
     }
 });
 
-test('sidx 付きのメディアセグメントを生成できる', () => {
+test('sidx が最初のトラックとメディアセグメントの範囲を参照する', () => {
     const metadata = [
+        {
+            track_kind: 'audio',
+            timescale: 48000,
+            duration: 960,
+            keyframe: true,
+            composition_time_offset: null,
+            data_size: AUDIO_FRAME.length,
+            sample_entry: OPUS_ENTRY,
+        },
         {
             track_kind: 'video',
             timescale: 90000,
@@ -576,11 +585,28 @@ test('sidx 付きのメディアセグメントを生成できる', () => {
             sample_entry: AVC1_ENTRY,
         },
     ];
+    const sampleData = new Uint8Array([...AUDIO_FRAME, ...VIDEO_FRAME]);
     const muxer = new wasm.Fmp4SegmentMuxer(0);
+    const demuxer = new wasm.Fmp4SegmentDemuxer();
     try {
-        const segment = muxer.createMediaSegmentWithSidx(JSON.stringify(metadata), VIDEO_FRAME);
-        assert.ok(segment.length > VIDEO_FRAME.length, 'sidx が付与されること');
+        const segment = Buffer.from(muxer.createMediaSegmentWithSidx(JSON.stringify(metadata), sampleData));
+        demuxer.handleInitSegment(muxer.initSegment());
+        const audio = JSON.parse(demuxer.tracks()).find((track) => track.kind === 'audio');
+        assert.ok(audio, '初期化セグメントに音声トラックがあること');
+
+        const sidxSize = segment.readUInt32BE(0);
+        assert.equal(segment.toString('ascii', 4, 8), 'sidx');
+        assert.equal(segment.toString('ascii', sidxSize + 4, sidxSize + 8), 'moof');
+        // ISO/IEC 14496-12 8.16.3 の version 0 の配置で参照情報を読む。
+        assert.equal(segment.readUInt8(8), 0);
+        assert.equal(segment.readUInt32BE(12), audio.track_id);
+        assert.equal(segment.readUInt32BE(16), 48000);
+        assert.equal(segment.readUInt16BE(30), 1);
+        // 参照先には sidx 自体を含まず、moof と mdat を含む。
+        assert.equal(segment.readUInt32BE(32), segment.length - sidxSize);
+        assert.equal(segment.readUInt32BE(36), 960);
     } finally {
+        demuxer.free();
         muxer.free();
     }
 });

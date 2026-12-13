@@ -367,7 +367,35 @@ fn test_av01_empty_explicit_description_with_key_chunk_is_rejected() {
         r#"{"kind":"video","codec":"av01.0.04M.08","width":640,"height":480,"description":[]}"#;
     let error =
         build_sample_entry(config, Some(&key_chunk)).expect_err("空の明示 description は失敗する");
-    assert!(!error.is_empty(), "エラー理由が空でない");
+    assert!(
+        error.contains("av1C"),
+        "明示した av1C のデコードで失敗する: {error}"
+    );
+}
+
+#[test]
+fn test_av01_incomplete_key_chunk_is_rejected() {
+    // 実データからシーケンスヘッダーまたはフレームを取り除き、片方だけでは
+    // サンプルエントリーを構築しないことを確かめる。null は未指定として扱う。
+    let config =
+        r#"{"kind":"video","codec":"av01.0.04M.08","width":640,"height":480,"description":null}"#;
+    let chunk = av1_samples().remove(0);
+    let header = av1_config_obus();
+    let frame = chunk
+        .strip_prefix(header)
+        .expect("先頭にシーケンスヘッダーがある");
+    for (incomplete, reason) in [
+        (header, "must contain a Frame Header or Frame OBU"),
+        (
+            frame,
+            "must contain a Sequence Header OBU before the first frame",
+        ),
+        (&chunk[..chunk.len() - 1], "failed to parse AV1 key chunk"),
+    ] {
+        let error = build_sample_entry(config, Some(incomplete))
+            .expect_err("不完全なキーチャンクは拒否する");
+        assert!(error.contains(reason), "拒否理由が異なる: {error}");
+    }
 }
 
 #[test]

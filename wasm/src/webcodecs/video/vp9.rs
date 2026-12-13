@@ -194,6 +194,16 @@ fn non_null_member<'text, 'raw>(
 mod tests {
     use super::*;
 
+    /// 出力 JSON を muxer と同じ経路で読み戻して vpcC を検査する
+    fn build_vpcc(config: &str, codec: &str) -> VpccBox {
+        let config = nojson::RawJson::parse(config).expect("設定 JSON を読み取れる");
+        let json = build(config.value(), codec).expect("VP9 設定を変換できる");
+        let entry = nojson::RawJson::parse(&json).expect("出力 JSON を読み取れる");
+        vp09::parse_json(entry.value())
+            .expect("出力は muxer が解釈できる")
+            .vpcc_box
+    }
+
     #[test]
     fn test_full_codec_string_preserves_colour_fields() {
         // VP Codec ISO Media File Format Binding のコーデック文字列の例。
@@ -224,17 +234,81 @@ mod tests {
 
     #[test]
     fn test_encoder_colour_metadata_overrides_only_defined_fields() {
-        let config = nojson::RawJson::parse(
+        // null と省略は元の値を維持するが、明示された false は反映する。
+        let vpcc = build_vpcc(
             r#"{"width":64,"height":48,"colorSpace":{"primaries":"smpte170m","transfer":null,"fullRange":false}}"#,
-        )
-        .expect("設定 JSON を読み取れる");
-        let json = build(config.value(), "vp09.00.10.08.01.01.13.05.01")
-            .expect("色空間を指定した VP9 設定を変換できる");
-        let entry = nojson::RawJson::parse(&json).expect("出力 JSON を読み取れる");
-        let entry = vp09::parse_json(entry.value()).expect("出力は muxer が解釈できる");
-        assert_eq!(entry.vpcc_box.colour_primaries, 6);
-        assert_eq!(entry.vpcc_box.transfer_characteristics, 13);
-        assert_eq!(entry.vpcc_box.matrix_coefficients, 5);
-        assert!(!entry.vpcc_box.video_full_range_flag.as_bool());
+            "vp09.00.10.08.01.01.13.05.01",
+        );
+        assert_eq!(vpcc.colour_primaries, 6);
+        assert_eq!(vpcc.transfer_characteristics, 13);
+        assert_eq!(vpcc.matrix_coefficients, 5);
+        assert!(!vpcc.video_full_range_flag.as_bool());
+    }
+
+    #[test]
+    fn test_encoder_colour_names_map_to_cicp_codes() {
+        // コーデック文字列の 3 項目をすべて 2 (未指定) にして、変換漏れを検出する。
+        // 各列は独立に検査し、未知の名前でもほかの列は変換されることを確かめる。
+        for (primaries, transfer, matrix, expected) in [
+            ("bt709", "iec61966-2-1", "rgb", [1, 13, 0]),
+            ("bt470bg", "bt709", "bt470bg", [5, 1, 5]),
+            ("smpte170m", "smpte170m", "smpte170m", [6, 6, 6]),
+            ("bt2020", "pq", "bt2020-ncl", [9, 16, 9]),
+            ("smpte432", "linear", "bt709", [12, 8, 1]),
+            ("unknown", "hlg", "unknown", [2, 18, 2]),
+            ("bt2020", "unknown", "bt709", [9, 2, 1]),
+        ] {
+            let config = nojson::json(|f| {
+                f.object(|f| {
+                    f.member("width", 64)?;
+                    f.member("height", 48)?;
+                    f.member(
+                        "colorSpace",
+                        nojson::json(|f| {
+                            f.object(|f| {
+                                f.member("primaries", primaries)?;
+                                f.member("transfer", transfer)?;
+                                f.member("matrix", matrix)?;
+                                f.member("fullRange", true)
+                            })
+                        }),
+                    )
+                })
+            })
+            .to_string();
+            let vpcc = build_vpcc(&config, "vp09.01.10.08.03.02.02.02.00");
+            assert_eq!(
+                [
+                    vpcc.colour_primaries,
+                    vpcc.transfer_characteristics,
+                    vpcc.matrix_coefficients
+                ],
+                expected,
+                "色空間の変換結果が異なる: {config}"
+            );
+            assert!(vpcc.video_full_range_flag.as_bool(), "フルレンジになる");
+        }
+    }
+
+    #[test]
+    fn test_rgb_from_encoder_requires_444() {
+        // コーデック文字列だけでは有効でも、上書き後に RGB と 4:2:0 は両立しない。
+        let config =
+            nojson::RawJson::parse(r#"{"width":64,"height":48,"colorSpace":{"matrix":"rgb"}}"#)
+                .expect("設定 JSON を読み取れる");
+        let error = build(config.value(), "vp09.00.10.08").expect_err("RGB と 4:2:0 は拒否する");
+        assert!(error.contains("4:4:4"), "{error}");
+    }
+
+    #[test]
+    fn test_explicit_vpcc_takes_precedence_over_colour_metadata() {
+        // 明示した vpcC の 3 項目 (6, 6, 6) はコーデック文字列や colorSpace で上書きしない。
+        let vpcc = build_vpcc(
+            r#"{"width":64,"height":48,"description":[1,0,0,0,0,10,130,6,6,6,0,0],"colorSpace":{"primaries":"bt2020","transfer":"pq","matrix":"bt2020-ncl"}}"#,
+            "vp09.00.10.08",
+        );
+        assert_eq!(vpcc.colour_primaries, 6);
+        assert_eq!(vpcc.transfer_characteristics, 6);
+        assert_eq!(vpcc.matrix_coefficients, 6);
     }
 }

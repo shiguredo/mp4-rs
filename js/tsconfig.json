@@ -3,6 +3,7 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "rootDirs": ["src", "dist"],
     "lib": ["ES2022", "DOM", "DOM.Iterable", "ESNext.Disposable"],
     "strict": true,
     "noEmit": true,
@@ -27,7 +28,13 @@
     "noErrorTruncation": true,
     "newLine": "LF"
   },
-  "files": ["dist/node.js", "dist/webcodecs.js"],
-  "include": ["tests/**/*.ts", "scripts/**/*.mjs", "vite.config.ts", "vitest.config.ts"],
+  "files": ["src/node.js", "src/webcodecs.js"],
+  "include": [
+    "src/**/*.d.ts",
+    "tests/**/*.ts",
+    "scripts/**/*.mjs",
+    "vite.config.ts",
+    "vitest.config.ts"
+  ],
   "exclude": ["node_modules", "dist"]
 }

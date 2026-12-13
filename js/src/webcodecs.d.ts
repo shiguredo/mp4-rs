@@ -76,6 +76,7 @@ export interface WebCodecsAudioChunkOptions {
  * WebCodecs の EncodedVideoChunk / EncodedAudioChunk から fMP4 を生成する。
  *
  * ブラウザーではインスタンスを作る前に wasm の `init()` を完了させてください。
+ * Node.js ではインスタンスを作る前に `@shiguredo/mp4` を読み込んでください。
  */
 export class WebCodecsFmp4Muxer {
     /**
@@ -95,12 +96,12 @@ export class WebCodecsFmp4Muxer {
     addAudioChunk(chunk: EncodedAudioChunk, options?: WebCodecsAudioChunkOptions): void;
 
     /**
-     * 保留中のサンプルからメディアセグメントを生成する。
+     * 保留中のサンプルからメディアセグメントを生成する。サンプルが 1 つ以上必要。
      */
     createMediaSegment(): Uint8Array;
 
     /**
-     * 保留中のサンプルから `sidx` 付きメディアセグメントを生成する。
+     * 保留中のサンプルから `sidx` 付きメディアセグメントを生成する。サンプルが 1 つ以上必要。
      */
     createMediaSegmentWithSidx(): Uint8Array;
 
@@ -113,6 +114,7 @@ export class WebCodecsFmp4Muxer {
 
     /**
      * ランダムアクセス用の `mfra` ボックスを返す。
+     * メディアセグメントを 1 つ以上生成し、ファイルの先頭に置く初期化セグメントを確定してから呼ぶ。
      */
     mfra(): Uint8Array;
 

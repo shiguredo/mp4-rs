@@ -104,9 +104,7 @@ function chunkBytes(chunk: EncodedVideoChunk): Uint8Array {
 
 function requireAt<ItemType>(values: ItemType[], index: number): ItemType {
   const item = values[index];
-  if (item === undefined) {
-    throw new Error(`item ${index} is missing`);
-  }
+  assert.isDefined(item, `インデックス ${index} に要素がない`);
   return item;
 }
 
@@ -144,9 +142,7 @@ async function encodeMuxAndDemux(codec: string, keyframeFlags: boolean[]): Promi
   const payloads = encodedFrames.map((encodedFrame) => chunkBytes(encodedFrame.chunk));
   const firstFrame = requireAt(encodedFrames, 0);
   const decoderConfig = firstFrame.metadata?.decoderConfig;
-  if (decoderConfig === undefined) {
-    throw new Error(`${codec} decoder config is missing`);
-  }
+  assert.isDefined(decoderConfig, `${codec} の先頭フレームに decoderConfig がない`);
   const muxer = new WebCodecsFmp4Muxer({ video: { codec, width: WIDTH, height: HEIGHT } });
   const demuxer = new Fmp4SegmentDemuxer();
   try {
@@ -164,9 +160,7 @@ async function encodeMuxAndDemux(codec: string, keyframeFlags: boolean[]): Promi
       0,
     );
     const secondSamples = JSON.parse(demuxer.handleMediaSegment(secondSegment)) as Sample[];
-    if (firstSample.sample_entry === undefined) {
-      throw new Error("sample entry is missing");
-    }
+    assert.isDefined(firstSample.sample_entry, "先頭サンプルにサンプルエントリーがない");
     return {
       encodedFrames,
       payloads,

@@ -5,7 +5,8 @@ export default defineConfig({
     ignorePatterns: ["dist/**", "node_modules/**", "src/**"],
   },
   lint: {
-    // 手書きのエントリーは import を解決できる組み立て後の配置で型検査する。
+    // 同名の .d.ts があっても手書きの .js を検査するため、tsconfig の files に明示する。
+    // tsc は rootDirs を使って dist に生成した Wasm の型定義を参照する。
     // ビルド用の Node ESM スクリプトは CI のテストで検証する。
     ignorePatterns: ["dist/**", "node_modules/**", "src/**", "scripts/**"],
     options: {

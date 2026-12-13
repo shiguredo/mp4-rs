@@ -1,4 +1,4 @@
-//! Opus サンプルエントリー（`Opus`）の JSON 変換を提供する wasm 専用モジュール
+//! Opus サンプルエントリー (`Opus`) の JSON 変換
 
 use shiguredo_mp4::boxes::{AudioSampleEntryFields, DopsBox, OpusBox};
 
@@ -13,14 +13,14 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &OpusBox) ->
         f.member("channelCount", data.audio.channelcount)?;
         f.member(
             "sampleRate",
-            crate::boxes::sample_rate_to_json(data.audio.samplerate),
+            super::sample_rate_to_json(data.audio.samplerate),
         )?;
         f.member("sampleSize", data.audio.samplesize)?;
         f.member("outputChannelCount", data.dops_box.output_channel_count)?;
         f.member("preSkip", data.dops_box.pre_skip)?;
         f.member("inputSampleRate", data.dops_box.input_sample_rate)?;
         f.member("outputGain", data.dops_box.output_gain)?;
-        crate::boxes::fmt_unknown_boxes(f, &data.unknown_boxes)
+        super::fmt_unknown_boxes(f, &data.unknown_boxes)
     })
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn parse_json(
         Some(member) => member.try_into()?,
     };
 
-    let sample_rate = crate::boxes::sample_rate_from_json(value)?;
+    let sample_rate = super::sample_rate_from_json(value)?;
     let sample_size: u16 = value.to_member("sampleSize")?.required()?.try_into()?;
     let pre_skip: u16 = value.to_member("preSkip")?.required()?.try_into()?;
     let input_sample_rate: u32 = value.to_member("inputSampleRate")?.required()?.try_into()?;
@@ -49,7 +49,7 @@ pub(crate) fn parse_json(
 
     Ok(OpusBox {
         audio: AudioSampleEntryFields {
-            data_reference_index: crate::boxes::parse_audio_data_reference_index(value)?,
+            data_reference_index: super::parse_audio_data_reference_index(value)?,
             channelcount: channel_count,
             samplesize: sample_size,
             samplerate: sample_rate,
@@ -60,7 +60,7 @@ pub(crate) fn parse_json(
             input_sample_rate,
             output_gain,
         },
-        unknown_boxes: crate::boxes::parse_unknown_boxes(value, &[b"dOps"])?,
+        unknown_boxes: super::parse_unknown_boxes(value, &[b"dOps"])?,
     })
 }
 

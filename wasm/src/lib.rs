@@ -16,23 +16,6 @@ use wasm_bindgen::prelude::*;
 
 pub use webcodecs::web_codecs_sample_entry;
 
-mod boxes;
-mod boxes_av01;
-mod boxes_avc1;
-mod boxes_cenc_entry;
-mod boxes_enca;
-mod boxes_encv;
-mod boxes_flac;
-mod boxes_hev1;
-mod boxes_hevc;
-mod boxes_hvc1;
-mod boxes_mp4a;
-mod boxes_opus;
-mod boxes_stpp;
-mod boxes_tx3g;
-mod boxes_vp08;
-mod boxes_vp09;
-mod boxes_wvtt;
 mod cenc;
 mod convert;
 mod demux;
@@ -44,6 +27,7 @@ mod mp4_file_kind_detector;
 mod mux;
 mod mux_options;
 mod mux_sample;
+mod sample_entry;
 mod track;
 mod webcodecs;
 

@@ -1,10 +1,23 @@
-//! サンプルエントリーの JSON 変換を束ねるモジュール
+//! サンプルエントリーの JSON 変換を振り分け、変換に使う共通処理を提供する
 //!
-//! コーデックごとの変換は `boxes_<codec>` モジュールが担当する。
-//! このモジュールは次の 2 つの役割を持つ。
-//!
-//! - `SampleEntry` のバリアントから対応するモジュールを選ぶ
-//! - 複数のコーデックで共通する JSON 変換のヘルパを提供する
+//! 子モジュールがサンプルエントリーの種類ごとの JSON 変換を担当する。
+pub(crate) mod av01;
+pub(crate) mod avc1;
+pub(crate) mod cenc_entry;
+pub(crate) mod enca;
+pub(crate) mod encv;
+pub(crate) mod flac;
+pub(crate) mod hev1;
+pub(crate) mod hevc;
+pub(crate) mod hvc1;
+pub(crate) mod mp4a;
+pub(crate) mod opus;
+pub(crate) mod stpp;
+pub(crate) mod tx3g;
+pub(crate) mod vp08;
+pub(crate) mod vp09;
+pub(crate) mod wvtt;
+
 use shiguredo_mp4::boxes::{
     AudioSampleEntryFields, SampleEntry, UnknownBox, VisualSampleEntryFields,
 };
@@ -450,20 +463,20 @@ pub(crate) fn fmt_json(
     sample_entry: &SampleEntry,
 ) -> std::fmt::Result {
     match sample_entry {
-        SampleEntry::Avc1(b) => crate::boxes_avc1::fmt_json(f, b),
-        SampleEntry::Hev1(b) => crate::boxes_hev1::fmt_json(f, b),
-        SampleEntry::Hvc1(b) => crate::boxes_hvc1::fmt_json(f, b),
-        SampleEntry::Vp08(b) => crate::boxes_vp08::fmt_json(f, b),
-        SampleEntry::Vp09(b) => crate::boxes_vp09::fmt_json(f, b),
-        SampleEntry::Av01(b) => crate::boxes_av01::fmt_json(f, b),
-        SampleEntry::Opus(b) => crate::boxes_opus::fmt_json(f, b),
-        SampleEntry::Mp4a(b) => crate::boxes_mp4a::fmt_json(f, b),
-        SampleEntry::Flac(b) => crate::boxes_flac::fmt_json(f, b),
-        SampleEntry::Stpp(b) => crate::boxes_stpp::fmt_json(f, b),
-        SampleEntry::Wvtt(b) => crate::boxes_wvtt::fmt_json(f, b),
-        SampleEntry::Tx3g(b) => crate::boxes_tx3g::fmt_json(f, b),
-        SampleEntry::Encv(b) => crate::boxes_encv::fmt_json(f, b),
-        SampleEntry::Enca(b) => crate::boxes_enca::fmt_json(f, b),
+        SampleEntry::Avc1(b) => avc1::fmt_json(f, b),
+        SampleEntry::Hev1(b) => hev1::fmt_json(f, b),
+        SampleEntry::Hvc1(b) => hvc1::fmt_json(f, b),
+        SampleEntry::Vp08(b) => vp08::fmt_json(f, b),
+        SampleEntry::Vp09(b) => vp09::fmt_json(f, b),
+        SampleEntry::Av01(b) => av01::fmt_json(f, b),
+        SampleEntry::Opus(b) => opus::fmt_json(f, b),
+        SampleEntry::Mp4a(b) => mp4a::fmt_json(f, b),
+        SampleEntry::Flac(b) => flac::fmt_json(f, b),
+        SampleEntry::Stpp(b) => stpp::fmt_json(f, b),
+        SampleEntry::Wvtt(b) => wvtt::fmt_json(f, b),
+        SampleEntry::Tx3g(b) => tx3g::fmt_json(f, b),
+        SampleEntry::Encv(b) => encv::fmt_json(f, b),
+        SampleEntry::Enca(b) => enca::fmt_json(f, b),
         // 未知のサンプルエントリーは種別だけを返す。
         // ここでエラーにすると、未対応コーデックを含むファイルの他のトラックまで
         // 読めなくなってしまうため、利用側が判断できる形で情報を残す
@@ -485,20 +498,20 @@ pub(crate) fn parse_json(
     let kind_str = kind_value.to_unquoted_string_str()?;
 
     match kind_str.as_ref() {
-        "avc1" => Ok(SampleEntry::Avc1(crate::boxes_avc1::parse_json(value)?)),
-        "hev1" => Ok(SampleEntry::Hev1(crate::boxes_hev1::parse_json(value)?)),
-        "hvc1" => Ok(SampleEntry::Hvc1(crate::boxes_hvc1::parse_json(value)?)),
-        "vp08" => Ok(SampleEntry::Vp08(crate::boxes_vp08::parse_json(value)?)),
-        "vp09" => Ok(SampleEntry::Vp09(crate::boxes_vp09::parse_json(value)?)),
-        "av01" => Ok(SampleEntry::Av01(crate::boxes_av01::parse_json(value)?)),
-        "opus" => Ok(SampleEntry::Opus(crate::boxes_opus::parse_json(value)?)),
-        "mp4a" => Ok(SampleEntry::Mp4a(crate::boxes_mp4a::parse_json(value)?)),
-        "flac" => Ok(SampleEntry::Flac(crate::boxes_flac::parse_json(value)?)),
-        "stpp" => Ok(SampleEntry::Stpp(crate::boxes_stpp::parse_json(value)?)),
-        "wvtt" => Ok(SampleEntry::Wvtt(crate::boxes_wvtt::parse_json(value)?)),
-        "tx3g" => Ok(SampleEntry::Tx3g(crate::boxes_tx3g::parse_json(value)?)),
-        "encv" => Ok(SampleEntry::Encv(crate::boxes_encv::parse_json(value)?)),
-        "enca" => Ok(SampleEntry::Enca(crate::boxes_enca::parse_json(value)?)),
+        "avc1" => Ok(SampleEntry::Avc1(avc1::parse_json(value)?)),
+        "hev1" => Ok(SampleEntry::Hev1(hev1::parse_json(value)?)),
+        "hvc1" => Ok(SampleEntry::Hvc1(hvc1::parse_json(value)?)),
+        "vp08" => Ok(SampleEntry::Vp08(vp08::parse_json(value)?)),
+        "vp09" => Ok(SampleEntry::Vp09(vp09::parse_json(value)?)),
+        "av01" => Ok(SampleEntry::Av01(av01::parse_json(value)?)),
+        "opus" => Ok(SampleEntry::Opus(opus::parse_json(value)?)),
+        "mp4a" => Ok(SampleEntry::Mp4a(mp4a::parse_json(value)?)),
+        "flac" => Ok(SampleEntry::Flac(flac::parse_json(value)?)),
+        "stpp" => Ok(SampleEntry::Stpp(stpp::parse_json(value)?)),
+        "wvtt" => Ok(SampleEntry::Wvtt(wvtt::parse_json(value)?)),
+        "tx3g" => Ok(SampleEntry::Tx3g(tx3g::parse_json(value)?)),
+        "encv" => Ok(SampleEntry::Encv(encv::parse_json(value)?)),
+        "enca" => Ok(SampleEntry::Enca(enca::parse_json(value)?)),
         _ => Err(kind_value.invalid("unknown sample entry kind")),
     }
 }

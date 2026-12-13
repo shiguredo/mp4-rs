@@ -7,7 +7,7 @@ use shiguredo_mp4::boxes::{AvccBox, RootBox, StszBox};
 use shiguredo_mp4::{Decode, Encode, Mp4File, Uint};
 
 use super::build_sample_entry;
-use crate::boxes_av01 as av01;
+use crate::sample_entry::av01;
 
 /// AVC の avcC ペイロードを含む設定 JSON を作る
 fn avc_config(avcc_box: &AvccBox) -> String {

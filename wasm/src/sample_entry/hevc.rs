@@ -1,4 +1,4 @@
-//! HEVC サンプルエントリー (`hev1` / `hvc1`) の共通 JSON 変換
+//! `hev1` / `hvc1` が共有する HEVC サンプルエントリーの JSON 変換
 //!
 //! `hev1` と `hvc1` はボックスの型が違うだけで、`hvcC` の中身と JSON 表現は同じである。
 //! 片方だけを修正して片方を忘れる事故を防ぐため、変換の実装はこのモジュールに集約する。
@@ -17,7 +17,7 @@ pub(crate) fn fmt_json(
 ) -> std::fmt::Result {
     f.object(|f| {
         f.member("kind", kind)?;
-        crate::boxes::fmt_visual_sample_entry_fields(f, visual)?;
+        super::fmt_visual_sample_entry_fields(f, visual)?;
         f.member("generalProfileSpace", hvcc.general_profile_space.get())?;
         f.member("generalTierFlag", hvcc.general_tier_flag.get())?;
         f.member("generalProfileIdc", hvcc.general_profile_idc.get())?;
@@ -47,7 +47,7 @@ pub(crate) fn fmt_json(
             "naluArrays",
             nojson::json(|f| fmt_nalu_arrays(f, &hvcc.nalu_arrays)),
         )?;
-        crate::boxes::fmt_unknown_boxes(f, unknown_boxes)
+        super::fmt_unknown_boxes(f, unknown_boxes)
     })
 }
 
@@ -95,14 +95,14 @@ pub(crate) fn parse_json(
     let mut nalu_arrays = Vec::new();
     // hvcC の numOfArrays は 8 ビット
     if nalu_arrays_value.to_array()?.count() > 255 {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "naluArrays",
             "naluArrays must contain at most 255 arrays",
         ));
     }
     for nalu_array in nalu_arrays_value.to_array()? {
-        let nal_unit_type: Uint<u8, 6> = crate::boxes::uint_u8_member(nalu_array, "naluType")?;
+        let nal_unit_type: Uint<u8, 6> = super::uint_u8_member(nalu_array, "naluType")?;
         // hvcC の numNalus は 16 ビット。変換で大きな Vec を確保する前に検査する
         let units_value = nalu_array.to_member("units")?.required()?;
         if units_value.to_array()?.count() > usize::from(u16::MAX) {
@@ -149,39 +149,33 @@ pub(crate) fn parse_json(
         });
     }
 
-    let visual = crate::boxes::parse_visual_sample_entry_fields(value)?;
+    let visual = super::parse_visual_sample_entry_fields(value)?;
     let general_profile_space: Uint<u8, 2, 6> =
-        crate::boxes::uint_u8_member(value, "generalProfileSpace")?;
-    let general_tier_flag: Uint<u8, 1, 5> = crate::boxes::uint_u8_member(value, "generalTierFlag")?;
-    let general_profile_idc: Uint<u8, 5, 0> =
-        crate::boxes::uint_u8_member(value, "generalProfileIdc")?;
+        super::uint_u8_member(value, "generalProfileSpace")?;
+    let general_tier_flag: Uint<u8, 1, 5> = super::uint_u8_member(value, "generalTierFlag")?;
+    let general_profile_idc: Uint<u8, 5, 0> = super::uint_u8_member(value, "generalProfileIdc")?;
     let general_profile_compatibility_flags: u32 = value
         .to_member("generalProfileCompatibilityFlags")?
         .required()?
         .try_into()?;
     let general_constraint_indicator_flags: Uint<u64, 48> =
-        crate::boxes::uint_u64_member(value, "generalConstraintIndicatorFlags")?;
+        super::uint_u64_member(value, "generalConstraintIndicatorFlags")?;
     let general_level_idc: u8 = value.to_member("generalLevelIdc")?.required()?.try_into()?;
-    let chroma_format_idc: Uint<u8, 2> = crate::boxes::uint_u8_member(value, "chromaFormatIdc")?;
-    let bit_depth_luma_minus8: Uint<u8, 3> =
-        crate::boxes::uint_u8_member(value, "bitDepthLumaMinus8")?;
+    let chroma_format_idc: Uint<u8, 2> = super::uint_u8_member(value, "chromaFormatIdc")?;
+    let bit_depth_luma_minus8: Uint<u8, 3> = super::uint_u8_member(value, "bitDepthLumaMinus8")?;
     let bit_depth_chroma_minus8: Uint<u8, 3> =
-        crate::boxes::uint_u8_member(value, "bitDepthChromaMinus8")?;
+        super::uint_u8_member(value, "bitDepthChromaMinus8")?;
     let min_spatial_segmentation_idc: Uint<u16, 12> =
-        crate::boxes::uint_u16_member(value, "minSpatialSegmentationIdc")?;
-    let parallelism_type: Uint<u8, 2> = crate::boxes::uint_u8_member(value, "parallelismType")?;
+        super::uint_u16_member(value, "minSpatialSegmentationIdc")?;
+    let parallelism_type: Uint<u8, 2> = super::uint_u8_member(value, "parallelismType")?;
     let avg_frame_rate: u16 = value.to_member("avgFrameRate")?.required()?.try_into()?;
-    let constant_frame_rate: Uint<u8, 2, 6> =
-        crate::boxes::uint_u8_member(value, "constantFrameRate")?;
-    let num_temporal_layers: Uint<u8, 3, 3> =
-        crate::boxes::uint_u8_member(value, "numTemporalLayers")?;
-    let temporal_id_nested: Uint<u8, 1, 2> =
-        crate::boxes::uint_u8_member(value, "temporalIdNested")?;
-    let length_size_minus_one: Uint<u8, 2, 0> =
-        crate::boxes::uint_u8_member(value, "lengthSizeMinusOne")?;
+    let constant_frame_rate: Uint<u8, 2, 6> = super::uint_u8_member(value, "constantFrameRate")?;
+    let num_temporal_layers: Uint<u8, 3, 3> = super::uint_u8_member(value, "numTemporalLayers")?;
+    let temporal_id_nested: Uint<u8, 1, 2> = super::uint_u8_member(value, "temporalIdNested")?;
+    let length_size_minus_one: Uint<u8, 2, 0> = super::uint_u8_member(value, "lengthSizeMinusOne")?;
     // 2 は予約値であり、NAL ユニット長として解釈できない
     if length_size_minus_one.get() == 2 {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "lengthSizeMinusOne",
             "lengthSizeMinusOne must be 0, 1, or 3",
@@ -189,7 +183,7 @@ pub(crate) fn parse_json(
     }
     // 3 は予約値
     if constant_frame_rate.get() == 3 {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "constantFrameRate",
             "constantFrameRate must be 0, 1, or 2",
@@ -266,7 +260,7 @@ mod tests {
     /// テスト用の `hvcC` を構築する
     fn test_hvcc_box() -> (VisualSampleEntryFields, HvccBox) {
         (
-            crate::boxes::build_visual_sample_entry_fields(1920, 1080),
+            crate::sample_entry::build_visual_sample_entry_fields(1920, 1080),
             HvccBox {
                 general_profile_space: Uint::new(0),
                 general_tier_flag: Uint::new(0),

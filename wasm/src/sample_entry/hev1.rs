@@ -1,23 +1,22 @@
-//! HEV1 サンプルエントリー (`hev1`) の JSON 変換を提供するモジュール
+//! HEVC サンプルエントリー (`hev1`) の JSON 変換
 //!
-//! `hvcC` の変換は [`crate::boxes_hevc`] に集約しており、このモジュールは
-//! `hev1` 固有の `kind` と型の対応だけを担当する。
+//! `hvcC` の変換には [`super::hevc`] の共通処理を使う。
 use shiguredo_mp4::boxes::Hev1Box;
 
 /// HEV1 サンプルエントリーを JSON オブジェクトとしてフォーマットする
 pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Hev1Box) -> std::fmt::Result {
-    crate::boxes_hevc::fmt_json(f, "hev1", &data.visual, &data.hvcc_box, &data.unknown_boxes)
+    super::hevc::fmt_json(f, "hev1", &data.visual, &data.hvcc_box, &data.unknown_boxes)
 }
 
 /// JSON オブジェクトから HEV1 サンプルエントリーを構築する
 pub(crate) fn parse_json(
     value: nojson::RawJsonValue<'_, '_>,
 ) -> Result<Hev1Box, nojson::JsonParseError> {
-    let (visual, hvcc_box) = crate::boxes_hevc::parse_json(value, "hev1")?;
+    let (visual, hvcc_box) = super::hevc::parse_json(value, "hev1")?;
     Ok(Hev1Box {
         visual,
         hvcc_box,
-        unknown_boxes: crate::boxes::parse_unknown_boxes(value, &[b"hvcC"])?,
+        unknown_boxes: super::parse_unknown_boxes(value, &[b"hvcC"])?,
     })
 }
 

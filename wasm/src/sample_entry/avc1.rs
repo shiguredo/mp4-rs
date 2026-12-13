@@ -1,4 +1,4 @@
-//! AVC サンプルエントリー（`avc1`）の JSON 変換を提供するモジュール
+//! AVC サンプルエントリー (`avc1`) の JSON 変換
 
 use shiguredo_mp4::Uint;
 use shiguredo_mp4::boxes::{Avc1Box, AvccBox};
@@ -7,7 +7,7 @@ use shiguredo_mp4::boxes::{Avc1Box, AvccBox};
 pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Avc1Box) -> std::fmt::Result {
     f.object(|f| {
         f.member("kind", "avc1")?;
-        crate::boxes::fmt_visual_sample_entry_fields(f, &data.visual)?;
+        super::fmt_visual_sample_entry_fields(f, &data.visual)?;
         f.member("avcProfileIndication", data.avcc_box.avc_profile_indication)?;
         f.member("profileCompatibility", data.avcc_box.profile_compatibility)?;
         f.member("avcLevelIndication", data.avcc_box.avc_level_indication)?;
@@ -31,7 +31,7 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Avc1Box) ->
         f.member("sps", data.avcc_box.sps_list.as_slice())?;
         f.member("pps", data.avcc_box.pps_list.as_slice())?;
         f.member("spsExt", data.avcc_box.sps_ext_list.as_slice())?;
-        crate::boxes::fmt_unknown_boxes(f, &data.unknown_boxes)
+        super::fmt_unknown_boxes(f, &data.unknown_boxes)
     })
 }
 
@@ -39,7 +39,7 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Avc1Box) ->
 pub(crate) fn parse_json(
     value: nojson::RawJsonValue<'_, '_>,
 ) -> Result<Avc1Box, nojson::JsonParseError> {
-    let visual = crate::boxes::parse_visual_sample_entry_fields(value)?;
+    let visual = super::parse_visual_sample_entry_fields(value)?;
     let sps_list: Vec<Vec<u8>> = value.to_member("sps")?.required()?.try_into()?;
     let pps_list: Vec<Vec<u8>> = value.to_member("pps")?.required()?.try_into()?;
     // `sps_ext_list` は省略可能
@@ -50,14 +50,14 @@ pub(crate) fn parse_json(
     };
     // avcC の個数は SPS が 5 ビット、PPS が 8 ビットで表現される
     if sps_list.len() > 31 {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "sps",
             "sps must contain at most 31 entries",
         ));
     }
     if pps_list.len() > 255 {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "pps",
             "pps must contain at most 255 entries",
@@ -66,7 +66,7 @@ pub(crate) fn parse_json(
     // avcC の NALU 長は 16 ビットであり、それ以上の要素はエンコードできない
     for nalu in &sps_list {
         if nalu.len() > usize::from(u16::MAX) {
-            return Err(crate::boxes::invalid_member(
+            return Err(super::invalid_member(
                 value,
                 "sps",
                 "each SPS must be at most 65535 bytes",
@@ -75,7 +75,7 @@ pub(crate) fn parse_json(
     }
     for nalu in &pps_list {
         if nalu.len() > usize::from(u16::MAX) {
-            return Err(crate::boxes::invalid_member(
+            return Err(super::invalid_member(
                 value,
                 "pps",
                 "each PPS must be at most 65535 bytes",
@@ -94,42 +94,40 @@ pub(crate) fn parse_json(
         .to_member("avcLevelIndication")?
         .required()?
         .try_into()?;
-    let length_size_minus_one: Uint<u8, 2> =
-        crate::boxes::uint_u8_member(value, "lengthSizeMinusOne")?;
+    let length_size_minus_one: Uint<u8, 2> = super::uint_u8_member(value, "lengthSizeMinusOne")?;
     // 2 は予約値であり、NAL ユニット長として解釈できない
     if length_size_minus_one.get() == 2 {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "lengthSizeMinusOne",
             "lengthSizeMinusOne must be 0, 1, or 3",
         ));
     }
     // キーが無いオプションフィールドは `None` になる
-    let chroma_format: Option<Uint<u8, 2>> =
-        crate::boxes::optional_uint_u8_member(value, "chromaFormat")?;
+    let chroma_format: Option<Uint<u8, 2>> = super::optional_uint_u8_member(value, "chromaFormat")?;
     let bit_depth_luma_minus8: Option<Uint<u8, 3>> =
-        crate::boxes::optional_uint_u8_member(value, "bitDepthLumaMinus8")?;
+        super::optional_uint_u8_member(value, "bitDepthLumaMinus8")?;
     let bit_depth_chroma_minus8: Option<Uint<u8, 3>> =
-        crate::boxes::optional_uint_u8_member(value, "bitDepthChromaMinus8")?;
+        super::optional_uint_u8_member(value, "bitDepthChromaMinus8")?;
 
     // 66 / 77 / 88 以外のプロファイルは、avcC の拡張フィールドが必須である
     let high_profile = !matches!(avc_profile_indication, 66 | 77 | 88);
     if high_profile && chroma_format.is_none() {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "chromaFormat",
             "chromaFormat is required for this profile",
         ));
     }
     if high_profile && bit_depth_luma_minus8.is_none() {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "bitDepthLumaMinus8",
             "bitDepthLumaMinus8 is required for this profile",
         ));
     }
     if high_profile && bit_depth_chroma_minus8.is_none() {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "bitDepthChromaMinus8",
             "bitDepthChromaMinus8 is required for this profile",
@@ -137,7 +135,7 @@ pub(crate) fn parse_json(
     }
     // spsExt も SPS と同じ個数・長さの制約を受ける
     if sps_ext_list.len() > 255 {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "spsExt",
             "spsExt must contain at most 255 entries",
@@ -145,7 +143,7 @@ pub(crate) fn parse_json(
     }
     for nalu in &sps_ext_list {
         if nalu.len() > usize::from(u16::MAX) {
-            return Err(crate::boxes::invalid_member(
+            return Err(super::invalid_member(
                 value,
                 "spsExt",
                 "each SPS extension must be at most 65535 bytes",
@@ -154,7 +152,7 @@ pub(crate) fn parse_json(
     }
     // 66 / 77 / 88 では avcC に SPS 拡張を書かないため、指定されても無視される
     if !high_profile && !sps_ext_list.is_empty() {
-        return Err(crate::boxes::invalid_member(
+        return Err(super::invalid_member(
             value,
             "spsExt",
             "spsExt is only available for profiles other than 66, 77, and 88",
@@ -175,7 +173,7 @@ pub(crate) fn parse_json(
             bit_depth_chroma_minus8,
             sps_ext_list,
         },
-        unknown_boxes: crate::boxes::parse_unknown_boxes(value, &[b"avcC"])?,
+        unknown_boxes: super::parse_unknown_boxes(value, &[b"avcC"])?,
     })
 }
 
@@ -195,7 +193,7 @@ mod tests {
     /// オプションフィールドは `None` にしておき、必要なテストで個別に設定する
     fn test_avc1_box() -> Avc1Box {
         Avc1Box {
-            visual: crate::boxes::build_visual_sample_entry_fields(1920, 1080),
+            visual: crate::sample_entry::build_visual_sample_entry_fields(1920, 1080),
             avcc_box: AvccBox {
                 avc_profile_indication: 66,
                 profile_compatibility: 0,

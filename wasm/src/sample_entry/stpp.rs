@@ -1,4 +1,4 @@
-//! stpp サンプルエントリーの JSON 変換を提供する wasm 専用モジュール
+//! TTML サンプルエントリー (`stpp`) の JSON 変換
 
 use shiguredo_mp4::Utf8String;
 use shiguredo_mp4::boxes::StppBox;
@@ -14,7 +14,7 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &StppBox) ->
         f.member("namespace", data.namespace.get())?;
         f.member("schemaLocation", data.schema_location.get())?;
         f.member("auxiliaryMimeTypes", data.auxiliary_mime_types.get())?;
-        crate::boxes::fmt_unknown_boxes(f, &data.unknown_boxes)
+        super::fmt_unknown_boxes(f, &data.unknown_boxes)
     })
 }
 
@@ -45,7 +45,7 @@ pub(crate) fn parse_json(
     })?;
 
     Ok(StppBox {
-        data_reference_index: crate::boxes::parse_non_zero_u16_member(
+        data_reference_index: super::parse_non_zero_u16_member(
             value,
             "dataReferenceIndex",
             StppBox::DEFAULT_DATA_REFERENCE_INDEX,
@@ -53,7 +53,7 @@ pub(crate) fn parse_json(
         namespace,
         schema_location,
         auxiliary_mime_types,
-        unknown_boxes: crate::boxes::parse_unknown_boxes(value, &[])?,
+        unknown_boxes: super::parse_unknown_boxes(value, &[])?,
     })
 }
 

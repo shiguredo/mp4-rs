@@ -1,18 +1,20 @@
-//! VP8 サンプルエントリー（`vp08`）の JSON 変換を提供するモジュール
+//! VP9 サンプルエントリー (`vp09`) の JSON 変換
 
 use shiguredo_mp4::Uint;
-use shiguredo_mp4::boxes::{Vp08Box, VpccBox};
+use shiguredo_mp4::boxes::{Vp09Box, VpccBox};
 
-/// VP8 サンプルエントリーを JSON オブジェクトとしてフォーマットする
-pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Vp08Box) -> std::fmt::Result {
+/// VP9 サンプルエントリーを JSON オブジェクトとしてフォーマットする
+pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Vp09Box) -> std::fmt::Result {
     f.object(|f| {
-        f.member("kind", "vp08")?;
-        crate::boxes::fmt_visual_sample_entry_fields(f, &data.visual)?;
+        f.member("kind", "vp09")?;
+        super::fmt_visual_sample_entry_fields(f, &data.visual)?;
+        f.member("profile", data.vpcc_box.profile)?;
+        f.member("level", data.vpcc_box.level)?;
         f.member("bitDepth", data.vpcc_box.bit_depth.get())?;
         f.member("chromaSubsampling", data.vpcc_box.chroma_subsampling.get())?;
         // 旧実装は 0 / 1 の数値を出力していたが、入力側は boolean しか受け付けず
         // demux した JSON をそのまま mux に渡せなかった。出力は boolean に統一し、
-        // 入力は `crate::boxes::bool_or_int_member` で 0 / 1 も受理する
+        // 入力は `super::bool_or_int_member` で 0 / 1 も受理する
         f.member(
             "videoFullRangeFlag",
             data.vpcc_box.video_full_range_flag.as_bool(),
@@ -27,7 +29,7 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &Vp08Box) ->
             "codecInitializationData",
             data.vpcc_box.codec_initialization_data.as_slice(),
         )?;
-        crate::boxes::fmt_unknown_boxes(f, &data.unknown_boxes)
+        super::fmt_unknown_boxes(f, &data.unknown_boxes)
     })
 }
 
@@ -42,23 +44,24 @@ fn parse_codec_initialization_data(
     }
 }
 
-/// JSON オブジェクトから VP8 サンプルエントリーを構築する
+/// JSON オブジェクトから VP9 サンプルエントリーを構築する
 pub(crate) fn parse_json(
     value: nojson::RawJsonValue<'_, '_>,
-) -> Result<Vp08Box, nojson::JsonParseError> {
-    let visual = crate::boxes::parse_visual_sample_entry_fields(value)?;
-    let bit_depth: Uint<u8, 4, 4> = crate::boxes::uint_u8_member(value, "bitDepth")?;
-    // VP8 は 8 ビットのみ
-    if bit_depth.get() != 8 {
-        return Err(crate::boxes::invalid_member(
+) -> Result<Vp09Box, nojson::JsonParseError> {
+    let visual = super::parse_visual_sample_entry_fields(value)?;
+    let profile: u8 = value.to_member("profile")?.required()?.try_into()?;
+    let level: u8 = value.to_member("level")?.required()?.try_into()?;
+    let bit_depth: Uint<u8, 4, 4> = super::uint_u8_member(value, "bitDepth")?;
+    // 8 / 10 / 12 以外は仕様で定義されていない
+    if !matches!(bit_depth.get(), 8 | 10 | 12) {
+        return Err(super::invalid_member(
             value,
             "bitDepth",
-            "bitDepth must be 8 for VP8",
+            "bitDepth must be 8, 10, or 12",
         ));
     }
-    let chroma_subsampling: Uint<u8, 3, 1> =
-        crate::boxes::uint_u8_member(value, "chromaSubsampling")?;
-    let video_full_range_flag = crate::boxes::bool_or_int_member(value, "videoFullRangeFlag")?;
+    let chroma_subsampling: Uint<u8, 3, 1> = super::uint_u8_member(value, "chromaSubsampling")?;
+    let video_full_range_flag = super::bool_or_int_member(value, "videoFullRangeFlag")?;
     let colour_primaries: u8 = value.to_member("colourPrimaries")?.required()?.try_into()?;
     let transfer_characteristics: u8 = value
         .to_member("transferCharacteristics")?
@@ -70,10 +73,8 @@ pub(crate) fn parse_json(
         .try_into()?;
 
     let vpcc_box = VpccBox {
-        // VP8 は profile 0 のみなので固定値とする
-        profile: 0,
-        // VP8 に対応する level の定義がないため 0 (Undefined) とする
-        level: 0,
+        profile,
+        level,
         bit_depth,
         chroma_subsampling,
         video_full_range_flag: Uint::new(u8::from(video_full_range_flag)),
@@ -83,10 +84,10 @@ pub(crate) fn parse_json(
         codec_initialization_data: parse_codec_initialization_data(value)?,
     };
 
-    Ok(Vp08Box {
+    Ok(Vp09Box {
         visual,
         vpcc_box,
-        unknown_boxes: crate::boxes::parse_unknown_boxes(value, &[b"vpcC"])?,
+        unknown_boxes: super::parse_unknown_boxes(value, &[b"vpcC"])?,
     })
 }
 
@@ -96,12 +97,12 @@ mod tests {
     use shiguredo_mp4::boxes::VisualSampleEntryFields;
 
     #[test]
-    fn test_vp08_to_json() {
-        let sample_entry = Vp08Box {
-            visual: crate::boxes::build_visual_sample_entry_fields(1920, 1080),
+    fn test_vp09_to_json() {
+        let sample_entry = Vp09Box {
+            visual: crate::sample_entry::build_visual_sample_entry_fields(1280, 720),
             vpcc_box: VpccBox {
                 profile: 0,
-                level: 0,
+                level: 31,
                 bit_depth: Uint::new(8),
                 chroma_subsampling: Uint::new(1), // 4:2:0
                 video_full_range_flag: Uint::new(0),
@@ -115,16 +116,24 @@ mod tests {
 
         let json = nojson::json(|f| fmt_json(f, &sample_entry)).to_string();
         assert!(
-            json.contains(r#""kind":"vp08""#),
-            "kind が vp08 であること: {json}"
+            json.contains(r#""kind":"vp09""#),
+            "kind が vp09 であること: {json}"
         );
         assert!(
-            json.contains(r#""width":1920"#),
-            "width が 1920 であること: {json}"
+            json.contains(r#""width":1280"#),
+            "width が 1280 であること: {json}"
         );
         assert!(
-            json.contains(r#""height":1080"#),
-            "height が 1080 であること: {json}"
+            json.contains(r#""height":720"#),
+            "height が 720 であること: {json}"
+        );
+        assert!(
+            json.contains(r#""profile":0"#),
+            "profile が 0 であること: {json}"
+        );
+        assert!(
+            json.contains(r#""level":31"#),
+            "level が 31 であること: {json}"
         );
         assert!(
             json.contains(r#""bitDepth":8"#),
@@ -153,11 +162,13 @@ mod tests {
     }
 
     #[test]
-    fn test_json_to_vp08() {
+    fn test_json_to_vp09() {
         let json_str = r#"{
-    "kind": "vp08",
-    "width": 1920,
-    "height": 1080,
+    "kind": "vp09",
+    "width": 1280,
+    "height": 720,
+    "profile": 0,
+    "level": 31,
     "bitDepth": 8,
     "chromaSubsampling": 1,
     "videoFullRangeFlag": false,
@@ -167,18 +178,17 @@ mod tests {
 }"#;
 
         let json = nojson::RawJson::parse(json_str).expect("有効な JSON であること");
-        let sample_entry = parse_json(json.value()).expect("vp08 の JSON をパースできること");
+        let sample_entry = parse_json(json.value()).expect("vp09 の JSON をパースできること");
 
-        assert_eq!(sample_entry.visual.width, 1920, "width が 1920 であること");
-        assert_eq!(
-            sample_entry.visual.height, 1080,
-            "height が 1080 であること"
-        );
+        assert_eq!(sample_entry.visual.width, 1280, "width が 1280 であること");
+        assert_eq!(sample_entry.visual.height, 720, "height が 720 であること");
         assert_eq!(
             sample_entry.visual.data_reference_index,
             VisualSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
             "data_reference_index が既定値であること"
         );
+        assert_eq!(sample_entry.vpcc_box.profile, 0, "profile が 0 であること");
+        assert_eq!(sample_entry.vpcc_box.level, 31, "level が 31 であること");
         assert_eq!(
             sample_entry.vpcc_box.bit_depth.get(),
             8,
@@ -205,9 +215,7 @@ mod tests {
             sample_entry.vpcc_box.matrix_coefficients, 1,
             "matrixCoefficients が 1 であること"
         );
-        // JSON 表現を持たないフィールドは VP8 の固定値で補完される
-        assert_eq!(sample_entry.vpcc_box.profile, 0, "profile が 0 であること");
-        assert_eq!(sample_entry.vpcc_box.level, 0, "level が 0 であること");
+        // JSON 表現を持たないフィールドは VP9 の固定値で補完される
         assert!(
             sample_entry.vpcc_box.codec_initialization_data.is_empty(),
             "codec_initialization_data が空であること"
@@ -220,8 +228,8 @@ mod tests {
 
     /// ビット幅を超える値は、隣接フィールドを壊す前に拒否すること
     #[test]
-    fn test_json_to_vp08_rejects_out_of_range_bits() {
-        const BASE: &str = r#"{"kind":"vp08","width":640,"height":480,"bitDepth":8,"chromaSubsampling":1,"videoFullRangeFlag":false,"colourPrimaries":1,"transferCharacteristics":1,"matrixCoefficients":1}"#;
+    fn test_json_to_vp09_rejects_out_of_range_bits() {
+        const BASE: &str = r#"{"kind":"vp09","width":640,"height":480,"profile":0,"level":31,"bitDepth":8,"chromaSubsampling":1,"videoFullRangeFlag":false,"colourPrimaries":1,"transferCharacteristics":1,"matrixCoefficients":1}"#;
         let cases = [
             (r#""bitDepth":8"#, r#""bitDepth":16"#),
             (r#""bitDepth":8"#, r#""bitDepth":9"#),

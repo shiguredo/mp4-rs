@@ -1,4 +1,4 @@
-//! CENC のサンプルエントリーが持つ `sinf` / `schm` / `schi` / `tenc` の JSON 変換
+//! 保護されたサンプルエントリーの `sinf` とその子ボックスの JSON 変換
 //!
 //! `encv` / `enca` の JSON 表現で共通して使う。
 //! フィールド名は JavaScript 向けに camelCase とし、バイト列は数値配列で表す。
@@ -17,7 +17,7 @@ pub(crate) fn fmt_sinf(f: &mut nojson::JsonFormatter<'_, '_>, sinf: &SinfBox) ->
             Some(schi) => f.member("schi", nojson::json(|f| fmt_schi(f, schi)))?,
             None => f.member("schi", Option::<u8>::None)?,
         }
-        crate::boxes::fmt_unknown_boxes(f, &sinf.unknown_boxes)
+        super::fmt_unknown_boxes(f, &sinf.unknown_boxes)
     })
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn parse_sinf(
         Some(member) => Some(parse_schi(member)?),
         None => None,
     };
-    let unknown_boxes = crate::boxes::parse_unknown_boxes(value, &[b"frma", b"schm", b"schi"])?;
+    let unknown_boxes = super::parse_unknown_boxes(value, &[b"frma", b"schm", b"schi"])?;
 
     Ok(SinfBox {
         frma_box: FrmaBox { data_format },
@@ -81,7 +81,7 @@ fn fmt_schi(f: &mut nojson::JsonFormatter<'_, '_>, schi: &SchiBox) -> std::fmt::
             Some(tenc) => f.member("tenc", nojson::json(|f| fmt_tenc(f, tenc)))?,
             None => f.member("tenc", Option::<u8>::None)?,
         }
-        crate::boxes::fmt_unknown_boxes(f, &schi.unknown_boxes)
+        super::fmt_unknown_boxes(f, &schi.unknown_boxes)
     })
 }
 
@@ -91,7 +91,7 @@ fn parse_schi(value: nojson::RawJsonValue<'_, '_>) -> Result<SchiBox, nojson::Js
         Some(member) => Some(parse_tenc(member)?),
         None => None,
     };
-    let unknown_boxes = crate::boxes::parse_unknown_boxes(value, &[b"tenc"])?;
+    let unknown_boxes = super::parse_unknown_boxes(value, &[b"tenc"])?;
     Ok(SchiBox {
         tenc_box,
         unknown_boxes,
@@ -167,9 +167,9 @@ fn parse_tenc(value: nojson::RawJsonValue<'_, '_>) -> Result<TencBox, nojson::Js
     }
 
     let default_crypt_byte_block =
-        crate::boxes::optional_uint_u8_member::<4, 0>(value, "defaultCryptByteBlock")?;
+        super::optional_uint_u8_member::<4, 0>(value, "defaultCryptByteBlock")?;
     let default_skip_byte_block =
-        crate::boxes::optional_uint_u8_member::<4, 0>(value, "defaultSkipByteBlock")?;
+        super::optional_uint_u8_member::<4, 0>(value, "defaultSkipByteBlock")?;
     if default_crypt_byte_block.is_some() != default_skip_byte_block.is_some() {
         return Err(value.invalid(
             "defaultCryptByteBlock and defaultSkipByteBlock must both be present or both be absent",

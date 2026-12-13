@@ -47,6 +47,7 @@
   - npm パッケージの `@shiguredo/mp4/webcodecs` に `WebCodecsFmp4Muxer` を追加する
   - 映像は AVC / HEVC / AV1 / VP8 / VP9、音声は AAC-LC / Opus / FLAC に対応する
   - AV1 は `description` がなければ最初のキーフレームから設定を作り、VP9 は `decoderConfig.colorSpace` とコーデック文字列の色情報を保持する
+  - VP9 のコーデック文字列から設定を作るときに、プロファイルと矛盾するビット深度やクロマサブサンプリングを拒否する
   - @voluntas
 - [ADD] `js/` に npm パッケージ `@shiguredo/mp4` の雛形を追加する
   - ESM のみのパッケージとし、Node.js 22.14 以上では Node 用の同期初期化ラッパーにより `require()` も利用できる

@@ -334,6 +334,7 @@ const sampleEntry = JSON.parse(webCodecsSampleEntry(JSON.stringify({
 
 - `av01` で `description` がない場合は、最初の AV1 キーチャンクのバイト列 (`Uint8Array`) を第 2 引数に渡します。`av1C` と幅 / 高さをシーケンスヘッダーから構築します
 - `vp09` で `description` がない場合は、`vp09.PP.LL.DD` または色情報を含む完全なコーデック文字列から `vpcC` を構築します。JSON の `colorSpace` に `decoderConfig.colorSpace` を渡した場合は、認識できる色空間の項目をコーデック文字列の値より優先します。クロマサブサンプリングはコーデック文字列で指定します
+  - プロファイル 0 / 1 は 8 ビット、2 / 3 は 10 または 12 ビットです。プロファイル 0 / 2 は 4:2:0 (00 / 01)、1 / 3 は 4:2:2 (02) または 4:4:4 (03) を指定します。色情報を省略した場合の既定値 (01) も含め、この組み合わせに合わない指定は拒否します
 
 ### `Fmp4SegmentDemuxer`
 

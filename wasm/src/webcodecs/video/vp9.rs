@@ -48,11 +48,7 @@ fn parse_codec_string(codec: &str) -> Result<VpccBox, String> {
         .ok_or_else(|| format!("invalid VP9 codec string: {codec}"))?
         .parse::<u8>()
         .map_err(|_| format!("invalid VP9 bit depth: {codec}"))?;
-    if !matches!(bit_depth, 8 | 10 | 12) {
-        return Err(format!("invalid VP9 bit depth: {bit_depth}"));
-    }
-
-    // VP Codec ISO Media File Format Binding v1.0 の Codecs Parameter String では、
+    // VP Codec ISO Media File Format Binding v1.1 の Codecs Parameter String では、
     // 色情報の 5 項目をすべて省略したときだけ既定値を使用する。将来の改訂で変わる可能性がある。
     let mut colour_fields = [1, 1, 1, 1, 0];
     if parts.clone().next().is_some() {
@@ -76,9 +72,15 @@ fn parse_codec_string(codec: &str) -> Result<VpccBox, String> {
         matrix_coefficients,
         full_range,
     ] = colour_fields;
-    if chroma_subsampling > 3 {
+    // 同仕様の VP Codec Configuration Box のプロファイル表に従う。
+    // 0 と 1 はともに 4:2:0 で、クロマの位置だけが異なる。2 は 4:2:2、3 は 4:4:4。
+    // エンコーダーが受理した文字列でも、矛盾する値を vpcC に記録してはいけない。
+    if !matches!(
+        (profile, bit_depth, chroma_subsampling),
+        (0, 8, 0 | 1) | (1, 8, 2 | 3) | (2, 10 | 12, 0 | 1) | (3, 10 | 12, 2 | 3)
+    ) {
         return Err(format!(
-            "invalid VP9 chroma subsampling: {chroma_subsampling}"
+            "invalid VP9 profile {profile}, bit depth {bit_depth} and chroma subsampling {chroma_subsampling} combination"
         ));
     }
     if full_range > 1 {
@@ -214,6 +216,38 @@ mod tests {
         assert_eq!(vpcc.transfer_characteristics, 16);
         assert_eq!(vpcc.matrix_coefficients, 9);
         assert!(vpcc.video_full_range_flag.as_bool());
+    }
+
+    #[test]
+    fn test_profile_rejects_incompatible_depth_or_subsampling() {
+        // 各値が単独で範囲内でも、組み合わせが不正なら vpcC を作らない。
+        // 色情報を省略した場合も既定の 4:2:0 とプロファイルの整合を検査する。
+        for codec in [
+            "vp09.00.10.08.03.01.01.01.00",
+            "vp09.01.10.08",
+            "vp09.02.10.10.02.01.01.01.00",
+            "vp09.03.10.12.00.01.01.01.00",
+            "vp09.00.10.10",
+            "vp09.02.10.08",
+            "vp09.04.10.08",
+        ] {
+            let error = parse_codec_string(codec).expect_err("不正な組み合わせを拒否する");
+            assert!(error.contains("VP9 profile"), "{codec}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_profile_preserves_compatible_subsampling() {
+        // 4:2:0 の 2 種類の位置指定を区別し、4:2:2 と 4:4:4 もそのまま保持する。
+        for (codec, expected) in [
+            ("vp09.00.10.08.00.01.01.01.00", 0),
+            ("vp09.02.10.12", 1),
+            ("vp09.01.10.08.02.01.01.01.00", 2),
+            ("vp09.03.10.10.03.01.01.01.00", 3),
+        ] {
+            let vpcc = parse_codec_string(codec).expect("正しい組み合わせを受理する");
+            assert_eq!(vpcc.chroma_subsampling.get(), expected, "{codec}");
+        }
     }
 
     #[test]

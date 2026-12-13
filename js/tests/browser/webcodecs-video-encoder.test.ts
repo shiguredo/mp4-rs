@@ -1,6 +1,6 @@
 import { assert, test } from "vitest";
 import init, { Fmp4SegmentDemuxer } from "../../dist/mp4_wasm.js";
-import type { Sample, SampleEntry, TrackInfo } from "../../dist/mp4_wasm.js";
+import type { Sample, TrackInfo } from "../../dist/mp4_wasm.js";
 import { WebCodecsFmp4Muxer } from "../../dist/webcodecs.js";
 
 // 実ブラウザーの WebCodecs エンコーダーが出力したチャンクを、公開 API の
@@ -123,20 +123,8 @@ function sampleSummaries(samples: Sample[]) {
   ]);
 }
 
-interface MuxResult {
-  encodedFrames: EncodedFrame[];
-  payloads: Uint8Array[];
-  decoderConfig: VideoDecoderConfig;
-  tracks: TrackInfo[];
-  firstSample: Sample;
-  firstSampleEntry: SampleEntry;
-  firstPayload: Uint8Array;
-  secondSamples: Sample[];
-  secondPayloads: Uint8Array[];
-}
-
 // 最初のキーフレームだけのセグメントと残りフレームのセグメントに分けて mux し、読み戻す。
-async function encodeMuxAndDemux(codec: string, keyframeFlags: boolean[]): Promise<MuxResult> {
+async function encodeMuxAndDemux(codec: string, keyframeFlags: boolean[]) {
   await init();
   const encodedFrames = await encodeVideoFrames(codec, keyframeFlags);
   const payloads = encodedFrames.map((encodedFrame) => chunkBytes(encodedFrame.chunk));
@@ -266,6 +254,8 @@ test("実エンコーダーの VP9 出力を fMP4 にして読み戻せる", asy
 
   const entry = result.firstSampleEntry;
   assert.equal(entry.kind, "vp09", "サンプルエントリーが vp09 でない");
+  assert.equal(entry["profile"], 0, "VP9 のプロファイルが 0 でない");
+  assert.equal(entry["chromaSubsampling"], 1, "既定の 4:2:0 が保持されていない");
   assert.equal(entry["width"], WIDTH, "サンプルエントリーの幅が一致しない");
   assert.equal(entry["height"], HEIGHT, "サンプルエントリーの高さが一致しない");
   // WebCodecs の colorSpace は ISO の colour_primaries / transfer_characteristics /
@@ -288,4 +278,22 @@ test("実エンコーダーの VP9 出力を fMP4 にして読み戻せる", asy
     "2 番目のサンプル情報が一致しない",
   );
   assert.deepEqual(result.secondPayloads, result.payloads.slice(1), "2 番目のデータが一致しない");
+
+  // Chromium が矛盾した指定を受理するかどうかに依存せず、実際の 4:2:0 の出力を使う。
+  // プロファイル 0 で 4:4:4 を指定しても、誤った vpcC を書き出さない。
+  const invalidMuxer = new WebCodecsFmp4Muxer({
+    video: { codec: "vp09.00.10.08.03.01.01.01.00", width: WIDTH, height: HEIGHT },
+  });
+  try {
+    const keyChunk = requireAt(result.encodedFrames, 0).chunk;
+    assert.throws(
+      () => {
+        invalidMuxer.addVideoChunk(keyChunk, { decoderConfig: result.decoderConfig });
+      },
+      /VP9 profile/,
+      "プロファイルと矛盾するクロマサブサンプリングが拒否されない",
+    );
+  } finally {
+    invalidMuxer.free();
+  }
 });

@@ -314,6 +314,8 @@
 
 - [CHANGE] Wasm クレートをリポジトリルート直下の `wasm/` に移す
   - @voluntas
+- [CHANGE] npm パッケージをリポジトリルート直下の `js/` に移す
+  - @voluntas
 - [UPDATE] wasm のビルド手順とクレート情報を整備する
   - `ci.yml` の `test-wasm` / `build-wasm` / `test-npm` と `release.yml` の `upload-wasm-assets` で重複していた wasm のビルド、wasm-bindgen の生成、wasm-opt の最適化を `wasm/scripts/build-wasm.sh` に統一する
   - `publish = false` の内部クレートのため、Cargo パッケージのバージョンを 0.0.0 にして `rust-version` / `description` / `readme` / `homepage` / `repository` / `license` を追加する
@@ -321,6 +323,11 @@
 - [UPDATE] Wasm のサンプルエントリー変換と npm パッケージの手書きエントリーを整備する
   - サンプルエントリー変換を一つのモジュールにまとめ、メディアセグメント作成の準備処理を共通化する
   - WebCodecs の映像と音声のチャンク追加処理を共通化し、手書きの JavaScript エントリーを型検査に含める
+  - @voluntas
+- [UPDATE] ライブラリ本体で unsafe コードを禁止する
+  - @voluntas
+- [UPDATE] GitHub Actions と Rust / npm の依存ライブラリを更新する
+  - npm パッケージの CI に Node.js 26 を追加する
   - @voluntas
 - [UPDATE] CI の runner image を最新のものに切り替える
   - `ubuntu-24.04` / `ubuntu-24.04-arm` を `ubuntu-26.04` / `ubuntu-26.04-arm` にする

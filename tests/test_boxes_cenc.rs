@@ -2029,6 +2029,32 @@ mod sample_group_known_bytes_tests {
         assert_eq!(decoded, entry);
     }
 
+    /// SeigEntry: is_protected = 0 でも per_sample_iv_size = 0 なら constant IV を持ち、
+    /// 既知のバイト列にエンコードされること
+    #[test]
+    fn seig_entry_is_protected_zero_constant_iv_known_bytes() {
+        let entry = SeigEntry {
+            crypt_byte_block: Uint::new(1),
+            skip_byte_block: Uint::new(9),
+            is_protected: 0,
+            per_sample_iv_size: 0,
+            kid: KID,
+            constant_iv: Some(vec![0xAA; 16]),
+        };
+        let encoded = entry.encode_to_vec().expect("Vec への書き込みは失敗しない");
+        let mut expected = seig_fixed_prefix(1, 9, 0, 0, KID);
+        expected.push(16);
+        expected.extend_from_slice(&[0xAA; 16]);
+        assert_eq!(
+            encoded, expected,
+            "is_protected = 0 の SeigEntry のエンコード結果が既知のバイト列と一致しない"
+        );
+        let (decoded, consumed) = SeigEntry::decode(&encoded)
+            .expect("is_protected = 0 で constant IV を持つ SeigEntry をデコードできない");
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(decoded, entry);
+    }
+
     /// SgpdBox (version 0): `grouping_type` と `entry_count` の後ろに `seig` エントリーが並ぶこと
     #[test]
     fn sgpd_box_version_0_known_bytes() {
@@ -2064,6 +2090,56 @@ mod sample_group_known_bytes_tests {
 
         let (decoded, size) =
             SgpdBox::decode(&encoded).expect("SgpdBox version 0 をデコードできない");
+        assert_eq!(size, encoded.len());
+        assert_eq!(decoded, sgpd);
+    }
+
+    /// SgpdBox (version 0): is_protected = 0 の constant IV 付きエントリーの後ろに
+    /// 別のエントリーが続く入力が既知のバイト列にエンコードされ、デコードできること
+    #[test]
+    fn sgpd_box_version_0_multiple_entries_with_is_protected_zero_constant_iv() {
+        let first = SeigEntry {
+            crypt_byte_block: Uint::new(1),
+            skip_byte_block: Uint::new(9),
+            is_protected: 0,
+            per_sample_iv_size: 0,
+            kid: KID,
+            constant_iv: Some(vec![0xAA; 8]),
+        };
+        let second = SeigEntry {
+            crypt_byte_block: Uint::new(0),
+            skip_byte_block: Uint::new(0),
+            is_protected: 1,
+            per_sample_iv_size: 16,
+            kid: KID,
+            constant_iv: None,
+        };
+        let sgpd = SgpdBox {
+            version: 0,
+            grouping_type: *b"seig",
+            default_length: None,
+            entries: vec![SgpdEntry::Seig(first), SgpdEntry::Seig(second)],
+        };
+        let encoded = sgpd.encode_to_vec().expect("Vec への書き込みは失敗しない");
+        let mut expected = Vec::new();
+        // size = 8 (ヘッダー) + 4 (FullBox) + 4 (grouping_type) + 4 (entry_count)
+        //      + 29 (先頭エントリー: 20 + 1 + 8) + 20 (2 番目のエントリー)
+        expected.extend_from_slice(&69u32.to_be_bytes());
+        expected.extend_from_slice(b"sgpd");
+        // version 0, flags 0
+        expected.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        expected.extend_from_slice(b"seig");
+        expected.extend_from_slice(&2u32.to_be_bytes());
+        expected.extend_from_slice(&seig_fixed_prefix(1, 9, 0, 0, KID));
+        expected.push(8);
+        expected.extend_from_slice(&[0xAA; 8]);
+        expected.extend_from_slice(&seig_fixed_prefix(0, 0, 1, 16, KID));
+        assert_eq!(
+            encoded, expected,
+            "SgpdBox version 0 の複数エントリーのエンコード結果が既知のバイト列と一致しない"
+        );
+        let (decoded, size) = SgpdBox::decode(&encoded)
+            .expect("is_protected = 0 の constant IV 付きエントリーを含む SgpdBox version 0 をデコードできない");
         assert_eq!(size, encoded.len());
         assert_eq!(decoded, sgpd);
     }
@@ -2104,6 +2180,48 @@ mod sample_group_known_bytes_tests {
 
         let (decoded, size) = SgpdBox::decode(&encoded)
             .expect("SgpdBox version 1 (default_length あり) をデコードできない");
+        assert_eq!(size, encoded.len());
+        assert_eq!(decoded, sgpd);
+    }
+
+    /// SgpdBox (version 1, `default_length` あり): is_protected = 0 の constant IV 付き
+    /// エントリーが固定長の既知のバイト列にエンコードされ、デコードできること
+    #[test]
+    fn sgpd_box_version_1_fixed_length_with_is_protected_zero_constant_iv() {
+        let entry = SeigEntry {
+            crypt_byte_block: Uint::new(0),
+            skip_byte_block: Uint::new(0),
+            is_protected: 0,
+            per_sample_iv_size: 0,
+            kid: KID,
+            constant_iv: Some(vec![0xAA; 16]),
+        };
+        let sgpd = SgpdBox {
+            version: 1,
+            grouping_type: *b"seig",
+            default_length: Some(37),
+            entries: vec![SgpdEntry::Seig(entry)],
+        };
+        let encoded = sgpd.encode_to_vec().expect("Vec への書き込みは失敗しない");
+        let mut expected = Vec::new();
+        // size = 8 (ヘッダー) + 4 (FullBox) + 4 (grouping_type) + 4 (default_length)
+        //      + 4 (entry_count) + 37 (先頭エントリー: 20 + 1 + 16)
+        expected.extend_from_slice(&61u32.to_be_bytes());
+        expected.extend_from_slice(b"sgpd");
+        // version 1, flags 0
+        expected.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        expected.extend_from_slice(b"seig");
+        expected.extend_from_slice(&37u32.to_be_bytes());
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        expected.extend_from_slice(&seig_fixed_prefix(0, 0, 0, 0, KID));
+        expected.push(16);
+        expected.extend_from_slice(&[0xAA; 16]);
+        assert_eq!(
+            encoded, expected,
+            "SgpdBox version 1 (default_length あり) の is_protected = 0 エントリーのエンコード結果が既知のバイト列と一致しない"
+        );
+        let (decoded, size) = SgpdBox::decode(&encoded)
+            .expect("is_protected = 0 の constant IV 付きエントリーを含む SgpdBox version 1 をデコードできない");
         assert_eq!(size, encoded.len());
         assert_eq!(decoded, sgpd);
     }
@@ -2308,26 +2426,98 @@ mod sample_group_error_tests {
         }
     }
 
-    /// SeigEntry: constant IV の長さが `u8::MAX` を超える場合に InvalidInput になること
+    /// SeigEntry: 公開エンコード API が不正な保護パラメーターを InvalidInput で拒否すること
     #[test]
-    fn seig_entry_encode_with_too_large_constant_iv_is_invalid_input() {
-        let entry = SeigEntry {
-            crypt_byte_block: Uint::new(1),
-            skip_byte_block: Uint::new(9),
-            is_protected: 1,
-            per_sample_iv_size: 0,
-            kid: KID,
-            constant_iv: Some(vec![0x77; 256]),
-        };
-        let err = entry
-            .encode_to_vec()
-            .expect_err("u8 に収まらない constant IV をエンコードしてしまった");
-        assert_eq!(
-            err.kind,
-            ErrorKind::InvalidInput,
-            "エラー種別が InvalidInput ではない (reason={})",
-            err.reason,
-        );
+    fn seig_entry_encode_invalid_protection_parameters_is_invalid_input() {
+        let make =
+            |is_protected: u8, per_sample_iv_size: u8, constant_iv: Option<Vec<u8>>| SeigEntry {
+                crypt_byte_block: Uint::new(0),
+                skip_byte_block: Uint::new(0),
+                is_protected,
+                per_sample_iv_size,
+                kid: KID,
+                constant_iv,
+            };
+        let cases = [
+            ("is_protected が 2", make(2, 16, None), "is_protected"),
+            (
+                "per_sample_iv_size が 7",
+                make(1, 7, None),
+                "per_sample_iv_size",
+            ),
+            (
+                "is_protected が 0 で per_sample_iv_size が 8",
+                make(0, 8, None),
+                "per_sample_iv_size",
+            ),
+            (
+                "is_protected が 0 で per_sample_iv_size が 16",
+                make(0, 16, None),
+                "per_sample_iv_size",
+            ),
+            (
+                "is_protected が 0 で constant IV が無い",
+                make(0, 0, None),
+                "constant_iv is required",
+            ),
+            (
+                "is_protected が 1 で constant IV が無い",
+                make(1, 0, None),
+                "constant_iv is required",
+            ),
+            (
+                "constant IV の長さが 12",
+                make(0, 0, Some(vec![0xAA; 12])),
+                "constant_iv must be 8 or 16 bytes",
+            ),
+            (
+                "per-sample IV なのに constant IV がある",
+                make(1, 16, Some(vec![0xAA; 16])),
+                "constant_iv must be absent",
+            ),
+        ];
+
+        fn assert_invalid(
+            result: Result<(), shiguredo_mp4::Error>,
+            api: &str,
+            description: &str,
+            expected_reason: &str,
+        ) {
+            let err = result.expect_err(&format!("{description} の {api} のエンコードが成功した"));
+            assert_eq!(
+                err.kind,
+                ErrorKind::InvalidInput,
+                "{description} の {api} のエラー種別が InvalidInput ではない (reason={})",
+                err.reason,
+            );
+            assert!(
+                err.reason.contains(expected_reason),
+                "{description} の {api} のエラー理由が期待と異なる (reason={})",
+                err.reason,
+            );
+        }
+
+        for (description, entry, expected_reason) in cases {
+            assert_invalid(
+                entry.encoded_size().map(|_| ()),
+                "encoded_size",
+                description,
+                expected_reason,
+            );
+            assert_invalid(
+                entry.encode_to_vec().map(|_| ()),
+                "encode_to_vec",
+                description,
+                expected_reason,
+            );
+            let mut buf = [0u8; 64];
+            assert_invalid(
+                entry.encode_into(&mut buf).map(|_| ()),
+                "encode_into",
+                description,
+                expected_reason,
+            );
+        }
     }
 
     /// SeigEntry: `crypt_byte_block` / `skip_byte_block` が 4 bit の値として
@@ -2356,43 +2546,47 @@ mod sample_group_error_tests {
     /// SeigEntry: constant IV の長さが 8 / 16 以外のデコードが InvalidData になること
     #[test]
     fn seig_entry_invalid_constant_iv_size_is_invalid_data() {
-        // constant_IV_size = 12 は仕様上あり得ない長さ
-        let mut payload = seig_fixed_prefix(0x00, 0x00, 1, 0);
-        payload.push(12);
-        payload.extend_from_slice(&[0xAA; 12]);
-        let err = SeigEntry::decode(&payload)
-            .expect_err("constant IV の長さが 12 バイトの SeigEntry を受理してしまった");
-        assert_eq!(
-            err.kind,
-            ErrorKind::InvalidData,
-            "エラー種別が InvalidData ではない (reason={})",
-            err.reason,
-        );
-        assert!(
-            err.reason.contains("constant_IV_size must be 8 or 16"),
-            "constant IV の長さの検査とは別のエラーである (reason={})",
-            err.reason,
-        );
+        for is_protected in [0u8, 1] {
+            // constant_IV_size = 12 は仕様上あり得ない長さ
+            let mut payload = seig_fixed_prefix(0x00, 0x00, is_protected, 0);
+            payload.push(12);
+            payload.extend_from_slice(&[0xAA; 12]);
+            let err = SeigEntry::decode(&payload)
+                .expect_err("constant IV の長さが 12 バイトの SeigEntry を受理してしまった");
+            assert_eq!(
+                err.kind,
+                ErrorKind::InvalidData,
+                "is_protected={is_protected} のエラー種別が InvalidData ではない (reason={})",
+                err.reason,
+            );
+            assert!(
+                err.reason.contains("constant_IV_size must be 8 or 16"),
+                "is_protected={is_protected} の constant IV の長さの検査とは別のエラーである (reason={})",
+                err.reason,
+            );
+        }
     }
 
-    /// SeigEntry: `is_protected == 1 && per_sample_iv_size == 0` なのに
-    /// constant IV が無いデコードが InvalidData になること
+    /// SeigEntry: `per_sample_iv_size == 0` なのに constant IV が無いデコードが
+    /// InvalidData になること
     #[test]
     fn seig_entry_missing_constant_iv_is_invalid_data() {
-        let payload = seig_fixed_prefix(0x00, 0x00, 1, 0);
-        let err = SeigEntry::decode(&payload)
-            .expect_err("constant IV が無い SeigEntry を受理してしまった");
-        assert_eq!(
-            err.kind,
-            ErrorKind::InvalidData,
-            "エラー種別が InvalidData ではない (reason={})",
-            err.reason,
-        );
-        assert!(
-            err.reason.contains("constant_IV_size is missing"),
-            "constant IV の必須検査とは別のエラーである (reason={})",
-            err.reason,
-        );
+        for is_protected in [0u8, 1] {
+            let payload = seig_fixed_prefix(0x00, 0x00, is_protected, 0);
+            let err = SeigEntry::decode(&payload)
+                .expect_err("constant IV が無い SeigEntry を受理してしまった");
+            assert_eq!(
+                err.kind,
+                ErrorKind::InvalidData,
+                "is_protected={is_protected} のエラー種別が InvalidData ではない (reason={})",
+                err.reason,
+            );
+            assert!(
+                err.reason.contains("constant_IV_size is missing"),
+                "is_protected={is_protected} の constant IV の必須検査とは別のエラーである (reason={})",
+                err.reason,
+            );
+        }
     }
 
     /// SeigEntry: `is_protected` が 0 / 1 以外のデコードが InvalidData になること
@@ -2432,6 +2626,29 @@ mod sample_group_error_tests {
         );
     }
 
+    /// SeigEntry: is_protected = 0 で per_sample_iv_size が 8 / 16 のデコードが
+    /// InvalidData になること
+    #[test]
+    fn seig_entry_is_protected_zero_with_nonzero_iv_size_is_invalid_data() {
+        for per_sample_iv_size in [8u8, 16] {
+            let payload = seig_fixed_prefix(0x00, 0x00, 0, per_sample_iv_size);
+            let err = SeigEntry::decode(&payload).expect_err(
+                "is_protected = 0 で per_sample_iv_size が 0 以外の SeigEntry を受理してしまった",
+            );
+            assert_eq!(
+                err.kind,
+                ErrorKind::InvalidData,
+                "per_sample_iv_size={per_sample_iv_size} のエラー種別が InvalidData ではない (reason={})",
+                err.reason,
+            );
+            assert!(
+                err.reason.contains("per_sample_iv_size"),
+                "per_sample_iv_size={per_sample_iv_size} の検査とは別のエラーである (reason={})",
+                err.reason,
+            );
+        }
+    }
+
     /// SeigEntry: 固定前置が切り詰められたデコードが InvalidData になること
     #[test]
     fn seig_entry_truncated_prefix_is_invalid_data() {
@@ -2449,17 +2666,19 @@ mod sample_group_error_tests {
     /// SeigEntry: constant IV が切り詰められたデコードが InvalidData になること
     #[test]
     fn seig_entry_truncated_constant_iv_is_invalid_data() {
-        let mut payload = seig_fixed_prefix(0x00, 0x00, 1, 0);
-        // constant_IV_size = 8 だが IV のバイト列がない
-        payload.push(8);
-        let err = SeigEntry::decode(&payload)
-            .expect_err("constant IV が切り詰められた SeigEntry を受理してしまった");
-        assert_eq!(
-            err.kind,
-            ErrorKind::InvalidData,
-            "エラー種別が InvalidData ではない (reason={})",
-            err.reason,
-        );
+        for is_protected in [0u8, 1] {
+            let mut payload = seig_fixed_prefix(0x00, 0x00, is_protected, 0);
+            // constant_IV_size = 8 だが IV のバイト列がない
+            payload.push(8);
+            let err = SeigEntry::decode(&payload)
+                .expect_err("constant IV が切り詰められた SeigEntry を受理してしまった");
+            assert_eq!(
+                err.kind,
+                ErrorKind::InvalidData,
+                "is_protected={is_protected} のエラー種別が InvalidData ではない (reason={})",
+                err.reason,
+            );
+        }
     }
 
     /// SgpdBox: `seig` エントリーの `crypt_byte_block` が 4 bit を超える場合の
@@ -2563,8 +2782,8 @@ mod sample_group_error_tests {
         );
     }
 
-    /// SgpdBox: `is_protected == 1 && per_sample_iv_size == 0` なのに constant IV が
-    /// 無い `seig` エントリーのエンコードが InvalidInput になること
+    /// SgpdBox: `per_sample_iv_size == 0` なのに constant IV が無い `seig` エントリーの
+    /// エンコードが InvalidInput になること
     #[test]
     fn sgpd_box_seig_missing_constant_iv_is_invalid_input() {
         let sgpd = SgpdBox {

@@ -2687,11 +2687,26 @@ fn truncated_seig_sgpd_is_invalid_data() {
 }
 
 /// `seig` の `is_protected` が `tenc` と食い違う入力が Unsupported になること
+///
+/// `tenc` と同じ KID / constant IV / パターン値を持ち、`is_protected` だけが異なる
+/// 仕様準拠の `seig` エントリーを使う。
 #[test]
 fn seig_is_protected_mismatch_is_unsupported() {
-    let (init_segment, media_segment) = build_cenc_encrypted_segments(1);
-    let sgpd = build_seig_sgpd(&[build_seig_entry(0, 16, ROTATED_KID_A, None)], Some(20));
+    let constant_iv = [0x77u8; 16];
+    let (init_segment, media_segment) = build_cbcs_constant_iv_segments(1, &constant_iv, 1, 9);
+    let sgpd = build_seig_sgpd(
+        &[build_seig_entry_with_pattern(
+            1,
+            9,
+            0,
+            0,
+            VIDEO_KID,
+            Some(&constant_iv),
+        )],
+        None,
+    );
     let sbgp = build_seig_sbgp(&[(1, 0x1_0001)]);
+    let media_segment = remove_all_sample_aux_info(&media_segment);
     let rewritten = add_traf_sample_group_boxes(&media_segment, vec![sgpd, sbgp]);
 
     let err = demux_sample_kids(&init_segment, &rewritten)

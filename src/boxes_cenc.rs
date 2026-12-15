@@ -1279,12 +1279,13 @@ pub(crate) const SEIG_GROUPING_TYPE: [u8; 4] = *b"seig";
 ///
 /// `multi_key_flag == 1` のデコードは [`crate::ErrorKind::Unsupported`] を返す。
 /// `is_protected` が 0 / 1 以外、`Per_Sample_IV_Size` が 0 / 8 / 16 以外、
-/// constant IV の長さが 8 / 16 以外、constant IV が切り詰められている入力の
-/// デコードは [`crate::ErrorKind::InvalidData`] を返す。
+/// `is_protected == 0` で `Per_Sample_IV_Size` が 0 以外、`Per_Sample_IV_Size == 0`
+/// なのに constant IV が無い、constant IV の長さが 8 / 16 以外、constant IV が
+/// 切り詰められている入力のデコードは [`crate::ErrorKind::InvalidData`] を返す。
 ///
 /// 定義済みフィールドの後ろに追加バイトがあっても無視し、消費バイト数を返す
 /// ([`SeigEntry::decode()`])。仕様では将来の拡張を読み飛ばす必要がある。
-/// なお、ここでの扱いは ISO/IEC 23001-7:2023 6 に基づくものであり、パターン値の
+/// なお、ここでの扱いは ISO/IEC 23001-7:2023 6 および 9.1 に基づくものであり、パターン値の
 /// 解釈を含めて将来の改訂で変わる可能性がある。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SeigEntry {
@@ -1304,6 +1305,8 @@ pub struct SeigEntry {
     pub is_protected: u8,
 
     /// サンプルごとの IV サイズ (0 / 8 / 16)
+    ///
+    /// `is_protected == 0` の場合は 0 でなければならない。
     pub per_sample_iv_size: u8,
 
     /// 暗号化に使う KID (16 バイト)
@@ -1311,8 +1314,9 @@ pub struct SeigEntry {
 
     /// constant IV
     ///
-    /// `is_protected == 1 && per_sample_iv_size == 0` の場合だけ存在し、長さは
-    /// 8 / 16 バイトでなければならない。
+    /// `per_sample_iv_size == 0` の場合だけ存在し、長さは 8 / 16 バイトでなければ
+    /// ならない。`is_protected == 0` のエントリーでは `per_sample_iv_size` が 0 に
+    /// なるため、この場合も必要になる。
     pub constant_iv: Option<Vec<u8>>,
 }
 
@@ -1327,10 +1331,11 @@ impl SeigEntry {
     ///
     /// `multi_key_flag == 1` の入力は [`crate::ErrorKind::Unsupported`] を返す。
     /// `is_protected` が 0 / 1 以外、`Per_Sample_IV_Size` が 0 / 8 / 16 以外、
-    /// constant IV の長さが 8 / 16 以外、固定前置や constant IV が切り詰められた
-    /// 入力は [`crate::ErrorKind::InvalidData`] を返す。
+    /// `is_protected == 0` で `Per_Sample_IV_Size` が 0 以外、`Per_Sample_IV_Size == 0`
+    /// なのに constant IV が無い、constant IV の長さが 8 / 16 以外、固定前置や
+    /// constant IV が切り詰められた入力は [`crate::ErrorKind::InvalidData`] を返す。
     ///
-    /// なお、ここでの扱いは ISO/IEC 23001-7:2023 6 に基づくものであり、将来の改訂で
+    /// なお、ここでの扱いは ISO/IEC 23001-7:2023 6 および 9.1 に基づくものであり、将来の改訂で
     /// 変わる可能性がある。
     pub fn decode(payload: &[u8]) -> Result<(Self, usize)> {
         if payload.len() < Self::FIXED_SIZE {
@@ -1358,11 +1363,16 @@ impl SeigEntry {
                 "SeigEntry per_sample_iv_size must be 0, 8, or 16",
             ));
         }
+        if is_protected == 0 && per_sample_iv_size != 0 {
+            return Err(Error::invalid_data(
+                "SeigEntry is_protected 0 requires per_sample_iv_size 0",
+            ));
+        }
         let kid = <[u8; 16]>::try_from(&payload[4..Self::FIXED_SIZE])
             .expect("bug: the fixed prefix length is already checked");
 
         let mut offset = Self::FIXED_SIZE;
-        let constant_iv = if is_protected == 1 && per_sample_iv_size == 0 {
+        let constant_iv = if per_sample_iv_size == 0 {
             let constant_iv_size = *payload
                 .get(offset)
                 .ok_or_else(|| Error::invalid_data("SeigEntry constant_IV_size is missing"))?;
@@ -1404,12 +1414,15 @@ impl SeigEntry {
     ///
     /// 先頭 2 バイトは `multi_key_flag = 0` / reserved = 0 と
     /// `(crypt_byte_block << 4) | skip_byte_block` を書き込む。
-    /// [`SeigEntry::constant_iv`] は、`is_protected == 1 && per_sample_iv_size == 0`
-    /// の場合だけ設定すること。
+    /// [`SeigEntry::constant_iv`] は、`per_sample_iv_size == 0` の場合に設定すること。
+    /// `is_protected == 0` の場合も `per_sample_iv_size` は 0 なので必須になる。
     ///
-    /// [`Uint::new()`] は値を検証しないため、パターン値が 4 bit を超える場合と、
-    /// constant IV の長さが `u8::MAX` を超える場合は [`crate::ErrorKind::InvalidInput`] を返す。
-    /// パターン値をそのまま `u8` で計算すると上位ビットが黙って消えるため、ここで検査する。
+    /// `is_protected` が 0 / 1 以外、`per_sample_iv_size` が 0 / 8 / 16 以外、
+    /// `is_protected == 0` で `per_sample_iv_size != 0`、constant IV の有無や長さが
+    /// 仕様と合わない場合、パターン値が 4 bit を超える場合は
+    /// [`crate::ErrorKind::InvalidInput`] を返す。
+    /// パターン値をそのまま `u8` で計算すると上位ビットが黙って消えるため、`Uint::new()` の
+    /// 値もここで検査する。
     pub fn encode_to_vec(&self) -> Result<Vec<u8>> {
         let mut bytes = vec![0u8; self.encoded_size()?];
         let written = self.encode_into(&mut bytes)?;
@@ -1421,29 +1434,19 @@ impl SeigEntry {
     ///
     /// エンコードの前提条件を検査するため、不正な値では [`crate::ErrorKind::InvalidInput`] を返す。
     pub fn encoded_size(&self) -> Result<usize> {
-        if self.crypt_byte_block.get() > 0x0F {
-            return Err(Error::invalid_input(
-                "SeigEntry crypt_byte_block exceeds 4 bits",
-            ));
-        }
-        if self.skip_byte_block.get() > 0x0F {
-            return Err(Error::invalid_input(
-                "SeigEntry skip_byte_block exceeds 4 bits",
-            ));
-        }
+        check_seig_entry_for_encode(self)?;
         let constant_iv_size = match &self.constant_iv {
             None => 0,
-            Some(constant_iv) => {
-                u8::try_from(constant_iv.len()).map_err(|_| {
-                    Error::invalid_input("SeigEntry constant IV length exceeds u8::MAX")
-                })?;
-                1 + constant_iv.len()
-            }
+            Some(constant_iv) => 1 + constant_iv.len(),
         };
         Ok(Self::FIXED_SIZE + constant_iv_size)
     }
 
     /// エンコード結果を `buf` の先頭に書き、書いたバイト数を返す
+    ///
+    /// エンコードの前提条件は [`SeigEntry::encoded_size`] と同じで、不正な値では
+    /// [`crate::ErrorKind::InvalidInput`] を返す。`buf` がエンコード結果より短い場合は
+    /// [`crate::ErrorKind::InsufficientBuffer`] を返す。
     pub fn encode_into(&self, buf: &mut [u8]) -> Result<usize> {
         let size = self.encoded_size()?;
         Error::check_buffer_size(size, buf)?;
@@ -1455,9 +1458,8 @@ impl SeigEntry {
         buf[4..Self::FIXED_SIZE].copy_from_slice(&self.kid);
         let mut offset = Self::FIXED_SIZE;
         if let Some(constant_iv) = &self.constant_iv {
-            let constant_iv_size = u8::try_from(constant_iv.len()).map_err(|_| {
-                Error::invalid_input("SeigEntry constant IV length exceeds u8::MAX")
-            })?;
+            let constant_iv_size = u8::try_from(constant_iv.len())
+                .expect("bug: SeigEntry constant_iv length is validated to be 8 or 16");
             buf[offset] = constant_iv_size;
             offset += 1;
             buf[offset..offset + constant_iv.len()].copy_from_slice(constant_iv);
@@ -1468,6 +1470,12 @@ impl SeigEntry {
 }
 
 /// `seig` エントリーのエンコード内容を検査する
+///
+/// `is_protected` が 0 / 1 以外、`per_sample_iv_size` が 0 / 8 / 16 以外、
+/// `is_protected == 0` で `per_sample_iv_size != 0`、`per_sample_iv_size == 0` なのに
+/// constant IV が無い、`per_sample_iv_size != 0` なのに constant IV がある、
+/// constant IV の長さが 8 / 16 以外、パターン値が 4 bit を超える場合は
+/// [`crate::ErrorKind::InvalidInput`] を返す。
 fn check_seig_entry_for_encode(entry: &SeigEntry) -> Result<()> {
     if entry.is_protected > 1 {
         return Err(Error::invalid_input(
@@ -1477,6 +1485,11 @@ fn check_seig_entry_for_encode(entry: &SeigEntry) -> Result<()> {
     if !matches!(entry.per_sample_iv_size, 0 | 8 | 16) {
         return Err(Error::invalid_input(
             "SeigEntry per_sample_iv_size must be 0, 8, or 16",
+        ));
+    }
+    if entry.is_protected == 0 && entry.per_sample_iv_size != 0 {
+        return Err(Error::invalid_input(
+            "SeigEntry is_protected 0 requires per_sample_iv_size 0",
         ));
     }
     // `Uint::new()` は範囲を検証しないため、隣接フィールドを侵食しないようここで検査する
@@ -1490,9 +1503,9 @@ fn check_seig_entry_for_encode(entry: &SeigEntry) -> Result<()> {
             "SeigEntry skip_byte_block exceeds 4 bits",
         ));
     }
-    if entry.is_protected == 1 && entry.per_sample_iv_size == 0 {
+    if entry.per_sample_iv_size == 0 {
         let constant_iv = entry.constant_iv.as_ref().ok_or_else(|| {
-            Error::invalid_input("SeigEntry constant_iv is required when constant IV is used")
+            Error::invalid_input("SeigEntry constant_iv is required when per_sample_iv_size is 0")
         })?;
         if constant_iv.len() != 8 && constant_iv.len() != 16 {
             return Err(Error::invalid_input(
@@ -1634,7 +1647,6 @@ impl Encode for SgpdBox {
         for entry in &self.entries {
             match entry {
                 SgpdEntry::Seig(seig_entry) => {
-                    check_seig_entry_for_encode(seig_entry)?;
                     entry_sizes.push(seig_entry.encoded_size()?);
                 }
                 SgpdEntry::Unknown(bytes) => entry_sizes.push(bytes.len()),

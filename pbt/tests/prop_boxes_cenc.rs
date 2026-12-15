@@ -530,16 +530,21 @@ fn saio_box_roundtrip() -> noprop::TestResult {
 
 /// `seig` エントリーを生成する
 ///
-/// パターン値は 4 bit の任意値にし、constant IV は
-/// `is_protected == 1 && per_sample_iv_size == 0` の場合だけ持たせる。
+/// パターン値は 4 bit の任意値にする。`is_protected == 0` のときは
+/// `per_sample_iv_size` を 0 にし、`per_sample_iv_size == 0` のときは
+/// constant IV を持たせる。
 fn arb_seig_entry(ctx: &mut TestCaseContext) -> SeigEntry {
     let is_protected: u8 = noprop::sample_u64_in(ctx, 0..=1) as u8;
-    let per_sample_iv_size = match noprop::sample_u64_in(ctx, 0..=2) {
-        0 => 0u8,
-        1 => 8u8,
-        _ => 16u8,
+    let per_sample_iv_size = if is_protected == 0 {
+        0u8
+    } else {
+        match noprop::sample_u64_in(ctx, 0..=2) {
+            0 => 0u8,
+            1 => 8u8,
+            _ => 16u8,
+        }
     };
-    let constant_iv = if is_protected == 1 && per_sample_iv_size == 0 {
+    let constant_iv = if per_sample_iv_size == 0 {
         let size = if noprop::sample_bool(ctx) { 8 } else { 16 };
         Some(noprop::sample_bytes_vec(ctx, size))
     } else {
@@ -558,12 +563,12 @@ fn arb_seig_entry(ctx: &mut TestCaseContext) -> SeigEntry {
 
 /// 固定長 (20 バイト) の `seig` エントリーを生成する
 ///
-/// constant IV を持てないため、`per_sample_iv_size` は 8 / 16 に限る。
+/// constant IV を持てないため、`is_protected` は 1、`per_sample_iv_size` は 8 / 16 に限る。
 fn arb_fixed_length_seig_entry(ctx: &mut TestCaseContext) -> SeigEntry {
     SeigEntry {
         crypt_byte_block: Uint::new(noprop::sample_u64_in(ctx, 0..=0x0F) as u8),
         skip_byte_block: Uint::new(noprop::sample_u64_in(ctx, 0..=0x0F) as u8),
-        is_protected: noprop::sample_u64_in(ctx, 0..=1) as u8,
+        is_protected: 1,
         per_sample_iv_size: if noprop::sample_bool(ctx) { 8 } else { 16 },
         kid: arb_kid(ctx),
         constant_iv: None,
@@ -684,8 +689,10 @@ fn arb_sgpd_box(ctx: &mut TestCaseContext) -> SgpdBox {
 
 /// SeigEntry の encode / decode roundtrip
 ///
-/// constant IV あり・なし、`is_protected` 0 / 1、IV サイズ 0 / 8 / 16 の
-/// 組み合わせを検証する。デコードした結果が消費バイト数と一致することも確認する。
+/// 仕様上有効な組み合わせを検証する。`is_protected` は 0 / 1 で、
+/// `is_protected == 0` では IV サイズ 0 と constant IV、`is_protected == 1` では
+/// IV サイズ 0 / 8 / 16 と対応する constant IV の有無を生成する。
+/// デコードした結果が消費バイト数と一致することも確認する。
 #[test]
 fn seig_entry_roundtrip() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;

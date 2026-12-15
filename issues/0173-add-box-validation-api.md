@@ -1,7 +1,7 @@
 # ISO BMFF の box 構造検証 API と prft / ssix モデルを追加する
 
 - Created: 2026-12-15
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-15
 - Branch: feature/add-box-validation-api
 - Polished: {YYYY-MM-DD}
 
@@ -41,3 +41,10 @@ LOCMAF の受信側は、再構成した genBox の wrapped box と rawBoxes の
 - `Fmp4SegmentDemuxer` の既存の読み飛ばし、`styp()`、`Sample::data_offset` のテストが変更なく成功する。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
 - `CHANGES.md` の `## develop` に `[ADD]` を追加する。
+
+## 解決方法
+
+- `src/box_validation.rs` を追加し、`boxes::validate_box()` と `boxes::validate_top_level_boxes()` を公開した。既知の box type は型付きデコーダで検証し、未知の box type と未対応の FullBox version は ISO/IEC 14496-12:2022 4.2.2 に従って読み飛ばす
+- `moof` / `traf` の `UnknownBox` に残った既知の子 box は再帰的に検証する。再帰の深さには上限を設け、`senc` のように `tenc` の文脈が必要な box は対象外としてドキュメントに明記した。`Fmp4SegmentDemuxer` の既定動作は変更していない
+- `PrftBox` と `SsixBox` / `SsixSubsegment` / `SsixRange` を追加し、decode / encode のテストと、トップレベル box 列・未知 type / version・入れ子の子 box の検証テストを追加した。`moof` / `traf` の子 box の検証、異常な入力でのエラー、再帰の深さ制限をテストで確認している
+- `CHANGES.md` に `[ADD]` を追加し、`skills/shiguredo-mp4/SKILL.md` に検証 API と新しい box の説明を追加した

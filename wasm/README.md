@@ -292,7 +292,7 @@ fMP4 の初期化セグメントとメディアセグメントを生成します
 | `initSegment(): Uint8Array` | 初期化セグメントを返す。メディアセグメントを 1 つ以上生成した後に呼ぶ |
 | `mfra(): Uint8Array` | ランダムアクセス用の `mfra` ボックスを返す |
 
-`styp` を指定すると、`createMediaSegment()` / `createMediaSegmentWithSidx()` の返り値の先頭に `styp` が付きます。`cmaf` に `"cmfc"` を指定すると、初期化セグメントの `ftyp` が `cmfc`、メディアセグメントの `styp` が `cmfs` になります。`styp` と `cmaf` は同時に指定できません。`cmaf` を指定した場合は ISO/IEC 23000-19:2024 の制約を検査し、映像の `composition_time_offset` と `edit_list`、`stss`、`pasp`、音声の `samplesize` などが制約を満たさない場合は例外になります。
+`styp` を指定すると、`createMediaSegment()` / `createMediaSegmentWithSidx()` の返り値の先頭に `styp` が付きます。`cmaf` に `"cmfc"` を指定すると、初期化セグメントの `ftyp` が `cmfc`、メディアセグメントの `styp` が `cmfs` になります。`styp` と `cmaf` は同時に指定できません。`cmaf` を指定した場合は ISO/IEC 23000-19:2024 の制約に適合するように出力し、満たせない入力は例外になります。例えば、映像 CMAF フラグメントの先頭サンプルが同期サンプルでない場合、音声トラックのサンプルエントリーがこのライブラリが型付きで保持する AudioSampleEntry でないか `samplesize` が 16 でない場合、映像トラックのサンプルエントリーがこのライブラリが型付きで保持する VisualSampleEntry でないか `pasp` の形式が不正な場合、映像トラックの composition offset と `edit_list` の整合がとれない場合に例外になります。出力される `tkhd.flags`、字幕の `layer`、空の `stss`、`pasp` による `tkhd.width` の正規化も制約に合わせます。
 
 `psshBoxes` を指定すると、初期化セグメントの `moov` に `pssh` ボックスが書き込まれます。
 

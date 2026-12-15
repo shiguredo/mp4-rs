@@ -309,6 +309,16 @@
   - Node.js 向けのエントリーは初期化関数を公開せず、実行時のエクスポートを型定義と一致させる
   - 独立した Node.js プロジェクトに梱包物をインストールし、`NodeNext` / `lib` に `ES2022` と `ESNext.Disposable` / `types` に `node` / `skipLibCheck: false` の設定で型検査する
   - @voluntas
+- [FIX] CMAF の `cmfc` 出力を ISO/IEC 23000-19:2024 の制約に適合させる
+  - 映像・音声トラックの `tkhd.flags` を 0x000007、字幕トラックの `layer` を -1 にし、いずれのトラックも `tkhd.flags` の track_in_preview を有効にする
+  - 非同期サンプルを観測したトラックの初期化セグメントに空の `stss` を書き出す
+  - 映像 CMAF フラグメントの先頭サンプルを同期サンプルに限る
+  - 映像の `composition_time_offset` と `elst` の整合を検査し、負の composition offset と `elst` の併用、`elst` のない正の composition offset を拒否する。映像トラックに `elst` がある場合は、composition offset の有無にかかわらず `elst.media_time` が最早の presentation time と一致することを要求する
+  - `elst` を 1 エントリー、`segment_duration` 0、`media_rate` 1.0 に限る
+  - 音声トラックの全サンプルエントリーが、このライブラリが型付きで保持する AudioSampleEntry で `samplesize` が 16 であること、映像トラックの全サンプルエントリーが、このライブラリが型付きで保持する VisualSampleEntry で `pasp` の形式が正しいことを検査する
+  - 先頭の映像サンプルエントリーに `pasp` があれば、その値で `tkhd.width` をピクセルアスペクト比で正規化し、`pasp` の形式が不正な場合はエラーにする
+  - 上記の制約に違反する入力はエラーになる
+  - @voluntas
 
 ### misc
 
@@ -385,16 +395,6 @@
   - `build_seig_sample_groups` の (KID, constant IV) のグループ探索を線形探索から `BTreeMap` に変え、サンプル数 × グループ数の比較をなくす
   - `SgpdBox::encode` がエントリーをすべて `Vec<Vec<u8>>` に展開してから書き出していたのをやめ、長さを先に求めてから各エントリーを直接書く
   - 出力バイト列は変わらない
-  - @voluntas
-- [FIX] CMAF の `cmfc` 出力を ISO/IEC 23000-19:2024 の制約に適合させる
-  - 映像・音声トラックの `tkhd.flags` を 0x000007 にし、字幕トラックの `layer` を -1 にする
-  - 非同期サンプルを観測したトラックの初期化セグメントに空の `stss` を書き出す
-  - 映像 CMAF フラグメントの先頭サンプルを同期サンプルに限る
-  - 映像の `composition_time_offset` と `elst` の整合を検査し、負の composition offset と `elst` の併用、`elst` のない正の composition offset を拒否する。正の composition offset では `elst.media_time` が最早の presentation time と一致することを要求する
-  - `elst` を 1 エントリー、`segment_duration` 0、`media_rate` 1.0 に限る
-  - 音声サンプルエントリーの `samplesize` が 16 であることを検査する
-  - 映像サンプルエントリーの `pasp` を使って `tkhd.width` をピクセルアスペクト比で正規化し、`pasp` の形式が不正な場合はエラーにする
-  - 上記の制約に違反する入力は `MuxError::EncodeError` になる
   - @voluntas
 
 ## 2026.5.0

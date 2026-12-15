@@ -147,22 +147,40 @@ pub struct SegmentMuxerOptions {
     /// [`create_media_segment_metadata()`](Fmp4SegmentMuxer::create_media_segment_metadata) 系が
     /// [`MuxError::EncodeError`] を返す。
     ///
-    /// また、ISO/IEC 23000-19:2024 の次の制約を満たすように出力し、満たせない入力は
-    /// [`MuxError::EncodeError`] にする。
+    /// また、ISO/IEC 23000-19:2024 の次の制約に適合するように出力する。
+    /// 出力を調整するものと、入力を検査して満たせない場合にエラーにするものがある。
     ///
-    /// - 映像・音声トラックの `tkhd.flags` を 0x000007、字幕トラックの `layer` を -1 にする
+    /// - 映像・音声トラックの `tkhd.flags` を 0x000007、字幕トラックの `layer` を -1 にし、
+    ///   いずれのトラックも `tkhd.flags` の track_in_preview を有効にする
     /// - 非同期サンプルを観測したトラックの初期化セグメントに空の `stss` を書き出す
-    /// - 映像 CMAF フラグメントの先頭サンプルを同期サンプルにする
+    /// - 映像 CMAF フラグメントの先頭サンプルが同期サンプルでなければ
+    ///   [`MuxError::EncodeError`] を返す
     /// - 映像の `composition_time_offset` と `elst` の整合をとる。負の composition offset と
-    ///   `elst` は併用しない。正の composition offset には offset `elst` を要求し、
+    ///   `elst` は併用しない。正の composition offset があれば offset `elst` を要求する。
+    ///   映像トラックに `elst` がある場合は、composition offset の有無にかかわらず
     ///   `elst.media_time` を最早の presentation time と一致させる
     /// - `elst` を 1 エントリー、`segment_duration` 0、`media_rate` 1.0 に限る
-    /// - 音声サンプルエントリーの `samplesize` を 16 にする
-    /// - 映像サンプルエントリーに `pasp` がある場合は `tkhd.width` をピクセルアスペクト比で
-    ///   正規化する
+    /// - 音声トラックのすべてのサンプルエントリーが、このライブラリが型付きで保持する
+    ///   AudioSampleEntry であり、`samplesize` が 16 であることを要求する
+    /// - 映像トラックのすべてのサンプルエントリーが、このライブラリが型付きで保持する
+    ///   VisualSampleEntry であり、`pasp` の形式が正しいことを要求する
+    /// - 先頭の映像サンプルエントリーに `pasp` があれば、その値で `tkhd.width` を
+    ///   ピクセルアスペクト比で正規化する
+    ///
+    /// 音声トラックと字幕トラックの `elst` は構造制約だけを検査し、`media_time` の意味は
+    /// 検査しない。音声トラックの composition offset と offset edit list の整合も検査しない。
+    ///
+    /// 制約違反のエラーは基本として [`MuxError::EncodeError`] だが、
+    /// `elst.media_timescale` がトラックの timescale と一致しない場合は
+    /// [`MuxError::TimescaleMismatch`]、累積時間がオーバーフローする場合は
+    /// [`MuxError::Overflow`] を返す。
     ///
     /// エンコードされた映像・音声のビットストリームや CMAF メディアプロファイルの
-    /// 制約は検査しない。それらは利用側の責務である。
+    /// 制約は検査しない。それらは利用側の責務である。また、`pasp` がない場合の
+    /// コーデック固有の SAR (AVC / HEVC の SPS VUI 等) は扱わない。
+    ///
+    /// この制約は ISO/IEC 23000-19:2024 に基づくものであり、
+    /// 将来の改訂で変わる可能性がある。
     ///
     /// [`Self::styp`] とは同時に指定できない。
     /// 既定値は `None` で、指定しない場合の出力バイト列は変わらない。
@@ -466,6 +484,28 @@ impl Fmp4SegmentMuxer {
     /// まだどのトラックも観測されていない状態では `EmptyTracks` を返す。
     /// また、後から新しい sample entry を観測した場合は、
     /// このメソッドを再度呼ぶことで更新後の `stsd` を含む init segment を取得できる。
+    ///
+    /// [`SegmentMuxerOptions::cmaf`] を指定している場合、このメソッドは初期化
+    /// セグメントの生成時に `elst` の制約を検査する。
+    ///
+    /// - `elst` が 1 エントリー、`segment_duration` 0、`media_rate` 1.0 の構造であること
+    /// - 映像トラックに `elst` がある場合、`media_time` がこれまでに観測した最早の
+    ///   presentation time と一致すること
+    ///
+    /// 映像トラックで負の composition offset と `elst` が併用されている場合もエラーにする。
+    /// 音声トラックと字幕トラックの `elst` は構造だけを検査する。これらに違反する場合は
+    /// [`MuxError::EncodeError`] を返す。また、`elst.media_timescale` がトラックの
+    /// timescale と一致しない場合は [`MuxError::TimescaleMismatch`] を返す。
+    ///
+    /// サンプルエントリーの種別、音声の `samplesize`、映像の `pasp` の制約は
+    /// [`create_media_segment_metadata()`](Self::create_media_segment_metadata) 系が
+    /// メディアセグメントを生成するときに検査する。これらの CMAF の制約に違反する
+    /// サンプルエントリーはメディアセグメント生成時に拒否され、初期化セグメント
+    /// 生成時まで保持されない。非同期サンプルを観測した後に初期化セグメントを
+    /// 出力済みの場合は、このメソッドを呼び直して空の `stss` を反映した初期化
+    /// セグメントを取得する。
+    /// また、`pasp` による正規化幅が `tkhd.width` の `i16` 上限を超える場合は、
+    /// 初期化セグメント生成時に [`MuxError::EncodeError`] を返す。
     pub fn init_segment_bytes(&self) -> Result<Vec<u8>, MuxError> {
         if self.tracks.is_empty() {
             return Err(MuxError::EmptyTracks);
@@ -489,6 +529,19 @@ impl Fmp4SegmentMuxer {
     /// 出力になるかを検査し、複数の [`TrackKind`] を観測する場合、1 つの `moof` に
     /// 複数の `traf` を書く場合、初期化セグメントの `trak` が複数になる場合は
     /// [`MuxError::EncodeError`] を返す。エラー時は muxer の内部状態を変更しない。
+    ///
+    /// [`SegmentMuxerOptions::cmaf`] を指定した場合は、映像 CMAF フラグメントの
+    /// 先頭サンプルが同期サンプルであること、composition offset と `elst` の整合などの
+    /// メディアセグメント側の制約も検査する。違反時は基本として
+    /// [`MuxError::EncodeError`] を返し、`elst.media_timescale` の不一致は
+    /// [`MuxError::TimescaleMismatch`]、累積時間のオーバーフローは
+    /// [`MuxError::Overflow`] を返す。
+    ///
+    /// また、CMAF 指定時は取り込むサンプルエントリーを検査する。音声トラックのすべての
+    /// サンプルエントリーが、このライブラリが型付きで保持する AudioSampleEntry で
+    /// `samplesize` が 16 であること、映像トラックのすべてのサンプルエントリーが、
+    /// このライブラリが型付きで保持する VisualSampleEntry で `pasp` の形式が正しいことを
+    /// 検査する。違反時は [`MuxError::EncodeError`] を返し、内部状態を変更しない。
     ///
     /// `samples` に含まれるサンプルは `track_kind` でグループ化して扱われる。
     /// 同一セグメント内の同一トラックのサンプルは、`data_offset` の昇順で
@@ -539,9 +592,12 @@ impl Fmp4SegmentMuxer {
     /// [`SegmentMuxerOptions::cmaf`] を指定した場合も、この時点で観測済みのトラックから
     /// 組み立てた `styp` を同じ位置に含める。
     ///
-    /// [`SegmentMuxerOptions::cmaf`] を指定した場合の構造の検査は
+    /// [`SegmentMuxerOptions::cmaf`] を指定した場合の検査は
     /// [`create_media_segment_metadata()`](Self::create_media_segment_metadata) と同じであり、
-    /// 検査に反する場合は [`MuxError::EncodeError`] を返して内部状態を変更しない。
+    /// 構造・メディアセグメント・サンプルエントリーの制約を検査する。違反時は
+    /// [`MuxError::EncodeError`] を基本として、`elst.media_timescale` の不一致は
+    /// [`MuxError::TimescaleMismatch`]、累積時間のオーバーフローは
+    /// [`MuxError::Overflow`] を返して内部状態を変更しない。
     ///
     /// `sidx` の `reference_id` は最初のサンプルのトラック種別に対応する track_id を使用する。
     ///
@@ -766,8 +822,13 @@ impl Fmp4SegmentMuxer {
     ///   (ISO/IEC 23000-19:2024 9.2.5 a))
     /// - 負の composition_time_offset と edit list を併用しないこと
     ///   (ISO/IEC 23000-19:2024 9.2.5)
-    /// - 非負の composition_time_offset を使う場合、offset edit list が
+    /// - 正の composition_time_offset がある場合、offset edit list が
     ///   与えられていること (ISO/IEC 23000-19:2024 9.2.5 b))
+    /// - edit list がある場合、このフラグメントの最早の presentation time が
+    ///   `edit_list.media_time` を下回らないこと (ISO/IEC 23000-19:2024 9.2.7)
+    ///
+    /// なお、ここでの制約は ISO/IEC 23000-19:2024 に基づくものであり、
+    /// 将来の改訂で変わる可能性がある。
     fn validate_cmaf_segment_constraints(
         &self,
         tracks: &[TrackEntry],
@@ -827,12 +888,6 @@ impl Fmp4SegmentMuxer {
                     .ok_or(MuxError::Overflow)?;
             }
 
-            // composition_time_offset がすべて 0 か未指定なら、presentation time の
-            // 調整は不要であり、trun version 0 のままでよい。
-            if !has_nonzero_cto {
-                continue;
-            }
-
             let min_offset =
                 min_offset.expect("bug: resolved track must contain at least one sample");
             if has_negative_cto {
@@ -843,14 +898,24 @@ impl Fmp4SegmentMuxer {
                         "cmaf video composition offsets must make earliest presentation time equal baseMediaDecodeTime (min offset {min_offset})"
                     ))));
                 }
-            } else {
-                // 非負の composition_time_offset だけを使う場合は version 0 の trun になる。
-                // 9.2.5 b) により、offset edit list が associated CMAF header に必要である。
-                let Some(edit_list) = &self.options.video_track.edit_list else {
-                    return Err(MuxError::EncodeError(Error::invalid_input(
-                        "cmaf video with non-negative composition offsets requires an edit list",
-                    )));
-                };
+                continue;
+            }
+
+            // 非負の composition_time_offset だけを使う場合は version 0 の trun になる。
+            // 正の composition_time_offset があれば、9.2.5 b) により offset edit list が
+            // associated CMAF header に必要である。
+            if has_nonzero_cto && self.options.video_track.edit_list.is_none() {
+                return Err(MuxError::EncodeError(Error::invalid_input(
+                    "cmaf video with positive composition offsets requires an edit list",
+                )));
+            }
+
+            // edit list がある場合は、このフラグメントに composition_time_offset が
+            // ない場合も media_time の下回りを検査する。初期化セグメントに記録した
+            // media_time より後続フラグメントの presentation time が早くなると、
+            // 9.2.7 の「media_time は最早の presented video media sample の
+            // composition time と一致する」に反するためである。
+            if let Some(edit_list) = &self.options.video_track.edit_list {
                 validate_cmaf_edit_list_structure(edit_list)?;
                 // media_time は media timescale 単位なので、トラックの timescale と
                 // 一致しない場合は値の比較に進まない
@@ -930,6 +995,14 @@ impl Fmp4SegmentMuxer {
         })?;
         let mut next_tracks = self.tracks.clone();
         let resolved_tracks = resolve_segment_tracks(&mut next_tracks, samples)?;
+        // CMAF の初期化セグメントに書き出すサンプルエントリーを、内部状態へ
+        // 取り込む前に検査する。初期化セグメント生成時まで遅らせると、
+        // 制約違反のエントリーが `tracks` に残り、後から取り除けなくなる。
+        if self.options.cmaf.is_some() {
+            for track in &next_tracks {
+                validate_cmaf_sample_entries(track.track_kind, &track.sample_entries)?;
+            }
+        }
         // 解決済みのトラックと今の呼び出しのサンプルから、CMAF のメディアセグメント
         // 制約を検査する。エラー時は next_tracks を捨てて状態を変えない
         self.validate_cmaf_segment_constraints(&next_tracks, &resolved_tracks)?;
@@ -1312,18 +1385,6 @@ impl Fmp4SegmentMuxer {
         let derived =
             derive_trak_attributes(entry.track_kind, sample_entry, self.options.cmaf.is_some())?;
         let metadata = self.options.track_metadata(entry.track_kind);
-
-        // CMAF の音声トラックは samplesize を 16 にする必要がある
-        // (ISO/IEC 23000-19:2024 10.2.5)。
-        if self.options.cmaf.is_some()
-            && entry.track_kind == TrackKind::Audio
-            && let Some(samplesize) = audio_sample_size(sample_entry)
-            && samplesize != 16
-        {
-            return Err(MuxError::EncodeError(Error::invalid_input(format!(
-                "cmaf audio sample entry requires samplesize 16, got {samplesize}"
-            ))));
-        }
 
         let tkhd_box = TkhdBox {
             flag_track_enabled: true,
@@ -2222,14 +2283,39 @@ fn video_sample_entry_fields(
 ///
 /// `pasp` は ISO/IEC 14496-12 の PixelAspectRatioBox であり、
 /// `hSpacing` / `vSpacing` の 2 つの 32 ビット値を持つ。
-/// 形式が壊れている場合はエラーにする。
+/// 形式が壊れている場合や、1 つのサンプルエントリーに複数の `pasp` がある場合は
+/// エラーにする。
+/// なお、ここでの制約は ISO/IEC 14496-12:2022 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
 fn find_pixel_aspect_ratio(unknown_boxes: &[UnknownBox]) -> Result<Option<(u32, u32)>, MuxError> {
+    let mut ratio = None;
     for unknown_box in unknown_boxes {
         if unknown_box.box_type != BoxType::Normal(*b"pasp") {
             continue;
         }
+        // `UnknownBox::encode` と同じ基準で、`box_size` がヘッダーと payload の
+        // 長さに一致していることを確認する。`pasp` はサンプルエントリーの子ボックス
+        // なので、ファイル末尾までの可変長サイズ (size=0) は使えない。
+        if unknown_box.box_size == BoxSize::VARIABLE_SIZE {
+            return Err(MuxError::EncodeError(Error::invalid_input(
+                "pasp box must not use a variable box_size",
+            )));
+        }
+        let header = BoxHeader::new(unknown_box.box_type, unknown_box.box_size);
+        let header_size = header.external_size() as u64;
+        let actual_size = u64::try_from(unknown_box.payload.len())
+            .ok()
+            .and_then(|payload_len| payload_len.checked_add(header_size));
+        if actual_size != Some(unknown_box.box_size.get()) {
+            return Err(MuxError::EncodeError(Error::invalid_input(format!(
+                "pasp box size mismatch: box_size={:?}, header_size={}, payload_len={}",
+                unknown_box.box_size,
+                header_size,
+                unknown_box.payload.len()
+            ))));
+        }
         if unknown_box.payload.len() != 8 {
-            return Err(MuxError::EncodeError(Error::invalid_data(format!(
+            return Err(MuxError::EncodeError(Error::invalid_input(format!(
                 "pasp box payload must be 8 bytes, got {}",
                 unknown_box.payload.len()
             ))));
@@ -2247,13 +2333,18 @@ fn find_pixel_aspect_ratio(unknown_boxes: &[UnknownBox]) -> Result<Option<(u32, 
             unknown_box.payload[7],
         ]);
         if h_spacing == 0 || v_spacing == 0 {
-            return Err(MuxError::EncodeError(Error::invalid_data(
+            return Err(MuxError::EncodeError(Error::invalid_input(
                 "pasp box hSpacing and vSpacing must be non-zero",
             )));
         }
-        return Ok(Some((h_spacing, v_spacing)));
+        if ratio.is_some() {
+            return Err(MuxError::EncodeError(Error::invalid_input(
+                "cmaf video sample entry must contain at most one pasp box",
+            )));
+        }
+        ratio = Some((h_spacing, v_spacing));
     }
-    Ok(None)
+    Ok(ratio)
 }
 
 /// 幅をピクセルアスペクト比で正規化し、tkhd の 16.16 固定小数点数にする
@@ -2286,7 +2377,10 @@ fn normalize_tkhd_width(
 ///
 /// `normalize_video_dimensions` が true の場合は CMAF の要求
 /// (ISO/IEC 23000-19:2024 9.2.3) に従い、`pasp` があれば幅を
-/// ピクセルアスペクト比で正規化する。高さは正規化しない。
+/// ピクセルアスペクト比で正規化する。高さは正規化しない。`pasp` の形式が不正な場合や
+/// 幅が `i16` の範囲を超える場合は [`MuxError::EncodeError`] を返す。
+/// なお、ここでの制約は ISO/IEC 23000-19:2024 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
 fn extract_video_dimensions(
     sample_entry: &SampleEntry,
     normalize_video_dimensions: bool,
@@ -2330,6 +2424,8 @@ fn extract_video_dimensions(
 /// ISO/IEC 23000-19:2024 7.5.13 は、`elst` が存在する場合に
 /// エントリーが 1 つだけであり、`media_rate` が 1.0、
 /// `segment_duration` (`edit_duration`) が 0 であることを要求する。
+/// なお、ここでの制約は ISO/IEC 23000-19:2024 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
 fn validate_cmaf_edit_list_structure(edit_list: &EditList) -> Result<(), MuxError> {
     let entries = &edit_list.elst_box.entries;
     if entries.len() != 1 {
@@ -2360,6 +2456,9 @@ fn validate_cmaf_edit_list_structure(edit_list: &EditList) -> Result<(), MuxErro
 ///   (ISO/IEC 23000-19:2024 9.2.5)
 /// - `media_time` が、これまでに観測した最早の presentation time と一致すること
 ///   (ISO/IEC 23000-19:2024 9.2.7)
+///
+/// なお、ここでの制約は ISO/IEC 23000-19:2024 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
 fn validate_cmaf_edit_list_for_track(
     edit_list: &EditList,
     track: &TrackEntry,
@@ -2384,15 +2483,56 @@ fn validate_cmaf_edit_list_for_track(
     Ok(())
 }
 
-/// 音声系サンプルエントリーから `samplesize` を取り出す
-fn audio_sample_size(sample_entry: &SampleEntry) -> Option<u16> {
-    match sample_entry {
-        SampleEntry::Opus(b) => Some(b.audio.samplesize),
-        SampleEntry::Mp4a(b) => Some(b.audio.samplesize),
-        SampleEntry::Flac(b) => Some(b.audio.samplesize),
-        SampleEntry::Enca(b) => Some(b.audio.samplesize),
-        _ => None,
+/// CMAF の初期化セグメントに書き出す全サンプルエントリーの制約を検査する
+///
+/// - 音声トラックのすべてのサンプルエントリーが、このライブラリが型付きで保持する
+///   AudioSampleEntry であり、`samplesize` が 16 であること
+///   (ISO/IEC 23000-19:2024 10.2.4 / 10.2.5)
+/// - 映像トラックのすべてのサンプルエントリーが、このライブラリが型付きで保持する
+///   VisualSampleEntry であり、`pasp` の形式が正しいこと
+///   (ISO/IEC 23000-19:2024 9.2.3)
+///
+/// 型付きで保持していない AudioSampleEntry / VisualSampleEntry は、これらの制約を
+/// 検査できないため拒否する。ここでの制約は ISO/IEC 23000-19:2024 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
+fn validate_cmaf_sample_entries(
+    track_kind: TrackKind,
+    sample_entries: &[SampleEntry],
+) -> Result<(), MuxError> {
+    match track_kind {
+        TrackKind::Audio => {
+            for sample_entry in sample_entries {
+                // 音声トラックに音声以外のサンプルエントリーや、
+                // `samplesize` を解釈できない未知のエントリーが混じる場合は、
+                // CMAF の要求を満たしているか判断できないため拒否する。
+                let Some(samplesize) = sample_entry.audio_sample_size() else {
+                    return Err(MuxError::EncodeError(Error::invalid_input(
+                        "cmaf audio sample entry must be a supported AudioSampleEntry",
+                    )));
+                };
+                if samplesize != 16 {
+                    return Err(MuxError::EncodeError(Error::invalid_input(format!(
+                        "cmaf audio sample entry requires samplesize 16, got {samplesize}"
+                    ))));
+                }
+            }
+        }
+        TrackKind::Video => {
+            for sample_entry in sample_entries {
+                // 映像トラックに映像以外のサンプルエントリーや、
+                // `pasp` を解釈できない未知のエントリーが混じる場合は、
+                // CMAF の要求を満たしているか判断できないため拒否する。
+                let Some((_visual, unknown_boxes)) = video_sample_entry_fields(sample_entry) else {
+                    return Err(MuxError::EncodeError(Error::invalid_input(
+                        "cmaf video sample entry must be a supported VisualSampleEntry",
+                    )));
+                };
+                find_pixel_aspect_ratio(unknown_boxes)?;
+            }
+        }
+        TrackKind::Subtitle => {}
     }
+    Ok(())
 }
 
 /// SampleFlags を生成する

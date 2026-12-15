@@ -359,9 +359,10 @@ pub struct Sample {
     ///   - 音声・字幕: `stss` を省略する（全サンプル同期として扱う）
     ///   - 映像: [`Mp4FileMuxer::finalize()`] が [`MuxError::NoSyncSamples`] を返す
     ///
-    /// [`crate::mux::Fmp4SegmentMuxer`] では `stss` は使わず、
-    /// `trun` の `SampleFlags` および `sidx` の SAP 判定に使われる。
-    /// 映像の全サンプルが `false` でも [`MuxError::NoSyncSamples`] にはならない。
+    /// [`crate::mux::Fmp4SegmentMuxer`] では、`trun` の `SampleFlags`、`sidx` の
+    /// SAP 判定、および CMAF 指定時に初期化セグメントへ空の `stss` を書き出すかどうかの
+    /// 判定に使われる。映像の全サンプルが `false` でも
+    /// [`MuxError::NoSyncSamples`] にはならない。
     pub keyframe: bool,
 
     /// サンプルのタイムスケール（時間単位）

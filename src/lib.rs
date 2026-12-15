@@ -9,6 +9,7 @@ extern crate alloc;
 mod auxiliary;
 mod basic_types;
 pub mod bitstream;
+mod box_validation;
 pub mod boxes;
 mod boxes_cenc;
 mod boxes_fmp4;

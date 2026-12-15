@@ -135,6 +135,23 @@ let tracks = demuxer.tracks()?;
 let samples = demuxer.handle_media_segment(&media_segment)?;
 ```
 
+### box 構造検証
+
+`Fmp4SegmentDemuxer` は汎用の fMP4 デマルチプレクサであり、`moof` の前後や `mdat` の後ろにあるトップレベル box を型付きで検証せずに読み飛ばす。LOCMAF の受信側のように、再構成した box を利用者に渡す前に構造を検証する必要がある場合は、`boxes::validate_box` または `boxes::validate_top_level_boxes` を使う。
+
+| 関数 | 説明 |
+|------|------|
+| `boxes::validate_box(&[u8])` | 1 個の完全な box を検証する。既知の box type は型付きデコーダで検証し、未知の box type と未対応の FullBox version はヘッダーとサイズだけを確認して成功とする |
+| `boxes::validate_top_level_boxes(&[u8])` | 完全なトップレベル box 列を検証する。空のスライスは成功し、32 ビット size が 0 の最終 box は入力の末尾まで続くものとして扱う |
+
+`moof` と `traf` の `UnknownBox` に残っている既知の子 box は、単体で検証できるものを再帰的に検証する。`senc` のように `tenc` などのトラック文脈がないと構造を決められない box は、これらの関数では内部構造を検証しない。`Fmp4SegmentDemuxer` は暗号化されたトラックの `senc` をトラック文脈付きで検証する。
+
+```rust
+use shiguredo_mp4::boxes::validate_top_level_boxes;
+
+validate_top_level_boxes(&chunk)?;
+```
+
 ### `Fmp4FileDemuxer` - fMP4 ファイルのインクリメンタルデマルチプレックス
 
 1 つのファイル内に並んだ複数セグメントを順番に処理する。`Mp4FileDemuxer` と同様に
@@ -375,6 +392,8 @@ let mfra = muxer.mfra_bytes()?;
 | `TrunSample` | `duration` / `size` / `flags` / `composition_time_offset` (すべて `Option`) |
 | `StypBox` | セグメント種別 (`major_brand` / `minor_version` / `compatible_brands`)。`ftyp` と同じ構造で、`SegmentMuxerOptions::styp` からメディアセグメント先頭に書き出せる |
 | `SidxBox` / `SidxReference` | セグメントインデックス (DASH 用) |
+| `PrftBox` | プロデューサー参照時刻 (version 0 / 1、flags、`reference_track_id` / `ntp_timestamp` / `media_time`) |
+| `SsixBox` / `SsixSubsegment` / `SsixRange` | サブセグメントインデックス (レベルごとのバイト範囲) |
 | `MfraBox` / `TfraBox` / `TfraEntry` / `MfroBox` | ムービーフラグメントランダムアクセス |
 
 `TrunBox` のフィールドに `Option` を渡すと、対応するフラグが立っていない場合はフィールドが省略される。

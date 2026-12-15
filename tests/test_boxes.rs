@@ -418,3 +418,272 @@ mod additional_boxes_boundary_tests {
         assert!(decoded.payload.is_empty());
     }
 }
+
+/// `boxes::validate_box` と `boxes::validate_top_level_boxes` のテスト
+mod box_validation {
+    use core::num::NonZeroU32;
+
+    use shiguredo_mp4::{
+        BoxSize, Encode, FullBoxFlags, Mp4FileTime,
+        boxes::{
+            Brand, FreeBox, FtypBox, MdatBox, MfhdBox, MoofBox, MoovBox, MvhdBox, PrftBox, SaizBox,
+            SidxBox, SidxReference, SsixBox, SsixRange, SsixSubsegment, StypBox, TfhdBox, TrafBox,
+            UnknownBox, validate_box, validate_top_level_boxes,
+        },
+    };
+
+    /// 型付き box をエンコードしてバイト列にする
+    fn encode_box<B: Encode>(box_: &B) -> Vec<u8> {
+        box_.encode_to_vec().expect("Vec への書き込みは失敗しない")
+    }
+
+    /// 標準ヘッダーだけを持つ任意種別の box バイト列を作る
+    fn raw_box(box_type: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + payload.len()).expect("テスト用の box サイズは u32 に収まる");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&size.to_be_bytes());
+        bytes.extend_from_slice(&box_type);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// 32 bit size の uuid box バイト列を作る
+    fn uuid_box(usertype: [u8; 16], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(24 + payload.len()).expect("テスト用の box サイズは u32 に収まる");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&size.to_be_bytes());
+        bytes.extend_from_slice(b"uuid");
+        bytes.extend_from_slice(&usertype);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// 最小限の `TfhdBox`
+    fn minimal_tfhd() -> TfhdBox {
+        TfhdBox {
+            track_id: 1,
+            base_data_offset: None,
+            sample_description_index: None,
+            default_sample_duration: None,
+            default_sample_size: None,
+            default_sample_flags: None,
+            duration_is_empty: false,
+            default_base_is_moof: true,
+        }
+    }
+
+    /// `unknown_boxes` を指定した最小限の `MoofBox`
+    fn minimal_moof(unknown_boxes: Vec<UnknownBox>) -> MoofBox {
+        MoofBox {
+            mfhd_box: MfhdBox { sequence_number: 1 },
+            traf_boxes: vec![TrafBox {
+                tfhd_box: minimal_tfhd(),
+                tfdt_box: None,
+                trun_boxes: vec![],
+                unknown_boxes,
+            }],
+            unknown_boxes: vec![],
+        }
+    }
+
+    /// 最小限の `MoovBox`
+    fn minimal_moov() -> MoovBox {
+        MoovBox {
+            mvhd_box: MvhdBox {
+                creation_time: Mp4FileTime::from_secs(0),
+                modification_time: Mp4FileTime::from_secs(0),
+                timescale: NonZeroU32::new(1).expect("テスト用のタイムスケールは 1"),
+                duration: 0,
+                rate: MvhdBox::DEFAULT_RATE,
+                volume: MvhdBox::DEFAULT_VOLUME,
+                matrix: MvhdBox::DEFAULT_MATRIX,
+                next_track_id: 1,
+            },
+            trak_boxes: vec![],
+            mvex_box: None,
+            pssh_boxes: vec![],
+            unknown_boxes: vec![],
+        }
+    }
+
+    /// 正常なトップレベル box 群
+    fn valid_boxes() -> Vec<Vec<u8>> {
+        vec![
+            encode_box(&FtypBox {
+                major_brand: Brand::ISOM,
+                minor_version: 0,
+                compatible_brands: vec![Brand::ISOM],
+            }),
+            encode_box(&StypBox {
+                major_brand: Brand::new(*b"msdh"),
+                minor_version: 0,
+                compatible_brands: vec![Brand::new(*b"msdh")],
+            }),
+            encode_box(&SidxBox {
+                reference_id: 1,
+                timescale: 1000,
+                earliest_presentation_time: 0,
+                first_offset: 0,
+                references: vec![SidxReference {
+                    reference_type: false,
+                    referenced_size: 1,
+                    subsegment_duration: 1,
+                    starts_with_sap: true,
+                    sap_type: 1,
+                    sap_delta_time: 0,
+                }],
+            }),
+            encode_box(&PrftBox {
+                version: 0,
+                flags: FullBoxFlags::new(0),
+                reference_track_id: 1,
+                ntp_timestamp: 2,
+                media_time: 3,
+            }),
+            encode_box(&SsixBox {
+                subsegments: vec![SsixSubsegment {
+                    ranges: vec![
+                        SsixRange {
+                            level: 1,
+                            range_size: 1,
+                        },
+                        SsixRange {
+                            level: 2,
+                            range_size: 2,
+                        },
+                    ],
+                }],
+            }),
+            encode_box(&FreeBox {
+                payload: vec![0xAA, 0xBB],
+            }),
+            raw_box(*b"skip", &[1, 2, 3, 4]),
+            uuid_box([0x11; 16], &[1, 2, 3, 4]),
+            encode_box(&minimal_moov()),
+            encode_box(&minimal_moof(vec![])),
+            encode_box(&MdatBox {
+                payload: vec![1, 2, 3, 4],
+            }),
+            raw_box(*b"zzzz", &[5, 6, 7, 8]),
+        ]
+    }
+
+    /// 正常なトップレベル box は単体でも列でも検証できること
+    #[test]
+    fn valid_boxes_are_accepted() {
+        let boxes = valid_boxes();
+        for box_bytes in &boxes {
+            validate_box(box_bytes).expect("正常な box は検証に成功する");
+        }
+        let sequence: Vec<u8> = boxes.into_iter().flatten().collect();
+        validate_top_level_boxes(&sequence).expect("正常なトップレベル box 列は検証に成功する");
+    }
+
+    /// 既知 box の壊れた構造を単体検証で拒否すること
+    #[test]
+    fn malformed_known_box_is_rejected() {
+        // compatible_brands が 4 バイトの倍数でない styp
+        let mut malformed_styp = Vec::new();
+        malformed_styp.extend_from_slice(&19u32.to_be_bytes());
+        malformed_styp.extend_from_slice(b"styp");
+        malformed_styp.extend_from_slice(b"msdh");
+        malformed_styp.extend_from_slice(&0u32.to_be_bytes());
+        malformed_styp.extend_from_slice(b"msx");
+        validate_box(&malformed_styp)
+            .expect_err("compatible_brands に端数がある styp はエラーになる");
+    }
+
+    /// ペイロードが欠けた既知のトップレベル box を単体検証で拒否すること
+    #[test]
+    fn malformed_top_level_known_boxes_are_rejected() {
+        for box_type in [
+            *b"ftyp", *b"styp", *b"sidx", *b"ssix", *b"prft", *b"moov", *b"moof",
+        ] {
+            let bytes = raw_box(box_type, &[]);
+            validate_box(&bytes).expect_err("必要なフィールドが欠けた既知 box はエラーになる");
+        }
+    }
+
+    /// box の宣言サイズの後ろに余分なバイトがある入力を拒否すること
+    #[test]
+    fn trailing_bytes_after_box_are_rejected() {
+        let mut bytes = encode_box(&FreeBox {
+            payload: vec![1, 2],
+        });
+        bytes.push(0);
+        validate_box(&bytes).expect_err("宣言サイズの後ろに余分なバイトがある box はエラーになる");
+        validate_top_level_boxes(&bytes).expect_err("末尾に端数がある box 列はエラーになる");
+    }
+
+    /// 未知の box type と未知の FullBox version はエラーにせず読み飛ばすこと
+    #[test]
+    fn unknown_type_and_version_are_skipped() {
+        let unknown = raw_box(*b"zzzz", &[1, 2, 3, 4]);
+        validate_box(&unknown).expect("未知の box type は検証に失敗しない");
+
+        // prft と sidx を、未対応 version を宣言する最小の box に差し替える。
+        // ペイロードが空でも、未知の FullBox version は構造を解釈せず読み飛ばされる。
+        for box_type in [*b"prft", *b"sidx"] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&12u32.to_be_bytes());
+            bytes.extend_from_slice(&box_type);
+            bytes.extend_from_slice(&[2, 0, 0, 0]);
+            validate_box(&bytes).expect("未知の FullBox version は検証に失敗しない");
+        }
+    }
+
+    /// `moof` / `traf` の `UnknownBox` に残った既知の子 box の壊れた構造を拒否すること
+    #[test]
+    fn malformed_known_child_box_in_traf_is_rejected() {
+        // saiz は FullBox ヘッダーだけを置いた切り詰められた入力
+        let malformed_saiz = UnknownBox {
+            box_type: SaizBox::TYPE,
+            box_size: BoxSize::with_payload_size(SaizBox::TYPE, 4)
+                .expect("テスト用の saiz サイズは u32 に収まる"),
+            payload: vec![0; 4],
+        };
+        let moof = minimal_moof(vec![malformed_saiz]);
+        let moof_bytes = encode_box(&moof);
+        validate_box(&moof_bytes)
+            .expect_err("traf の UnknownBox に残った壊れた既知子 box はエラーになる");
+    }
+
+    /// `traf` の `UnknownBox` に残った未対応 version の既知子 box をエラーにしないこと
+    #[test]
+    fn unknown_version_child_box_in_traf_is_skipped() {
+        let unknown_version_tfhd = UnknownBox {
+            box_type: TfhdBox::TYPE,
+            box_size: BoxSize::with_payload_size(TfhdBox::TYPE, 4)
+                .expect("テスト用の tfhd サイズは u32 に収まる"),
+            payload: vec![1, 0, 0, 0],
+        };
+        let moof = minimal_moof(vec![unknown_version_tfhd]);
+        let moof_bytes = encode_box(&moof);
+        validate_box(&moof_bytes)
+            .expect("traf の UnknownBox に残った未対応 version の子 box は読み飛ばす");
+    }
+
+    /// 深く入れ子にした既知 box を再帰検証の上限で拒否すること
+    #[test]
+    fn deeply_nested_unknown_boxes_are_rejected() {
+        let mut bytes = encode_box(&minimal_moov());
+        for _ in 0..18 {
+            let unknown_moov = UnknownBox {
+                box_type: MoovBox::TYPE,
+                box_size: BoxSize::with_payload_size(
+                    MoovBox::TYPE,
+                    u64::try_from(bytes.len() - 8).expect("テスト用の moov サイズは u64 に収まる"),
+                )
+                .expect("テスト用の moov サイズは u32 に収まる"),
+                payload: bytes
+                    .get(8..)
+                    .expect("先頭の moov ヘッダーは 8 バイト")
+                    .to_vec(),
+            };
+            let mut outer = minimal_moov();
+            outer.unknown_boxes.push(unknown_moov);
+            bytes = encode_box(&outer);
+        }
+        validate_box(&bytes).expect_err("再帰の深さが上限を超える入れ子はエラーになる");
+    }
+}

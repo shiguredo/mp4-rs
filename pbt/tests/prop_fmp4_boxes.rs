@@ -1,15 +1,15 @@
 //! Fragmented MP4 (fMP4) ボックスの Property-Based Testing
 //!
 //! MoofBox, MfhdBox, TrafBox, TfhdBox, TrunBox, TfdtBox, SidxBox, StypBox,
-//! MvexBox, TrexBox, MehdBox, TfraBox, MfraBox のテスト
+//! PrftBox, SsixBox, MvexBox, TrexBox, MehdBox, TfraBox, MfraBox のテスト
 
 use noprop::TestCaseContext;
 use shiguredo_mp4::{
-    Decode, Encode, ErrorKind, SampleFlags,
+    Decode, Encode, ErrorKind, FullBoxFlags, SampleFlags,
     boxes::{
-        Brand, FreeBox, MehdBox, MfhdBox, MfraBox, MfroBox, MoofBox, MvexBox, SidxBox,
-        SidxReference, StypBox, TfdtBox, TfhdBox, TfraBox, TfraEntry, TrafBox, TrexBox, TrunBox,
-        TrunSample, TrunSamples,
+        Brand, FreeBox, MehdBox, MfhdBox, MfraBox, MfroBox, MoofBox, MvexBox, PrftBox, SidxBox,
+        SidxReference, SsixBox, SsixRange, SsixSubsegment, StypBox, TfdtBox, TfhdBox, TfraBox,
+        TfraEntry, TrafBox, TrexBox, TrunBox, TrunSample, TrunSamples,
     },
 };
 
@@ -329,6 +329,44 @@ fn arb_sidx_box(ctx: &mut TestCaseContext) -> SidxBox {
         first_offset,
         references,
     }
+}
+
+/// PrftBox を生成する
+fn arb_prft_box(ctx: &mut TestCaseContext) -> PrftBox {
+    let version = u8::from(noprop::sample_bool(ctx));
+    let flags = FullBoxFlags::new(noprop::sample_u32(ctx) & 0x00FF_FFFF);
+    let reference_track_id = noprop::sample_u32(ctx);
+    let ntp_timestamp = noprop::sample_u64(ctx);
+    let media_time = if version == 0 {
+        noprop::sample_u64_in(ctx, 0..=u64::from(u32::MAX))
+    } else {
+        noprop::sample_u64(ctx)
+    };
+    PrftBox {
+        version,
+        flags,
+        reference_track_id,
+        ntp_timestamp,
+        media_time,
+    }
+}
+
+/// SsixBox を生成する
+fn arb_ssix_box(ctx: &mut TestCaseContext) -> SsixBox {
+    let subsegment_count = noprop::sample_usize_in(ctx, 1..4);
+    let mut subsegments = Vec::new();
+    for _ in 0..subsegment_count {
+        let range_count = noprop::sample_usize_in(ctx, 2..5);
+        let mut ranges = Vec::new();
+        for _ in 0..range_count {
+            ranges.push(SsixRange {
+                level: noprop::sample_u8(ctx),
+                range_size: noprop::sample_u32_in(ctx, 0..=0x00FF_FFFF),
+            });
+        }
+        subsegments.push(SsixSubsegment { ranges });
+    }
+    SsixBox { subsegments }
 }
 
 /// TfraEntry を生成する
@@ -864,6 +902,44 @@ fn sidx_box_roundtrip() -> noprop::TestResult {
         );
         assert_eq!(decoded.first_offset, sidx.first_offset);
         assert_eq!(decoded.references.len(), sidx.references.len());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+// ===== PrftBox のテスト =====
+
+/// PrftBox の encode/decode roundtrip
+#[test]
+fn prft_box_roundtrip() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
+    noprop::Runner::new(seed).run(CASES, |ctx| {
+        let prft = arb_prft_box(ctx);
+        let encoded = prft.encode_to_vec().expect("Vec への書き込みは失敗しない");
+        let (decoded, size) = PrftBox::decode(&encoded)
+            .expect("直前にエンコードした有効な PrftBox は必ずデコードできる");
+
+        assert_eq!(size, encoded.len());
+        assert_eq!(decoded, prft);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+// ===== SsixBox のテスト =====
+
+/// SsixBox の encode/decode roundtrip
+#[test]
+fn ssix_box_roundtrip() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
+    noprop::Runner::new(seed).run(CASES, |ctx| {
+        let ssix = arb_ssix_box(ctx);
+        let encoded = ssix.encode_to_vec().expect("Vec への書き込みは失敗しない");
+        let (decoded, size) = SsixBox::decode(&encoded)
+            .expect("直前にエンコードした有効な SsixBox は必ずデコードできる");
+
+        assert_eq!(size, encoded.len());
+        assert_eq!(decoded, ssix);
         Ok(())
     })?;
     Ok(())

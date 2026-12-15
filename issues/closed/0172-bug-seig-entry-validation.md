@@ -69,7 +69,7 @@ decode が仕様準拠の `isProtected = 0` のエントリーを読み違える
 
 - `src/boxes_cenc.rs` の `SeigEntry::decode` で constant IV を `per_sample_iv_size == 0` のとき `is_protected` の値にかかわらず読むようにし、`is_protected = 0` で `per_sample_iv_size` が 0 以外の入力を `InvalidData` で拒否するようにした
 - `check_seig_entry_for_encode` と `SeigEntry::encoded_size` / `encode_to_vec` / `encode_into` で `is_protected` / `per_sample_iv_size` / constant IV の有無と長さを検査するようにし、`SgpdBox::encode` の明示的な検査を `encoded_size` に一本化した
-- `SgpdBox` version 0 の複数エントリー、version 1 固定長 / 可変長で `is_protected = 0` の constant IV 付きエントリーを扱えることを、既知バイト列とデコードのテストで確認した
+- `SgpdBox` version 0 の複数エントリーと version 1 固定長で `is_protected = 0` の constant IV 付きエントリーを既知バイト列とデコードのテストで確認し、version 1 可変長の同条件は PBT の往復テストで確認した
 - `pbt/tests/prop_boxes_cenc.rs` の `arb_seig_entry` / `arb_fixed_length_seig_entry` を、仕様上有効な組み合わせだけを生成するように更新した
 - `tests/test_demux_fmp4_segment.rs` の `seig_is_protected_mismatch_is_unsupported` を、`tenc` と同じ KID / constant IV / パターン値を持ち `is_protected` だけが異なる `cbcs` constant IV トラックのエントリーで確認するようにした
 - `CHANGES.md` に `[FIX]` を追加した

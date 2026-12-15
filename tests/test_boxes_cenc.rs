@@ -2483,7 +2483,7 @@ mod sample_group_error_tests {
             description: &str,
             expected_reason: &str,
         ) {
-            let err = result.expect_err(&format!("{description} の {api} のエンコードが成功した"));
+            let err = result.expect_err(&format!("{description} の {api} が成功した"));
             assert_eq!(
                 err.kind,
                 ErrorKind::InvalidInput,

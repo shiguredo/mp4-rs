@@ -1890,8 +1890,7 @@ fn build_seig_sample_groups(
         .collect();
     // 全エントリーの長さが同じ場合はその値を `default_length` にし、
     // 異なる場合は 0 にして各エントリーに `description_length` を書かせる。
-    // ここで `SeigEntry::encode_to_vec()` は呼ばない。`tenc` の既定 constant IV の長さが
-    // 不正な場合に `encode_to_vec()` がパニックするため、長さは仕様どおりに計算し、
+    // ここで `SeigEntry::encode_to_vec()` は呼ばない。長さは仕様どおりに計算し、
     // 値の検査は `SgpdBox` のエンコードに任せる
     let entry_lengths: Vec<usize> = seig_entries
         .iter()

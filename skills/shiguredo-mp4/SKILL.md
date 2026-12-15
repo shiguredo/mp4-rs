@@ -298,6 +298,14 @@ faststart 形式になる (`FinalizedBoxes::is_faststart_enabled()` で判定)�
 - メディアセグメントの先頭に `styp` を書き出す場合は `SegmentMuxerOptions::styp` に `StypBox` を指定する。`styp` を指定しない場合の出力バイト列は変わらない。`sidx` を付ける場合も `styp` は `sidx` より前に置くため、`sidx.referenced_size` は `moof` と `mdat` の合計のままである
 - CMAF の構造ブランドとして出力する場合は `SegmentMuxerOptions::cmaf` に `CmafTrackFileBrand::Cmfc` を指定する。初期化セグメントの `ftyp` は `major_brand = cmfc`、メディアセグメントの `styp` は `major_brand = cmfs` になり、`ftyp` の互換 brand は映像コーデックブランドも含めた集合、`styp` の互換 brand はそれに `cmfs` を加えた集合になる。`styp` の互換 brand は各メディアセグメントの生成時点で観測済みのトラックから組み立てる
 - CMAF の構造ブランドは 1 ファイル 1 メディアトラックを前提とする。複数の `TrackKind` を観測した場合、1 つの `moof` に複数の `traf` を書く場合、初期化セグメントの `trak` が複数になる場合は `MuxError::EncodeError` を返す。`SegmentMuxerOptions::styp` とは同時に指定できない
+- CMAF 指定時は ISO/IEC 23000-19:2024 の制約を次のとおり検査し、満たせない入力は `MuxError::EncodeError` を返す
+  - 映像・音声トラックの `tkhd.flags` を 0x000007 にし、字幕トラックの `layer` を -1 にする
+  - 非同期サンプルを観測したトラックの初期化セグメントに空の `stss` を書き出す
+  - 映像 CMAF フラグメントの先頭サンプルを同期サンプルにする
+  - 映像の `composition_time_offset` と `elst` を整合させる。負の composition offset と `elst` は併用せず、正の composition offset には offset `elst` を要求し、`elst.media_time` が最早の presentation time と一致することを要求する
+  - `elst` を 1 エントリー、`segment_duration` 0、`media_rate` 1.0 に限る
+  - 音声サンプルエントリーの `samplesize` を 16 にする
+  - 映像サンプルエントリーに `pasp` がある場合は `tkhd.width` をピクセルアスペクト比で正規化し、`pasp` の形式が不正な場合はエラーにする
 - wasm の JSON API でも `psshBoxes` / `styp` / `cmaf` を指定できる。`cmaf` に指定できる値は `"cmfc"` だけで、`styp` と `cmaf` は同時に指定できない
 - npm パッケージでは WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する `WebCodecsFmp4Muxer` を `@shiguredo/mp4/webcodecs` で提供する
 - サンプルエントリーが `Encv` / `Enca` のトラックでは `Sample.encryption_info` の有無と `tenc` の `default_is_protected` を一致させる。`default_is_protected = 1` のトラックでは全サンプルに `Some` が必要で、`iv` の長さは `tenc` の `default_per_sample_iv_size` と一致させる。選択的暗号化 (`default_is_protected = 0` のトラックに `Some`) は拒否する。`kid` / `constant_iv` の切り替えを許可する構成は `Sample` の `encryption_info` の説明を参照

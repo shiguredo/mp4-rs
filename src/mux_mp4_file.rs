@@ -1206,7 +1206,7 @@ impl Mp4FileMuxer {
                 })
             }
             TrackKind::Audio | TrackKind::Subtitle => {
-                derive_trak_attributes(entry.track_kind, first_sample_entry)
+                derive_trak_attributes(entry.track_kind, first_sample_entry, false)
             }
         }
     }

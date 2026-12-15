@@ -1,3 +1,21 @@
+# GitHub Actions によるリリース
+#
+# - タグの push をトリガーに、GitHub Release を作成し、Wasm の成果物を添付し、
+#   crates.io と npm へ公開する。Wasm と npm パッケージのバージョンは mp4-rs 本体の
+#   CalVer と常に一致する
+# - verify ジョブ: タグの名前が CalVer の安定版か -canary.N 形式であり、Cargo.toml と
+#   js/package.json のバージョンと一致することを確かめる。一致しない場合は何も公開しない
+# - npm-build ジョブ: upload-wasm-assets が作った Wasm を使って npm パッケージを 1 回だけ
+#   梱包し、同じ tarball を独立した利用プロジェクトへインストールして Node.js / TypeScript と
+#   Vite / Chromium のテストを行う。検証した tarball を artifact として残す
+# - npm-publish ジョブ: 検証済みの tarball を再梱包せずに公開する
+#   - -canary.N のタグは canary、安定版のタグは latest の dist-tag で公開する
+#   - 2 回目以降の公開は npm Trusted Publishing (OIDC) を使い、トークンをシークレットに持たない
+#     - npmjs.com の Trusted Publisher 設定で、直接の npm publish を許可しておく
+#   - 初回公開は Trusted Publishing を使えないため、権限者が artifact の tarball を
+#     2 要素認証で手動公開し、その後に Trusted Publisher を設定する
+#   - canary のタグで latest が更新されないよう、必ず dist-tag を指定して公開する
+
 name: Release
 
 on:
@@ -11,8 +29,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify:
+    name: "Verify version"
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check_version.outputs.version }}
+      npm_tag: ${{ steps.check_version.outputs.npm_tag }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check tag and versions
+        id: check_version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          cargo_version="$(sed -n '/^\[package\]$/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          package_version="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' js/package.json | head -n 1)"
+          echo "tag=${tag} Cargo.toml=${cargo_version} js/package.json=${package_version}"
+          # リリース対象は CalVer の安定版か -canary.N が付いた版だけにする
+          if [[ ! "${tag}" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+(-canary\.[0-9]+)?$ ]]; then
+            echo "unexpected tag format: ${tag}" >&2
+            exit 1
+          fi
+          if [ "${tag}" != "${cargo_version}" ] || [ "${tag}" != "${package_version}" ]; then
+            echo "tag and versions differ" >&2
+            exit 1
+          fi
+          if [[ "${tag}" == *-canary.* ]]; then
+            npm_tag="canary"
+          else
+            npm_tag="latest"
+          fi
+          echo "version=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "npm_tag=${npm_tag}" >> "${GITHUB_OUTPUT}"
+
   github-release:
     name: "Create GitHub Release"
+    needs: [verify]
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.get_version.outputs.VERSION }}
@@ -50,7 +104,7 @@ jobs:
 
   upload-wasm-assets:
     name: "Upload WebAssembly assets"
-    needs: github-release
+    needs: [github-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -85,6 +139,13 @@ jobs:
       - name: Build bindings
         run: wasm/scripts/build-wasm.sh all
 
+      - name: Upload wasm package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm-package
+          path: wasm/pkg
+          if-no-files-found: error
+
       - name: Package
         run: |
           mkdir -p mp4-${{ needs.github-release.outputs.version }}_wasm
@@ -115,8 +176,136 @@ jobs:
       env:
         CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
+  npm-build:
+    name: "Build and verify npm package"
+    needs: [verify, upload-wasm-assets]
+    # Playwright の Chromium と OS の依存パッケージを導入するため、ubuntu-slim では実行できない
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download wasm package artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm-package
+          path: wasm/pkg
+
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version: "24"
+          cache: true
+          working-directory: js
+
+      - name: Install npm dependencies
+        run: vp install --frozen-lockfile
+        working-directory: js
+
+      - name: Install Playwright Chromium
+        run: vp exec playwright install --with-deps chromium
+        working-directory: js
+
+      - name: Build npm package
+        run: vp run build
+        working-directory: js
+
+      - name: Check
+        run: vp check
+        working-directory: js
+
+      - name: Type check
+        run: vp exec tsc --noEmit
+        working-directory: js
+
+      # 同じ tarball を Node.js / TypeScript と Vite / Chromium の利用側で検証し、
+      # その tarball を artifact にして次のジョブへ渡す
+      - name: Verify npm package
+        run: node scripts/test-install.mjs --pack-destination ../npm-package --expected-version "${{ needs.verify.outputs.version }}"
+        working-directory: js
+
+      - name: Upload npm package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: npm-package/*.tgz
+          if-no-files-found: error
+
+  npm-publish:
+    name: "Publish npm package"
+    needs: [verify, npm-build]
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download npm package artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: npm-package
+
+      - name: Install Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+
+      # Trusted Publishing は新しい npm が必要になる
+      - name: Install latest npm
+        run: npm install --global npm@latest
+
+      - name: Check tarball version
+        env:
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          files=(npm-package/*.tgz)
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "expected exactly one tarball, found ${#files[@]}" >&2
+            exit 1
+          fi
+          tarball="${files[0]}"
+          tarball_version="$(tar -xOf "${tarball}" package/package.json | sed -n 's/^  "version": "\(.*\)",$/\1/p' | head -n 1)"
+          echo "tag=${GITHUB_REF_NAME} tarball=${tarball_version}"
+          if [ "${GITHUB_REF_NAME}" != "${tarball_version}" ] || [ "${EXPECTED_VERSION}" != "${tarball_version}" ]; then
+            echo "tag and tarball version differ" >&2
+            exit 1
+          fi
+          echo "TARBALL_PATH=${tarball}" >> "${GITHUB_ENV}"
+
+      # 初回公開は Trusted Publishing を使えないため、パッケージがまだ無ければ公開せず、
+      # 検証済み tarball を artifact から取得して権限者が手動で公開する
+      - name: Check publication status
+        id: publish_status
+        env:
+          PACKAGE_VERSION: ${{ needs.verify.outputs.version }}
+          NPM_TAG: ${{ needs.verify.outputs.npm_tag }}
+        run: |
+          if published_output=$(npm view "@shiguredo/mp4@${PACKAGE_VERSION}" version 2>&1); then
+            echo "@shiguredo/mp4@${PACKAGE_VERSION} is already published; skipping"
+            echo "publish=false" >> "${GITHUB_OUTPUT}"
+          elif [[ "${published_output}" != *E404* ]]; then
+            echo "${published_output}" >&2
+            exit 1
+          elif package_output=$(npm view "@shiguredo/mp4" version 2>&1); then
+            echo "publish=true" >> "${GITHUB_OUTPUT}"
+          elif [[ "${package_output}" == *E404* ]]; then
+            echo "::notice::@shiguredo/mp4 is not published yet. Download the npm-package artifact and publish the verified tarball manually with 2FA: npm publish <tarball> --access public --tag ${NPM_TAG} --ignore-scripts. Then configure npm Trusted Publishing with direct npm publish allowed."
+            echo "publish=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "${package_output}" >&2
+            exit 1
+          fi
+
+      - name: Publish
+        if: ${{ steps.publish_status.outputs.publish == 'true' }}
+        env:
+          NPM_TAG: ${{ needs.verify.outputs.npm_tag }}
+        run: npm publish "${TARBALL_PATH}" --tag "${NPM_TAG}" --access public --ignore-scripts
+
   slack_notify:
-    needs: [github-release, upload-wasm-assets, publish]
+    needs: [verify, github-release, upload-wasm-assets, publish, npm-build, npm-publish]
     runs-on: ubuntu-slim
     if: ${{ always() }}
     permissions:

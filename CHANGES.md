@@ -49,9 +49,8 @@
   - AV1 は `description` がなければ最初のキーフレームから設定を作り、VP9 は `decoderConfig.colorSpace` とコーデック文字列の色情報を保持する
   - VP9 のコーデック文字列から設定を作るときに、プロファイルと矛盾するビット深度やクロマサブサンプリングを拒否する
   - @voluntas
-- [ADD] `js/` に npm パッケージ `@shiguredo/mp4` の雛形を追加する
+- [ADD] `js/` に npm パッケージ `@shiguredo/mp4` を追加する
   - ESM のみのパッケージとし、Node.js 22.14 以上では Node 用の同期初期化ラッパーにより `require()` も利用できる
-  - npm への公開は未実施
   - @voluntas
 - [CHANGE] `MoovBox` に `pssh_boxes` フィールドを追加する
   - 構造体リテラルで `MoovBox` を構築している箇所は `pssh_boxes: Vec::new()` の追加が必要になる
@@ -299,6 +298,17 @@
   - `Fmp4SegmentDemuxer` / `Fmp4FileDemuxer` が `seig` サンプルグループからサンプルごとの実効 KID と実効 constant IV を解決し、`SampleEncryptionInfo::kid` / `SampleEncryptionInfo::constant_iv` として返す。`cbcs` 以外のスキームで `seig` の constant IV を持つ入力と、`seig` のパターン値が `tenc` と異なる入力は対象外として拒否する
   - `SencBox` は IV サイズを `tenc` から受け取る `SencBox::decode_with_iv_size()` でデコードする
   - @voluntas
+- [ADD] Release ワークフローで npm パッケージ `@shiguredo/mp4` を公開する
+  - タグのバージョンが `Cargo.toml` と `js/package.json` に一致し、CalVer の安定版か `-canary.N` 形式のときだけ公開する
+  - Wasm のビルドで生成した npm パッケージを 1 回だけ梱包し、同じ tarball を Node.js / TypeScript と Vite / Chromium の利用側プロジェクトで検証してから、再梱包せずに公開する
+  - `-canary.N` のタグは `canary`、安定版のタグは `latest` の dist-tag を付け、canary では `latest` を更新しない
+  - 2 回目以降は npm Trusted Publishing (OIDC) で認証し、長期トークンを持たない。初回は検証済みの tarball を権限者が 2 要素認証で `--access public --tag canary` で公開する
+  - @voluntas
+- [FIX] Node.js 向けの型定義から DOM への依存を除く
+  - Node.js 向けの公開型に `wasm-bindgen --target nodejs` が生成した型定義を使い、`DOM` を追加しない TypeScript の設定で `Mp4FileDemuxer` をインポートできるようにする
+  - Node.js 向けのエントリーは初期化関数を公開せず、実行時のエクスポートを型定義と一致させる
+  - 独立した Node.js プロジェクトに梱包物をインストールし、`NodeNext` / `lib` に `ES2022` と `ESNext.Disposable` / `types` に `node` / `skipLibCheck: false` の設定で型検査する
+  - @voluntas
 
 ### misc
 
@@ -332,6 +342,10 @@
   - mux と demux の往復、2 トラックの MP4、faststart、fMP4 のセグメント、ファイル種別判定、`seek` を Node.js のテストランナーで検証する
   - コーデックごとに、デマルチプレックスしたサンプルエントリーをそのままマルチプレックス側へ戻せることを検証する
   - CI の `test-wasm` で実行する
+  - @voluntas
+- [UPDATE] npm パッケージの利用側テストを独立したプロジェクトで行う
+  - `npm pack` で作った同じ tarball を Node.js の `require()` / `import`、TypeScript の型検査、Vite でビルドしたページの Chromium での実行に使う
+  - CI の `test-npm` で Node.js の最小サポート版 22.14 も確認する
   - @voluntas
 - [UPDATE] `canary.py` で、ルートの `Cargo.lock` に加えて `fuzz/Cargo.lock` の `shiguredo_mp4` も更新してコミットする
   - `fuzz` はルートの workspace から exclude されて独自の `Cargo.lock` を持つため、canary のバージョンを上げるたびに食い違っていた

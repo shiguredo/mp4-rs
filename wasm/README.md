@@ -10,7 +10,7 @@ JavaScript / TypeScript から直接呼び出すことができます。
 
 - 生ポインタの受け渡しは行わず、文字列・バイト列・ハンドル型だけを境界に出す
 - メモリの確保と解放は wasm-bindgen が管理する
-- Wasm API の型定義は wasm-bindgen が生成し、JSON API の型は `typescript_custom_section` で補う。npm パッケージでは Node.js 用エントリーからこれらの型を再エクスポートし、WebCodecs 用のサブパスには手書きの型定義を提供する
+- Wasm API の型定義は wasm-bindgen が生成し、JSON API の型は `typescript_custom_section` で補う。npm パッケージでは、ブラウザー向けには `--target web`、Node.js 向けには `--target nodejs` の型定義をそれぞれ使い、WebCodecs 用のサブパスには手書きの型定義を提供する
 
 トラック情報・サンプル情報・サンプルエントリーは JSON 文字列として受け渡します。バイナリデータ（SPS / PPS / NALU 等）は数値配列として表現します。
 
@@ -106,13 +106,13 @@ CI ではリリース物と同じく `wasm-opt` を適用した後にテスト�
 Vite+ の `vp` と上記の Wasm ツールを用意し、リポジトリ直下で次を実行します。
 
 ```bash
-wasm/scripts/build-wasm.sh web
+wasm/scripts/build-wasm.sh all
 cd js
 vp install --frozen-lockfile
 vp run build
 ```
 
-`vp run build` は、ブラウザー向けの Wasm 生成物と手書きのエントリーを `dist/` にまとめます。npm パッケージと Rust 本体のバージョンが一致しない場合は、`vp run sync-version` で同期してください。Rust 本体のバージョンを変更した場合は、Wasm も生成し直してください。
+`vp run build` は、ブラウザー向けの Wasm 生成物、Node.js 向けの型定義、手書きのエントリーを `dist/` にまとめます。Node.js 向けの型定義には `--target nodejs` の生成物を使うため、`node` と `web` の両方を生成してください。npm パッケージと Rust 本体のバージョンが一致しない場合は、`vp run sync-version` で同期してください。Rust 本体のバージョンを変更した場合は、Wasm も生成し直してください。
 
 `js/` で整形、型、Node.js と Chromium での動作、梱包後の読み込みを確認します。
 
@@ -124,7 +124,7 @@ vp run test
 vp run test:install
 ```
 
-`vp run test:install` は梱包物を別のプロジェクトにインストールし、CommonJS の `require()`、ESM の `import`、WebCodecs のサブパスから読み込めることを検証します。
+`vp run test:install` は梱包物を独立した利用プロジェクトにインストールし、CommonJS の `require()`、ESM の `import`、WebCodecs のサブパスからの読み込み、DOM を追加しない TypeScript の型検査、Vite でビルドしたページを Chromium で開いて wasm を初期化して MP4 を読み取ることを検証します。
 
 別のプロジェクトで使う tarball は `js/` で `npm pack` を実行して作ります。`prepack` がパッケージを組み立て直すため、先に Wasm を生成してください。梱包内容だけを確認するには `vp run pack:check` を実行します。
 

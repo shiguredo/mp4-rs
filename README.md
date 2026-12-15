@@ -130,7 +130,7 @@ WebAssembly を使ったサンプルを GitHub Pages に用意しています。
 
 ### npm パッケージ
 
-ルート直下の `js/` に npm パッケージ `@shiguredo/mp4` の定義を用意しています。ESM のみで、Node.js 22.14 以上とブラウザーに対応します。WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する `WebCodecsFmp4Muxer` は `@shiguredo/mp4/webcodecs` で提供します。npm への公開はまだ行っていません。
+ルート直下の `js/` に npm パッケージ `@shiguredo/mp4` を用意しています。`npm install @shiguredo/mp4` でインストールできます。バージョンは mp4-rs と同一で、開発中の版は `npm install @shiguredo/mp4@canary` でインストールできます。ESM のみで、Node.js 22.14 以上とブラウザーに対応します。WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する `WebCodecsFmp4Muxer` は `@shiguredo/mp4/webcodecs` で提供します。
 
 ## Agent Skills
 

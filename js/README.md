@@ -41,19 +41,29 @@ WebCodecs の出力から fMP4 を作る場合は、`@shiguredo/mp4/webcodecs` �
 
 WebCodecs 連携では、利用するコーデックにブラウザーの WebCodecs 実装が対応している必要があります。
 
+### Node.js
+
+Node.js 22.14 以降で利用できます。Wasm はパッケージの読み込み時に同期的に初期化されます。
+
 ### TypeScript
 
-TypeScript の型定義を同梱しています。`tsconfig.json` の `lib` に `DOM` と `ESNext.Disposable` を含めてください。
+TypeScript の型定義を同梱しています。ブラウザーで使う場合は `tsconfig.json` の `lib` に `DOM` と `ESNext.Disposable` を、Node.js で使う場合は `ESNext.Disposable` を含めてください。Node.js 向けの型定義は `DOM` を必要としません。
 
 ## 使い方
 
 ### インストール
 
-このパッケージは npm にはまだ公開していません。公開後は次のコマンドでインストールできます。
+次のコマンドでインストールできます。バージョンは mp4-rs と同一です。
 
 ```bash
 # 利用するアプリのプロジェクトで実行する
 npm install @shiguredo/mp4
+```
+
+開発中の版は次のコマンドでインストールできます。
+
+```bash
+npm install @shiguredo/mp4@canary
 ```
 
 ### ブラウザー

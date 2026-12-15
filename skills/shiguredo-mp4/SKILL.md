@@ -144,7 +144,7 @@ let samples = demuxer.handle_media_segment(&media_segment)?;
 | `boxes::validate_box(&[u8])` | 1 個の完全な box を検証する。既知の box type は型付きデコーダで検証し、未知の box type と未対応の FullBox version はヘッダーとサイズだけを確認して成功とする |
 | `boxes::validate_top_level_boxes(&[u8])` | 完全なトップレベル box 列を検証する。空のスライスは成功し、32 ビット size が 0 の最終 box は入力の末尾まで続くものとして扱う |
 
-`moof` と `traf` の `UnknownBox` に残っている既知の子 box は、単体で検証できるものを再帰的に検証する。`senc` のように `tenc` などのトラック文脈がないと構造を決められない box は、これらの関数では内部構造を検証しない。`Fmp4SegmentDemuxer` は暗号化されたトラックの `senc` をトラック文脈付きで検証する。
+`moof` と `traf` の子 box は 1 個ずつ読み、単体で検証できるものを再帰的に検証する。未知の FullBox version は読み飛ばし、子 box の size=0 は拒否する。`senc` のように `tenc` などのトラック文脈がないと構造を決められない box は、これらの関数では内部構造を検証しない。`Fmp4SegmentDemuxer` は暗号化されたトラックの `senc` をトラック文脈付きで検証する。
 
 ```rust
 use shiguredo_mp4::boxes::validate_top_level_boxes;

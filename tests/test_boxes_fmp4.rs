@@ -1601,6 +1601,22 @@ mod prft_box {
         assert_eq!(err.kind, ErrorKind::InvalidInput);
     }
 
+    /// `PrftBox` の flags が 24 bit を超える場合はエンコードできないこと
+    #[test]
+    fn prft_box_flags_exceed_24_bits_is_invalid_input() {
+        let prft = PrftBox {
+            version: 1,
+            flags: FullBoxFlags::new(0x0100_0000),
+            reference_track_id: 1,
+            ntp_timestamp: 2,
+            media_time: 3,
+        };
+        let err = prft
+            .encode_to_vec()
+            .expect_err("24 bit を超える flags を持つ PrftBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+    }
+
     /// 未対応 version の `PrftBox` と末尾に余分なバイトがある入力を拒否すること
     #[test]
     fn prft_box_invalid_version_and_trailing_bytes() {
@@ -1699,6 +1715,18 @@ mod ssix_box {
         let err = ssix
             .encode_to_vec()
             .expect_err("range_count が 2 未満の SsixBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+    }
+
+    /// `SsixBox` のサブセグメントが空だとエンコードできないこと
+    #[test]
+    fn ssix_box_empty_subsegments_is_invalid_input() {
+        let ssix = SsixBox {
+            subsegments: vec![],
+        };
+        let err = ssix
+            .encode_to_vec()
+            .expect_err("サブセグメントが空の SsixBox はエラーになる");
         assert_eq!(err.kind, ErrorKind::InvalidInput);
     }
 

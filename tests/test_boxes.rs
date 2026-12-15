@@ -575,8 +575,19 @@ mod box_validation {
         for box_bytes in &boxes {
             validate_box(box_bytes).expect("正常な box は検証に成功する");
         }
+        validate_top_level_boxes(&[]).expect("空の box 列は検証に成功する");
         let sequence: Vec<u8> = boxes.into_iter().flatten().collect();
         validate_top_level_boxes(&sequence).expect("正常なトップレベル box 列は検証に成功する");
+    }
+
+    /// 最終 box の 32 ビット size が 0 の入力をトップレベルとして受理すること
+    #[test]
+    fn top_level_size_zero_box_is_accepted() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(b"free");
+        validate_box(&bytes).expect("トップレベルの size=0 box は検証に成功する");
+        validate_top_level_boxes(&bytes).expect("トップレベルの size=0 box は検証に成功する");
     }
 
     /// 既知 box の壊れた構造を単体検証で拒否すること
@@ -661,6 +672,45 @@ mod box_validation {
         let moof_bytes = encode_box(&moof);
         validate_box(&moof_bytes)
             .expect("traf の UnknownBox に残った未対応 version の子 box は読み飛ばす");
+    }
+
+    /// `moof` / `traf` の型付き子 box でも未対応 version のものは読み飛ばすこと
+    #[test]
+    fn unsupported_version_typed_child_box_is_skipped() {
+        let tfhd = encode_box(&minimal_tfhd());
+        // size 12、version 2 の trun。sample_count を持たないが、未対応 version なので
+        // 構造を解釈せず読み飛ばされる。
+        let unsupported_trun = raw_box(*b"trun", &[2, 0, 0, 0]);
+        let traf_payload = [tfhd.as_slice(), unsupported_trun.as_slice()].concat();
+        let traf = raw_box(*b"traf", &traf_payload);
+        let mfhd = encode_box(&MfhdBox { sequence_number: 1 });
+        let moof_payload = [mfhd.as_slice(), traf.as_slice()].concat();
+        let moof = raw_box(*b"moof", &moof_payload);
+        validate_box(&moof).expect("traf の型付き子 box の未対応 version はエラーにせず読み飛ばす");
+    }
+
+    /// コンテナ内の size=0 子 box を拒否すること
+    #[test]
+    fn size_zero_child_box_is_rejected() {
+        let tfhd = encode_box(&minimal_tfhd());
+        let mut traf_payload = tfhd;
+        // size=0 の free 子 box
+        traf_payload.extend_from_slice(&[0, 0, 0, 0]);
+        traf_payload.extend_from_slice(b"free");
+        let traf = raw_box(*b"traf", &traf_payload);
+        let mfhd = encode_box(&MfhdBox { sequence_number: 1 });
+        let moof_payload = [mfhd.as_slice(), traf.as_slice()].concat();
+        let moof = raw_box(*b"moof", &moof_payload);
+        validate_box(&moof).expect_err("トップレベル以外の size=0 box は検証でエラーになる");
+    }
+
+    /// `senc` はトラック文脈が必要なため、単体検証の対象外であること
+    #[test]
+    fn senc_box_is_not_validated_without_track_context() {
+        // FullBox ヘッダーだけの senc。単体では per-sample IV size が決まらないため、
+        // 検証 API は内部構造を解釈しない。
+        let senc = raw_box(*b"senc", &[0, 0, 0, 0]);
+        validate_box(&senc).expect("senc はトラック文脈なしでは内部構造を検証しない対象である");
     }
 
     /// 深く入れ子にした既知 box を再帰検証の上限で拒否すること

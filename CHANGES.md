@@ -135,7 +135,7 @@
   - wasm の `tracks()` に `movie_timescale` と `edit_list` を追加し、`Mp4FileMuxer.withOptions()` / `Fmp4SegmentMuxer.withOptions()` で編集リストを指定できるようにする
   - @voluntas
 - [ADD] ISO BMFF の box 構造検証 API と `PrftBox` / `SsixBox` を追加する
-  - `boxes::validate_box()` と `boxes::validate_top_level_boxes()` を追加する。既知の box を型付きで検証し、`moof` / `traf` の `UnknownBox` に残った既知の子 box も検証する。未知の box type と未対応の FullBox version は読み飛ばす
+  - `boxes::validate_box()` と `boxes::validate_top_level_boxes()` を追加する。既知の box を型付きで検証し、`moof` / `traf` の子 box も検証する。未知の box type と未対応の FullBox version は読み飛ばす
   - `PrftBox` と `SsixBox` / `SsixSubsegment` / `SsixRange` を追加する
   - `Fmp4SegmentDemuxer` の既定動作は変えない。`senc` は `tenc` の文脈が必要なため、単体の検証 API の対象外とする
   - @voluntas

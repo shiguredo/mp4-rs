@@ -1,7 +1,7 @@
 # CENC の `seig` 解決で `sbgp` の `sample_count` 合計がトラックフラグメントのサンプル数と一致しない入力を拒否する
 
 - Created: 2026-12-15
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-15
 - Branch: feature/fix-sbgp-sample-count-total
 - Polished: 2026-12-15
 
@@ -56,3 +56,10 @@ ISO/IEC 14496-12:2022 8.9.2.3 は、一般に `sbgp` の `sample_count` 合計�
 - `cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz` が成功する
 - `cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings` が成功する
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する
+
+## 解決方法
+
+- `src/demux_fmp4_segment.rs` の `resolve_seig_sample_group` で、`sbgp` の `sample_count` 合計が `traf` のサンプル数と一致しない場合に `ErrorKind::InvalidData` を返すようにした。少ない場合と多い場合でエラー理由を分けている
+- `TrafEncryptionInfos::Runs` の `base` は、合計一致の検証後に到達しない防御用の `tenc` 既定値として扱い、範囲外を埋めるための説明を削除した。`apply_seig_sample_runs` の事前検証済みであることもコメントに追記した
+- `tests/test_demux_fmp4_segment.rs` で、合計不足 1 の入力が `InvalidData` になるテストに置き換え、0 件 run と `group_description_index` 0 のテストを追加した。`demuxes_kid_and_constant_iv_from_cbcs_seig` は全サンプルを `sbgp` で覆うよう更新した
+- `CHANGES.md` の `## develop` に `[FIX]` を追加した

@@ -1,7 +1,7 @@
 # `seig` エントリーの constant IV の有無条件と保護パラメーターの検証を仕様に合わせる
 
 - Created: 2026-12-15
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-15
 - Branch: feature/fix-seig-entry-validation
 - Polished: 2026-12-15
 
@@ -64,3 +64,14 @@ decode が仕様準拠の `isProtected = 0` のエントリーを読み違える
 - `cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz` が成功する
 - `cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings` が成功する
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する
+
+## 解決方法
+
+- `src/boxes_cenc.rs` の `SeigEntry::decode` で constant IV を `per_sample_iv_size == 0` のとき `is_protected` の値にかかわらず読むようにし、`is_protected = 0` で `per_sample_iv_size` が 0 以外の入力を `InvalidData` で拒否するようにした
+- `check_seig_entry_for_encode` と `SeigEntry::encoded_size` / `encode_to_vec` / `encode_into` で `is_protected` / `per_sample_iv_size` / constant IV の有無と長さを検査するようにし、`SgpdBox::encode` の明示的な検査を `encoded_size` に一本化した
+- `SgpdBox` version 0 の複数エントリー、version 1 固定長 / 可変長で `is_protected = 0` の constant IV 付きエントリーを扱えることを、既知バイト列とデコードのテストで確認した
+- `pbt/tests/prop_boxes_cenc.rs` の `arb_seig_entry` / `arb_fixed_length_seig_entry` を、仕様上有効な組み合わせだけを生成するように更新した
+- `tests/test_demux_fmp4_segment.rs` の `seig_is_protected_mismatch_is_unsupported` を、`tenc` と同じ KID / constant IV / パターン値を持ち `is_protected` だけが異なる `cbcs` constant IV トラックのエントリーで確認するようにした
+- `CHANGES.md` に `[FIX]` を追加した
+- `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功した
+- 保護スキームごとの constant IV 長の検証と、`tenc` の `is_protected = 0` / `Per_Sample_IV_Size` の組み合わせは対象外として残した

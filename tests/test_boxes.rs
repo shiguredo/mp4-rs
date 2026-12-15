@@ -704,6 +704,23 @@ mod box_validation {
         validate_box(&moof).expect_err("トップレベル以外の size=0 box は検証でエラーになる");
     }
 
+    /// 必須の `mfhd` / `tfhd` が未対応 version の場合はエラーになること
+    #[test]
+    fn unsupported_required_box_version_is_rejected() {
+        // traf 内の tfhd が version 2
+        let tfhd_v2 = raw_box(*b"tfhd", &[2, 0, 0, 0]);
+        let traf = raw_box(*b"traf", &tfhd_v2);
+        validate_box(&traf).expect_err("未対応 version の tfhd だけでは必須 box を満たさない");
+
+        // moof 内の mfhd が version 2。traf 自体は正常。
+        let mfhd_v2 = raw_box(*b"mfhd", &[2, 0, 0, 0]);
+        let tfhd = encode_box(&minimal_tfhd());
+        let traf = raw_box(*b"traf", &tfhd);
+        let moof_payload = [mfhd_v2.as_slice(), traf.as_slice()].concat();
+        let moof = raw_box(*b"moof", &moof_payload);
+        validate_box(&moof).expect_err("未対応 version の mfhd だけでは必須 box を満たさない");
+    }
+
     /// `senc` はトラック文脈が必要なため、単体検証の対象外であること
     #[test]
     fn senc_box_is_not_validated_without_track_context() {
@@ -711,6 +728,17 @@ mod box_validation {
         // 検証 API は内部構造を解釈しない。
         let senc = raw_box(*b"senc", &[0, 0, 0, 0]);
         validate_box(&senc).expect("senc はトラック文脈なしでは内部構造を検証しない対象である");
+    }
+
+    /// `traf` の子として置かれた `senc` も単体検証の対象外であること
+    #[test]
+    fn senc_child_box_in_traf_is_not_validated_without_track_context() {
+        let tfhd = encode_box(&minimal_tfhd());
+        let senc = raw_box(*b"senc", &[0, 0, 0, 0]);
+        let traf_payload = [tfhd.as_slice(), senc.as_slice()].concat();
+        let traf = raw_box(*b"traf", &traf_payload);
+        validate_box(&traf)
+            .expect("traf の子の senc はトラック文脈なしでは内部構造を検証しない対象である");
     }
 
     /// 深く入れ子にした既知 box を再帰検証の上限で拒否すること

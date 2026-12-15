@@ -38,6 +38,12 @@ const MAX_BOX_NESTING: usize = 16;
 ///
 /// 既存の型付きデコーダの一部は、宣言サイズ内の末尾に余分なバイトがある入力を受理する。
 /// この関数はそれらのデコーダの結果をそのまま使う。
+///
+/// `moov` / `mfra` などのコンテナの内部は、それぞれの型付きデコーダが対応する範囲で検証する。
+/// これらのコンテナの子 box には、`moof` / `traf` の子 box のような未知の FullBox version の
+/// 読み飛ばしや size=0 の拒否が適用されない場合がある。
+/// また、`moof` の `mfhd` と `traf` の `tfhd` が未対応の FullBox version の場合は、
+/// 必須の box がないものとしてエラーになる。
 pub fn validate_box(data: &[u8]) -> Result<()> {
     validate_box_at_depth(data, 0)
 }

@@ -146,6 +146,8 @@ let samples = demuxer.handle_media_segment(&media_segment)?;
 
 `moof` と `traf` の子 box は 1 個ずつ読み、単体で検証できるものを再帰的に検証する。未知の FullBox version は読み飛ばし、子 box の size=0 は拒否する。`senc` のように `tenc` などのトラック文脈がないと構造を決められない box は、これらの関数では内部構造を検証しない。`Fmp4SegmentDemuxer` は暗号化されたトラックの `senc` をトラック文脈付きで検証する。
 
+`moof` の `mfhd` と `traf` の `tfhd` が未対応の FullBox version の場合は、必須の box がないものとしてエラーになる。`moov` / `mfra` などのコンテナの内部は、それぞれの型付きデコーダが対応する範囲で検証するため、それらの子 box には未知の FullBox version の読み飛ばしや size=0 の拒否が適用されない場合がある。既存の型付きデコーダの一部は、宣言サイズ内の末尾に余分なバイトがある入力を受理する。
+
 ```rust
 use shiguredo_mp4::boxes::validate_top_level_boxes;
 

@@ -346,6 +346,10 @@
   - `stsc` から数えたサンプル数が `u32::MAX` で `stts` / `stsz` と一致する入力は、`InconsistentSampleCount` から `SampleCountOverflow` になる
   - `SampleCountOverflow` の doc と `Display` を `stsc` に対応させる
   - @voluntas
+- [FIX] `SampleTableAccessor` が `sample_count == 0` の `stts` / `ctts` で同じ累計キーを作り、`binary_search_by_key` の同値キー選択に依存するのを修正する
+  - `sample_count == 0` のエントリーを `sample_durations` / `sample_composition_offsets` に追加しない
+  - この修正の前後で `duration` / `timestamp` / `composition_time_offset` の値は変わらないが、同値キーが複数あるときの選択位置の保証に依存しなくなる
+  - @voluntas
 
 ### misc
 

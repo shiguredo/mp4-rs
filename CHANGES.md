@@ -369,6 +369,10 @@
   - `SidxBox` の encode は、範囲外の参照があると `ErrorKind::InvalidInput` を返す
   - `Fmp4SegmentMuxer::create_media_segment_metadata_with_sidx` は、`referenced_size` が 31 ビットを超える場合に `MuxError::EncodeError` を返す
   - @voluntas
+- [FIX] `Fmp4SegmentMuxer` の `sidx.references[0].subsegment_duration` が参照トラックのサンプル duration の和になっていたのを修正する
+  - 参照トラックの直後の DTS から `earliest_presentation_time` を引いた値にし、次セグメントの EPT が直後の DTS と異なる場合は仕様値と一致しない近似であることを doc に記載する
+  - 差が負、または `u32` に収まらない場合は `MuxError::EncodeError` を返し、内部状態を変更しない
+  - @voluntas
 
 ### misc
 

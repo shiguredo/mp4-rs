@@ -18,6 +18,8 @@
 //!   - PTS 同値時は samples[] 内で先出現のサンプルの `keyframe` が採られること
 //! - `create_media_segment_metadata_with_sidx` の `referenced_size` が 31 ビットを超える場合の
 //!   エラー契約と、`u32` 超過エラーの維持
+//! - `create_media_segment_metadata_with_sidx` の `subsegment_duration` が
+//!   直後の DTS と EPT の差になり、負の差と `u32` 超過を拒否すること
 //!
 //! - `SegmentMuxerOptions::styp` を指定したときの出力
 //!   - 出力順が `styp` + `moof` + `mdat`、および `styp` + `sidx` + `moof` + `mdat` になること
@@ -310,6 +312,76 @@ fn decode_sidx(segment: &[u8]) -> SidxBox {
     sidx
 }
 
+/// `subsegment_duration` のエラー後に muxer の状態が進んでいないことを確認する
+///
+/// 失敗後に有効なセグメント、init セグメント、mfra を作り、失敗を経験していない
+/// muxer が同じ操作をした結果と比較する。
+fn assert_subsegment_duration_error_does_not_change_state(invalid_samples: &[Sample]) {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let error = muxer
+        .create_media_segment_metadata_with_sidx(invalid_samples)
+        .expect_err("subsegment_duration のエラーを期待した");
+    match error {
+        MuxError::EncodeError(error) => {
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidData,
+                "subsegment_duration のエラー種別が InvalidData ではない (reason={})",
+                error.reason
+            );
+            assert!(
+                error.reason.contains("subsegment_duration"),
+                "エラー理由に subsegment_duration が含まれない (reason={})",
+                error.reason
+            );
+        }
+        other => panic!("EncodeError を期待したが {other:?} だった"),
+    }
+    let init_after_error = muxer.init_segment_bytes();
+    assert!(
+        matches!(&init_after_error, Err(MuxError::EmptyTracks)),
+        "エラーを返した呼び出しで track が登録された: {init_after_error:?}"
+    );
+
+    // 失敗した呼び出しの sample entry と異なる寸法を使い、sample entry の登録が
+    // 残っていないことも init セグメントの比較で検出できるようにする
+    let entry = create_avc1_sample_entry(640, 480);
+    let valid_samples = [video_sample_with_timing(entry, 3000, None, 0, 16)];
+    let after_segment = muxer
+        .create_media_segment_metadata_with_sidx(&valid_samples)
+        .expect("エラー後の有効なセグメントの生成に失敗した");
+    let after_init = muxer
+        .init_segment_bytes()
+        .expect("エラー後の init セグメントの生成に失敗した");
+    let after_mfra = muxer
+        .mfra_bytes()
+        .expect("エラー後の mfra の生成に失敗した");
+
+    let mut fresh_muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let expected_segment = fresh_muxer
+        .create_media_segment_metadata_with_sidx(&valid_samples)
+        .expect("比較用のセグメントの生成に失敗した");
+    let expected_init = fresh_muxer
+        .init_segment_bytes()
+        .expect("比較用の init セグメントの生成に失敗した");
+    let expected_mfra = fresh_muxer
+        .mfra_bytes()
+        .expect("比較用の mfra の生成に失敗した");
+
+    assert_eq!(
+        after_segment, expected_segment,
+        "エラーを返した呼び出しでセグメントの出力が変わった"
+    );
+    assert_eq!(
+        after_init, expected_init,
+        "エラーを返した呼び出しで init セグメントが変わった"
+    );
+    assert_eq!(
+        after_mfra, expected_mfra,
+        "エラーを返した呼び出しで mfra が変わった"
+    );
+}
+
 /// サンプル未投入の muxer で `init_segment_bytes` すると `EmptyTracks` になること
 #[test]
 fn empty_tracks_on_init_segment_bytes() {
@@ -499,10 +571,14 @@ fn sidx_ept_matches_decode_time_when_cto_is_none() {
             16,
         )])
         .expect("第 1 セグメントの生成に失敗した");
+    let first_sidx = decode_sidx(&first_segment);
     assert_eq!(
-        decode_sidx(&first_segment).earliest_presentation_time,
-        0,
+        first_sidx.earliest_presentation_time, 0,
         "第 1 セグメントの EPT は 0 であるべき"
+    );
+    assert_eq!(
+        first_sidx.references[0].subsegment_duration, first_duration,
+        "第 1 セグメントの subsegment_duration は duration の和であるべき"
     );
 
     let second_segment = muxer
@@ -510,10 +586,15 @@ fn sidx_ept_matches_decode_time_when_cto_is_none() {
             entry, 1000, None, 0, 16,
         )])
         .expect("第 2 セグメントの生成に失敗した");
+    let second_sidx = decode_sidx(&second_segment);
     assert_eq!(
-        decode_sidx(&second_segment).earliest_presentation_time,
+        second_sidx.earliest_presentation_time,
         u64::from(first_duration),
         "第 2 セグメントの EPT は先行 duration の累積と一致するべき"
+    );
+    assert_eq!(
+        second_sidx.references[0].subsegment_duration, 1000,
+        "第 2 セグメントの subsegment_duration は duration の和であるべき"
     );
 }
 
@@ -538,6 +619,33 @@ fn sidx_ept_uses_minimum_pts_not_first_sample() {
         decode_sidx(&segment).earliest_presentation_time,
         50,
         "2 サンプル目の PTS が最小なので EPT は 50 であるべき"
+    );
+}
+
+/// `subsegment_duration` が直後の DTS から EPT を引いた値になること
+///
+/// duration=100, CTO=+50 と duration=100, CTO=-80 の 2 サンプルでは、EPT は 20、
+/// 直後の DTS は 200 なので、`subsegment_duration` は 180 になる。
+#[test]
+fn sidx_subsegment_duration_is_next_decode_time_minus_ept() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let entry = create_avc1_sample_entry(320, 240);
+    let samples = [
+        video_sample_with_timing(entry.clone(), 100, Some(50), 0, 16),
+        video_sample_with_timing(entry, 100, Some(-80), 16, 16),
+    ];
+
+    let segment = muxer
+        .create_media_segment_metadata_with_sidx(&samples)
+        .expect("セグメントの生成に失敗した");
+    let sidx = decode_sidx(&segment);
+    assert_eq!(
+        sidx.earliest_presentation_time, 20,
+        "2 サンプル目の PTS が最小なので EPT は 20 であるべき"
+    );
+    assert_eq!(
+        sidx.references[0].subsegment_duration, 180,
+        "subsegment_duration が直後の DTS (200) から EPT (20) を引いた 180 になっていない"
     );
 }
 
@@ -569,10 +677,14 @@ fn sidx_ept_reflects_negative_cto_below_decode_time() {
             16,
         )])
         .expect("第 2 セグメントの生成に失敗した");
+    let second_sidx = decode_sidx(&second_segment);
     assert_eq!(
-        decode_sidx(&second_segment).earliest_presentation_time,
-        950,
+        second_sidx.earliest_presentation_time, 950,
         "負 CTO を反映した EPT は 950 であるべき"
+    );
+    assert_eq!(
+        second_sidx.references[0].subsegment_duration, 150,
+        "負 CTO で EPT が先頭 DTS より前なら duration の和より長くなるべき"
     );
 }
 
@@ -597,7 +709,176 @@ fn sidx_ept_rejects_negative_pts() {
     );
 }
 
-/// 参照トラック以外（Audio）のサンプルの CTO / duration が EPT の計算に混入しないこと
+/// 差が負になる `subsegment_duration` はエラーになり、状態を変更しないこと
+///
+/// duration=100、CTO=+150 の 1 サンプルでは EPT が 150、直後の DTS が 100 となり、
+/// 差が負になる。
+#[test]
+fn sidx_subsegment_duration_rejects_negative_difference() {
+    let entry = create_avc1_sample_entry(320, 240);
+    let samples = [video_sample_with_timing(entry, 100, Some(150), 0, 16)];
+    assert_subsegment_duration_error_does_not_change_state(&samples);
+}
+
+/// 直後の DTS と EPT の差が 0 のときは成功し、`subsegment_duration` が 0 になること
+///
+/// duration=100、CTO=+100 の 1 サンプルでは EPT が 100、直後の DTS が 100 となり、
+/// 差は 0 になる。
+#[test]
+fn sidx_subsegment_duration_accepts_zero_difference() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let entry = create_avc1_sample_entry(320, 240);
+    let samples = [video_sample_with_timing(entry, 100, Some(100), 0, 16)];
+
+    let segment = muxer
+        .create_media_segment_metadata_with_sidx(&samples)
+        .expect("差が 0 のセグメントの生成に失敗した");
+    let sidx = decode_sidx(&segment);
+    assert_eq!(
+        sidx.earliest_presentation_time, 100,
+        "EPT が 100 になっていない"
+    );
+    assert_eq!(
+        sidx.references[0].subsegment_duration, 0,
+        "subsegment_duration が 0 になっていない"
+    );
+}
+
+/// 差が `u32` に収まらない `subsegment_duration` はエラーになり、状態を変更しないこと
+///
+/// duration が `u32::MAX` のサンプル 2 つ、CTO なしでは EPT が 0、直後の DTS が
+/// `2 * u32::MAX` となり、差が `u32` に収まらない。
+#[test]
+fn sidx_subsegment_duration_rejects_u32_overflow() {
+    let entry = create_avc1_sample_entry(320, 240);
+    let samples = [
+        video_sample_with_timing(entry.clone(), u32::MAX, None, 0, 16),
+        video_sample_with_timing(entry, u32::MAX, None, 16, 16),
+    ];
+    assert_subsegment_duration_error_does_not_change_state(&samples);
+}
+
+/// duration の和は `u32` に収まるが、直後の DTS と EPT の差が `u32` を超える場合も
+/// エラーになり、状態を変更しないこと
+///
+/// 第 1 セグメントで decode_time を `0x8000_0000` まで進め、第 2 セグメントで
+/// duration `0x8000_000A`、CTO `-0x8000_0000` のサンプルを渡すと、EPT は 0、
+/// 直後の DTS は `0x1_0000_000A`、差は `u32::MAX` を超える。
+#[test]
+fn sidx_subsegment_duration_rejects_u32_overflow_when_duration_sum_fits() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let entry = create_avc1_sample_entry(320, 240);
+    let first_samples = [video_sample_with_timing(
+        entry.clone(),
+        0x8000_0000,
+        None,
+        0,
+        16,
+    )];
+    muxer
+        .create_media_segment_metadata_with_sidx(&first_samples)
+        .expect("第 1 セグメントの生成に失敗した");
+
+    let second_samples = [video_sample_with_timing(
+        entry,
+        0x8000_000A,
+        Some(-0x8000_0000),
+        0,
+        16,
+    )];
+    let error = muxer
+        .create_media_segment_metadata_with_sidx(&second_samples)
+        .expect_err("和は u32 に収まるが差が u32 を超える入力がエラーにならなかった");
+    match error {
+        MuxError::EncodeError(error) => {
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidData,
+                "エラー種別が InvalidData ではない (reason={})",
+                error.reason
+            );
+            assert!(
+                error.reason.contains("subsegment_duration"),
+                "エラー理由に subsegment_duration が含まれない (reason={})",
+                error.reason
+            );
+        }
+        other => panic!("EncodeError を期待したが {other:?} だった"),
+    }
+
+    // 失敗した呼び出しで状態が進んでいないことを、失敗を経験していない muxer と比較する
+    let valid_entry = create_avc1_sample_entry(640, 480);
+    let valid_samples = [video_sample_with_timing(valid_entry, 3000, None, 0, 16)];
+    let after_segment = muxer
+        .create_media_segment_metadata_with_sidx(&valid_samples)
+        .expect("エラー後の有効なセグメントの生成に失敗した");
+    let after_init = muxer
+        .init_segment_bytes()
+        .expect("エラー後の init セグメントの生成に失敗した");
+    let after_mfra = muxer
+        .mfra_bytes()
+        .expect("エラー後の mfra の生成に失敗した");
+
+    let mut control = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    control
+        .create_media_segment_metadata_with_sidx(&first_samples)
+        .expect("比較用の第 1 セグメントの生成に失敗した");
+    let expected_segment = control
+        .create_media_segment_metadata_with_sidx(&valid_samples)
+        .expect("比較用の有効なセグメントの生成に失敗した");
+    let expected_init = control
+        .init_segment_bytes()
+        .expect("比較用の init セグメントの生成に失敗した");
+    let expected_mfra = control
+        .mfra_bytes()
+        .expect("比較用の mfra の生成に失敗した");
+
+    assert_eq!(
+        after_segment, expected_segment,
+        "エラーを返した呼び出しでセグメントの出力が変わった"
+    );
+    assert_eq!(
+        after_init, expected_init,
+        "エラーを返した呼び出しで init セグメントが変わった"
+    );
+    assert_eq!(
+        after_mfra, expected_mfra,
+        "エラーを返した呼び出しで mfra が変わった"
+    );
+}
+
+/// duration の和が `u32` を超えても、直後の DTS と EPT の差が収まる場合は成功すること
+///
+/// duration が `u32::MAX` のサンプル 2 つ、各 CTO が `u32::MAX` では、EPT が
+/// `u32::MAX`、直後の DTS が `2 * u32::MAX` となり、差は `u32::MAX` に収まる。
+#[test]
+fn sidx_subsegment_duration_allows_u32_duration_sum_when_difference_fits() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let entry = create_avc1_sample_entry(320, 240);
+    let cto = Some(i64::from(u32::MAX));
+    let samples = [
+        video_sample_with_timing(entry.clone(), u32::MAX, cto, 0, 16),
+        video_sample_with_timing(entry, u32::MAX, cto, 16, 16),
+    ];
+
+    let segment = muxer
+        .create_media_segment_metadata_with_sidx(&samples)
+        .expect("差が u32 に収まるセグメントの生成に失敗した");
+    let sidx = decode_sidx(&segment);
+    assert_eq!(
+        sidx.earliest_presentation_time,
+        u64::from(u32::MAX),
+        "EPT が u32::MAX になっていない"
+    );
+    assert_eq!(
+        sidx.references[0].subsegment_duration,
+        u32::MAX,
+        "subsegment_duration が u32::MAX になっていない"
+    );
+}
+
+/// 参照トラック以外（Audio）のサンプルの CTO / duration が EPT と
+/// `subsegment_duration` の計算に混入しないこと
 ///
 /// `samples[0].track_kind` である Video だけを filter して DTS / PTS を計算する契約を検証する。
 /// もし filter が壊れて Audio まで走査すると、Audio の (`dur` 大 + `CTO=-大`) が
@@ -627,11 +908,16 @@ fn sidx_ept_ignores_non_reference_track_samples() {
     let segment = muxer
         .create_media_segment_metadata_with_sidx(&samples)
         .expect("セグメントの生成に失敗した");
-    // Video 側 PTS は [0, 100]、Audio は filter で除外されるので EPT は 0
+    // Video 側 PTS は [0, 100]、Audio は filter で除外されるので EPT は 0、
+    // subsegment_duration は Video の duration の和 200 になる
+    let sidx = decode_sidx(&segment);
     assert_eq!(
-        decode_sidx(&segment).earliest_presentation_time,
-        0,
+        sidx.earliest_presentation_time, 0,
         "非参照トラックの CTO が EPT に混入していない場合、EPT は 0 であるべき"
+    );
+    assert_eq!(
+        sidx.references[0].subsegment_duration, 200,
+        "非参照トラックの duration が subsegment_duration に混入していない場合、200 であるべき"
     );
 }
 

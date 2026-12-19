@@ -1,7 +1,7 @@
 # `Fmp4SegmentMuxer` の `tfra.time` が同期サンプルの presentation time ではない
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-tfra-sync-sample-presentation-time
 - Polished: 2026-12-19
 
@@ -47,3 +47,24 @@ ISO/IEC 14496-12:2022 の 8.8.10.1 は、各エントリが同期サンプルの
 - `mfra_bytes` の doc と `TfraSegmentEntry` / `mfra_bytes` のコメントが、エントリの選択、`time`、`sample_number`、エントリが 0 件のトラック、PTS エラー、`moof_offset` の絶対オフセットを記載している
 - `moof_offset` が init セグメントのサイズを加えたファイル先頭からの絶対オフセットのままである
 - `CHANGES.md` の develop に `[FIX]` エントリがある
+
+## 解決方法
+
+- `src/mux_fmp4_segment.rs`
+  - `build_media_segment_bytes` で、各トラックのデコード順のサンプルから最初の `keyframe == true` を探し、その PTS と `trun` 内の 1 始まり番号を `TfraSegmentEntry` に記録するようにした
+  - PTS は、そのトラックのセグメント先頭時点の `TrackEntry::decode_time` に、そのサンプルより前の同じトラックのサンプルの duration の和を足した DTS に、`composition_time_offset.unwrap_or(0)` を足して求める
+  - 同期サンプルが無いセグメントではエントリーを追加しない。同期サンプルが無いセグメントでも累積 DTS は次のセグメントのために進む
+  - エントリーが 0 件のトラックでは `tfra` を書き出さず、全トラックのエントリーが 0 件なら `tfra` を持たない `mfra` を返す
+  - `TfraSegmentEntry.time` を `i128` で保持し、`mfra_bytes` で `u64` に変換する。負の PTS や `u64` を超える PTS では `MuxError::Overflow` を返す。セグメント生成時には検査しないため、sidx なしの `create_media_segment_metadata` の受理範囲は変わらない
+  - `length_size_of_sample_num` を `sample_number` の最大値に応じて選ぶようにした。幅の計算は `variable_uint_length_size` にまとめ、`traf_number` の幅選択と共用した
+  - `mfra_bytes` の doc に、エントリーの選択、`time` の意味と単位、0 件のトラック、PTS エラー、`sample_number` の幅、`moof_offset` が init セグメントのサイズを加えたファイル先頭からの絶対オフセットであることを記載した。`TfraSegmentEntry` と `mfra_bytes` のコメントも更新した
+- `src/boxes_fmp4.rs`
+  - `TfraEntry.time` を同期サンプルの presentation time と明記し、`TfraBox.entries` と `MfraBox.tfra_boxes` に、空のエントリー列や `tfra` が無いことの意味、0 個または 1 個の `tfra` を記載した
+- `src/mux_mp4_file.rs` と `skills/shiguredo-mp4/SKILL.md`
+  - `Sample.keyframe` の `Fmp4SegmentMuxer` での用途に、`tfra` エントリーの選択を追加した
+- `tests/test_mux_fmp4_segment.rs`
+  - 最初の同期サンプルが 2 個目のときの PTS と `sample_number`、先頭キーフレームの CTO 反映、同期サンプルが無いセグメントの除外、全セグメントに同期サンプルが無い場合の `tfra` 非出力、`sample_number` が 255 / 256 のときの幅とデコード値、負の PTS で `mfra_bytes` が `MuxError::Overflow` を返すことをテストした
+- `pbt/tests/prop_fmp4_segment_mux_demux.rs`
+  - `mfra_bytes_roundtrip`、`mfra_bytes_roundtrip_with_sidx_mix`、`mfra_bytes_roundtrip_with_sidx_mix_multi_track`、`mfra_moof_offset_with_styp` で、各セグメント・各トラックの最初の同期サンプルの `time` と `sample_number`、エントリーが 0 件のトラックの `tfra` 非出力、`moof_offset` を期待値と比較するようにした
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、最初の同期サンプルの PTS と `sample_number`、同期サンプルが無いセグメントの除外、`length_size_of_sample_num` の選択、PTS が表現範囲外の場合の `MuxError::Overflow` を記載した

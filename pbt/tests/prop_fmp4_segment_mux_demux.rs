@@ -222,6 +222,30 @@ struct TestSample {
     data: Vec<u8>,
 }
 
+/// そのセグメントの最初の同期サンプルの PTS と `sample_number` を返す
+///
+/// 同期サンプルが無い場合は `None`。PBT の mfra テストは CTO を渡さないため、
+/// PTS は累積 DTS と等しい。
+fn first_sync_sample_time(samples: &[TestSample], decode_time: u64) -> Option<(u64, u32)> {
+    let mut dts = decode_time;
+    for (index, sample) in samples.iter().enumerate() {
+        if sample.keyframe {
+            let sample_number = u32::try_from(index + 1).expect("PBT のサンプル数は u32 に収まる");
+            return Some((dts, sample_number));
+        }
+        dts += u64::from(sample.duration);
+    }
+    None
+}
+
+/// そのセグメントのサンプルの duration の和を返す
+fn segment_duration(samples: &[TestSample]) -> u64 {
+    samples
+        .iter()
+        .map(|sample| u64::from(sample.duration))
+        .sum()
+}
+
 fn arb_video_sample(ctx: &mut TestCaseContext, track_index: usize) -> TestSample {
     let duration = noprop::sample_u64_in(ctx, 1..3001) as u32;
     let keyframe = noprop::sample_bool(ctx);
@@ -1373,6 +1397,9 @@ fn composition_time_offset_roundtrip() -> noprop::TestResult {
 }
 
 /// mfra_bytes が正しいバイト列を生成することを確認する
+///
+/// 各セグメントの最初の同期サンプルの `time` と `sample_number`、および
+/// エントリーが 0 件のトラックで `tfra` を書き出さないことも確認する。
 #[test]
 fn mfra_bytes_roundtrip() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
@@ -1407,19 +1434,47 @@ fn mfra_bytes_roundtrip() -> noprop::TestResult {
         let (mfra_box, decoded_size) = MfraBox::decode(&mfra).expect("mfra のデコードに失敗した");
         assert_eq!(decoded_size, mfra.len());
 
-        // tfra のエントリ数はセグメント数と一致すること
-        assert_eq!(mfra_box.tfra_boxes.len(), 1);
-        assert_eq!(mfra_box.tfra_boxes[0].entries.len(), segments.len());
-
         let init_size = init_bytes.len() as u64;
-        let mut expected_moof_offset = init_size;
-        for (entry, segment_size) in mfra_box.tfra_boxes[0]
-            .entries
-            .iter()
-            .zip(segment_sizes.iter().copied())
-        {
-            assert_eq!(entry.moof_offset, expected_moof_offset);
-            expected_moof_offset += segment_size;
+        let mut expected_entries = Vec::new();
+        let mut decode_time = 0u64;
+        let mut media_offset = 0u64;
+        for (segment_samples, segment_size) in segments.iter().zip(segment_sizes.iter().copied()) {
+            if let Some((time, sample_number)) =
+                first_sync_sample_time(segment_samples, decode_time)
+            {
+                expected_entries.push((init_size + media_offset, time, sample_number));
+            }
+            decode_time += segment_duration(segment_samples);
+            media_offset += segment_size;
+        }
+
+        // tfra のエントリは、各セグメントの最初の同期サンプルだけになる
+        if expected_entries.is_empty() {
+            assert!(
+                mfra_box.tfra_boxes.is_empty(),
+                "同期サンプルの無いトラックに tfra が書き出された"
+            );
+        } else {
+            assert_eq!(mfra_box.tfra_boxes.len(), 1);
+            let entries = &mfra_box.tfra_boxes[0].entries;
+            assert_eq!(
+                entries.len(),
+                expected_entries.len(),
+                "tfra のエントリ数が最初の同期サンプルの数と一致しない"
+            );
+            for (entry, (moof_offset, time, sample_number)) in
+                entries.iter().zip(expected_entries.iter())
+            {
+                assert_eq!(entry.moof_offset, *moof_offset);
+                assert_eq!(
+                    entry.time, *time,
+                    "tfra.time が最初の同期サンプルの PTS と一致しない"
+                );
+                assert_eq!(
+                    entry.sample_number, *sample_number,
+                    "tfra.sample_number が最初の同期サンプルの位置と一致しない"
+                );
+            }
         }
 
         // mfro.size が mfra 全体のサイズと一致すること
@@ -1433,6 +1488,8 @@ fn mfra_bytes_roundtrip() -> noprop::TestResult {
 ///
 /// sidx 付きセグメントはメディアセグメントの直前に sidx を置くため、
 /// tfra.moof_offset は init + それまでのセグメント合計 + 自セグメントの sidx サイズ を指す必要がある。
+/// 各セグメントの最初の同期サンプルの `time` と `sample_number`、および
+/// エントリーが 0 件のトラックで `tfra` を書き出さないことも確認する。
 #[test]
 fn mfra_bytes_roundtrip_with_sidx_mix() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
@@ -1484,21 +1541,50 @@ fn mfra_bytes_roundtrip_with_sidx_mix() -> noprop::TestResult {
         let (mfra_box, decoded_size) = MfraBox::decode(&mfra).expect("mfra のデコードに失敗した");
         assert_eq!(decoded_size, mfra.len());
 
-        // 単一映像トラックのみのため tfra_box は 1 つ、エントリ数はセグメント数と一致する
-        assert_eq!(mfra_box.tfra_boxes.len(), 1);
-        assert_eq!(mfra_box.tfra_boxes[0].entries.len(), segments.len());
-
-        // 実 moof 位置 = セグメント先頭 + sidx サイズ（sidx なしなら 0）を各エントリで検証する
+        // 実 moof 位置 = セグメント先頭 + sidx サイズ（sidx なしなら 0）と、
+        // 最初の同期サンプルの PTS / sample_number を期待値として組み立てる
         let init_size = init_bytes.len() as u64;
-        let mut media_head = init_size;
-        for (entry, (sidx_size, segment_size)) in mfra_box.tfra_boxes[0]
-            .entries
-            .iter()
-            .zip(segment_layouts.iter().copied())
+        let mut expected_entries = Vec::new();
+        let mut decode_time = 0u64;
+        let mut media_head = 0u64;
+        for ((segment_samples, _with_sidx), (sidx_size, segment_size)) in
+            segments.iter().zip(segment_layouts.iter().copied())
         {
-            let expected_moof_offset = media_head + sidx_size;
-            assert_eq!(entry.moof_offset, expected_moof_offset);
+            if let Some((time, sample_number)) =
+                first_sync_sample_time(segment_samples, decode_time)
+            {
+                expected_entries.push((init_size + media_head + sidx_size, time, sample_number));
+            }
+            decode_time += segment_duration(segment_samples);
             media_head += segment_size;
+        }
+
+        if expected_entries.is_empty() {
+            assert!(
+                mfra_box.tfra_boxes.is_empty(),
+                "同期サンプルの無いトラックに tfra が書き出された"
+            );
+        } else {
+            assert_eq!(mfra_box.tfra_boxes.len(), 1);
+            let entries = &mfra_box.tfra_boxes[0].entries;
+            assert_eq!(
+                entries.len(),
+                expected_entries.len(),
+                "tfra のエントリ数が最初の同期サンプルの数と一致しない"
+            );
+            for (entry, (moof_offset, time, sample_number)) in
+                entries.iter().zip(expected_entries.iter())
+            {
+                assert_eq!(entry.moof_offset, *moof_offset);
+                assert_eq!(
+                    entry.time, *time,
+                    "tfra.time が最初の同期サンプルの PTS と一致しない"
+                );
+                assert_eq!(
+                    entry.sample_number, *sample_number,
+                    "tfra.sample_number が最初の同期サンプルの位置と一致しない"
+                );
+            }
         }
 
         // mfro.size が mfra 全体のサイズと一致すること
@@ -1514,6 +1600,7 @@ fn mfra_bytes_roundtrip_with_sidx_mix() -> noprop::TestResult {
 /// - 両トラックが同じセグメントに含まれる（両方の tfra エントリに sidx 加算が入ることの検証）
 /// - 音声トラックが 2 セグメント目以降に初めて登場する（`pre_tfra_lens.get(track_index) = None → unwrap_or(0)` に落ちる経路）
 /// - 既存トラックで今回サンプルが無い（`entries.len() == pre_len` で加算スキップされる経路）
+/// - 各トラックの最初の同期サンプルの `time` と `sample_number`、エントリーが 0 件のトラックの `tfra` 非出力
 #[test]
 fn mfra_bytes_roundtrip_with_sidx_mix_multi_track() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
@@ -1529,13 +1616,11 @@ fn mfra_bytes_roundtrip_with_sidx_mix_multi_track() -> noprop::TestResult {
         let audio_entry = create_opus_sample_entry();
         let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
 
-        // 各セグメントについて (実 moof 位置 = セグメント先頭 + sidx サイズ, has_audio) を記録する
-        let mut segment_moof_positions: Vec<(u64, bool)> = Vec::new();
+        // 各セグメントについて実 moof 位置 = セグメント先頭 + sidx サイズを記録する
+        let mut segment_moof_positions: Vec<u64> = Vec::new();
         let mut cumulative_bytes = 0u64;
 
         for (video_samples, audio_samples, with_sidx) in &segments {
-            let has_audio = !audio_samples.is_empty();
-
             // 映像を先に並べることで video が track_id=1、audio が track_id=2 になるよう固定する
             let mut fmp4_samples: Vec<Sample> = Vec::new();
             let mut payloads: Vec<&[u8]> = Vec::new();
@@ -1562,7 +1647,7 @@ fn mfra_bytes_roundtrip_with_sidx_mix_multi_track() -> noprop::TestResult {
                 0
             };
 
-            segment_moof_positions.push((cumulative_bytes + sidx_size, has_audio));
+            segment_moof_positions.push(cumulative_bytes + sidx_size);
             cumulative_bytes += segment.len() as u64;
         }
 
@@ -1574,43 +1659,67 @@ fn mfra_bytes_roundtrip_with_sidx_mix_multi_track() -> noprop::TestResult {
         let (mfra_box, decoded_size) = MfraBox::decode(&mfra).expect("mfra のデコードに失敗した");
         assert_eq!(decoded_size, mfra.len());
 
-        // 映像トラックは全セグメントで必ずサンプルを持つ。音声はサンプルがあるセグメントだけ tfra エントリを持つ
-        let has_audio_any = segment_moof_positions.iter().any(|(_, a)| *a);
-        let expected_track_count = 1 + usize::from(has_audio_any);
-        assert_eq!(mfra_box.tfra_boxes.len(), expected_track_count);
-
         let init_size = init_bytes.len() as u64;
-
-        // 映像トラック（track_id=1）は全セグメントの moof を指すこと
-        let video_tfra = mfra_box
-            .tfra_boxes
-            .iter()
-            .find(|t| t.track_id == 1)
-            .expect("track_id=1 の video tfra_box が存在する");
-        assert_eq!(video_tfra.entries.len(), segment_moof_positions.len());
-        for (entry, (moof_pos, _)) in video_tfra
-            .entries
+        // 各トラックについて、最初の同期サンプルの (実 moof 位置, PTS, sample_number) を組み立てる
+        let mut video_expected = Vec::new();
+        let mut audio_expected = Vec::new();
+        let mut video_decode_time = 0u64;
+        let mut audio_decode_time = 0u64;
+        for (segment, moof_pos) in segments
             .iter()
             .zip(segment_moof_positions.iter().copied())
         {
-            assert_eq!(entry.moof_offset, init_size + moof_pos);
+            let (video_samples, audio_samples, _with_sidx) = segment;
+            if let Some((time, sample_number)) =
+                first_sync_sample_time(video_samples, video_decode_time)
+            {
+                video_expected.push((init_size + moof_pos, time, sample_number));
+            }
+            if let Some((time, sample_number)) =
+                first_sync_sample_time(audio_samples, audio_decode_time)
+            {
+                audio_expected.push((init_size + moof_pos, time, sample_number));
+            }
+            video_decode_time += segment_duration(video_samples);
+            audio_decode_time += segment_duration(audio_samples);
         }
 
-        // 音声トラック（track_id=2）は音声サンプルがあったセグメントの moof のみを指すこと
-        if has_audio_any {
-            let audio_tfra = mfra_box
+        let expected_track_count =
+            usize::from(!video_expected.is_empty()) + usize::from(!audio_expected.is_empty());
+        assert_eq!(mfra_box.tfra_boxes.len(), expected_track_count);
+        for (track_id, expected_entries) in [(1u32, &video_expected), (2u32, &audio_expected)] {
+            if expected_entries.is_empty() {
+                assert!(
+                    mfra_box
+                        .tfra_boxes
+                        .iter()
+                        .all(|tfra| tfra.track_id != track_id),
+                    "エントリーが 0 件のトラック {track_id} に tfra が書き出された"
+                );
+                continue;
+            }
+            let tfra = mfra_box
                 .tfra_boxes
                 .iter()
-                .find(|t| t.track_id == 2)
-                .expect("track_id=2 の audio tfra_box が存在する");
-            let expected_audio_offsets: Vec<u64> = segment_moof_positions
-                .iter()
-                .filter(|(_, a)| *a)
-                .map(|(p, _)| init_size + *p)
-                .collect();
-            assert_eq!(audio_tfra.entries.len(), expected_audio_offsets.len());
-            for (entry, expected) in audio_tfra.entries.iter().zip(expected_audio_offsets.iter()) {
-                assert_eq!(entry.moof_offset, *expected);
+                .find(|tfra| tfra.track_id == track_id)
+                .unwrap_or_else(|| panic!("track_id={track_id} の tfra_box が存在しない"));
+            assert_eq!(
+                tfra.entries.len(),
+                expected_entries.len(),
+                "track_id={track_id} の tfra のエントリ数が最初の同期サンプルの数と一致しない"
+            );
+            for (entry, (moof_offset, time, sample_number)) in
+                tfra.entries.iter().zip(expected_entries.iter())
+            {
+                assert_eq!(entry.moof_offset, *moof_offset);
+                assert_eq!(
+                    entry.time, *time,
+                    "track_id={track_id} の tfra.time が最初の同期サンプルの PTS と一致しない"
+                );
+                assert_eq!(
+                    entry.sample_number, *sample_number,
+                    "track_id={track_id} の tfra.sample_number が最初の同期サンプルの位置と一致しない"
+                );
             }
         }
 
@@ -1751,6 +1860,8 @@ fn styp_roundtrip() -> noprop::TestResult {
 ///
 /// `styp` はセグメントの先頭に置かれるため、`tfra.moof_offset` には `styp` のサイズも含める必要がある。
 /// `sidx` あり / なしを混在させ、`sidx` を付けた場合はそのサイズも含める。
+/// 各セグメントの最初の同期サンプルの `time` と `sample_number`、および
+/// エントリーが 0 件のトラックで `tfra` を書き出さないことも確認する。
 #[test]
 fn mfra_moof_offset_with_styp() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
@@ -1824,20 +1935,55 @@ fn mfra_moof_offset_with_styp() -> noprop::TestResult {
         let (mfra_box, decoded_size) = MfraBox::decode(&mfra).expect("mfra のデコードに失敗した");
         assert_eq!(decoded_size, mfra.len());
 
-        // 単一映像トラックのみのため tfra_box は 1 つ、エントリ数はセグメント数と一致する
-        assert_eq!(mfra_box.tfra_boxes.len(), 1);
-        let entries = &mfra_box.tfra_boxes[0].entries;
-        assert_eq!(entries.len(), segments.len());
-
         let init_size = init_bytes.len() as u64;
-        let mut segment_head = init_size;
-        for (entry, (moof_position, segment_size)) in entries.iter().zip(segment_layouts.iter()) {
-            assert_eq!(
-                entry.moof_offset,
-                segment_head + moof_position,
-                "tfra.moof_offset が実際の moof 位置と一致しない"
-            );
+        let mut expected_entries = Vec::new();
+        let mut decode_time = 0u64;
+        let mut segment_head = 0u64;
+        for ((segment_samples, _with_sidx), (moof_position, segment_size)) in
+            segments.iter().zip(segment_layouts.iter().copied())
+        {
+            if let Some((time, sample_number)) =
+                first_sync_sample_time(segment_samples, decode_time)
+            {
+                expected_entries.push((
+                    init_size + segment_head + moof_position,
+                    time,
+                    sample_number,
+                ));
+            }
+            decode_time += segment_duration(segment_samples);
             segment_head += segment_size;
+        }
+
+        if expected_entries.is_empty() {
+            assert!(
+                mfra_box.tfra_boxes.is_empty(),
+                "同期サンプルの無いトラックに tfra が書き出された"
+            );
+        } else {
+            assert_eq!(mfra_box.tfra_boxes.len(), 1);
+            let entries = &mfra_box.tfra_boxes[0].entries;
+            assert_eq!(
+                entries.len(),
+                expected_entries.len(),
+                "tfra のエントリ数が最初の同期サンプルの数と一致しない"
+            );
+            for (entry, (moof_offset, time, sample_number)) in
+                entries.iter().zip(expected_entries.iter())
+            {
+                assert_eq!(
+                    entry.moof_offset, *moof_offset,
+                    "tfra.moof_offset が実際の moof 位置と一致しない"
+                );
+                assert_eq!(
+                    entry.time, *time,
+                    "tfra.time が最初の同期サンプルの PTS と一致しない"
+                );
+                assert_eq!(
+                    entry.sample_number, *sample_number,
+                    "tfra.sample_number が最初の同期サンプルの位置と一致しない"
+                );
+            }
         }
 
         assert_eq!(mfra_box.mfro_box.size, mfra.len() as u32);

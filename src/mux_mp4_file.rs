@@ -360,7 +360,8 @@ pub struct Sample {
     ///   - 映像: [`Mp4FileMuxer::finalize()`] が [`MuxError::NoSyncSamples`] を返す
     ///
     /// [`crate::mux::Fmp4SegmentMuxer`] では、`trun` の `SampleFlags`、`sidx` の
-    /// SAP 判定、および CMAF 指定時に初期化セグメントへ空の `stss` を書き出すかどうかの
+    /// SAP 判定、`mfra` の `tfra` エントリー（各セグメントの最初の同期サンプル）の選択、
+    /// および CMAF 指定時に初期化セグメントへ空の `stss` を書き出すかどうかの
     /// 判定に使われる。映像の全サンプルが `false` でも
     /// [`MuxError::NoSyncSamples`] にはならない。
     pub keyframe: bool,

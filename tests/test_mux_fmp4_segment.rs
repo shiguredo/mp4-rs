@@ -20,6 +20,8 @@
 //!   エラー契約と、`u32` 超過エラーの維持
 //! - `create_media_segment_metadata_with_sidx` の `subsegment_duration` が
 //!   直後の DTS と EPT の差になり、負の差と `u32` 超過を拒否すること
+//! - `mfra` の `tfra` が各セグメントの最初の同期サンプルの PTS と `sample_number` を指し、
+//!   同期サンプルが無いセグメントを除外し、`sample_number` の幅と PTS エラーを確認すること
 //!
 //! - `SegmentMuxerOptions::styp` を指定したときの出力
 //!   - 出力順が `styp` + `moof` + `mdat`、および `styp` + `sidx` + `moof` + `mdat` になること
@@ -310,6 +312,17 @@ fn assert_cmaf_encode_error_with_kind(
 fn decode_sidx(segment: &[u8]) -> SidxBox {
     let (sidx, _) = SidxBox::decode(segment).expect("sidx のデコードに失敗した");
     sidx
+}
+
+/// `mfra` のバイト列から `MfraBox` をデコードする
+fn decode_mfra(mfra: &[u8]) -> MfraBox {
+    let (mfra_box, decoded_size) = MfraBox::decode(mfra).expect("mfra のデコードに失敗した");
+    assert_eq!(
+        decoded_size,
+        mfra.len(),
+        "mfra のデコードで消費したサイズが入力と一致しない"
+    );
+    mfra_box
 }
 
 /// `subsegment_duration` のエラー後に muxer の状態が進んでいないことを確認する
@@ -2956,6 +2969,183 @@ fn create_media_segment_metadata_without_styp_does_not_write_styp() {
     );
 }
 
+/// `tfra` がセグメントの最初の同期サンプルの PTS と `sample_number` を指すこと
+///
+/// 先頭が非キーフレーム、2 個目がキーフレームのセグメントでは、2 個目の PTS と
+/// `trun` 内の 2 番目を指す。
+#[test]
+fn tfra_uses_first_sync_sample_pts_and_sample_number() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let entry = create_avc1_sample_entry(320, 240);
+    let samples = [
+        Sample {
+            keyframe: false,
+            ..video_sample_with_timing(entry.clone(), 100, Some(50), 0, 16)
+        },
+        video_sample_with_timing(entry, 100, Some(20), 16, 16),
+    ];
+    muxer
+        .create_media_segment_metadata(&samples)
+        .expect("セグメントの生成に失敗した");
+
+    let mfra = muxer.mfra_bytes().expect("mfra の生成に失敗した");
+    let mfra_box = decode_mfra(&mfra);
+    assert_eq!(mfra_box.tfra_boxes.len(), 1, "tfra の数が 1 でない");
+    let tfra = &mfra_box.tfra_boxes[0];
+    assert_eq!(tfra.entries.len(), 1, "tfra のエントリー数が 1 でない");
+    let entry = &tfra.entries[0];
+    assert_eq!(
+        entry.time, 120,
+        "tfra.time が 2 個目の PTS (DTS=100, CTO=20) になっていない"
+    );
+    assert_eq!(
+        entry.sample_number, 2,
+        "tfra.sample_number が trun 内の 2 番目になっていない"
+    );
+    assert_eq!(entry.traf_number, 1, "tfra.traf_number が 1 でない");
+    assert_eq!(entry.trun_number, 1, "tfra.trun_number が 1 でない");
+}
+
+/// 先頭がキーフレームで CTO が 0 でないとき、`tfra.time` が先頭の PTS になること
+#[test]
+fn tfra_time_uses_first_sync_sample_cto() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let entry = create_avc1_sample_entry(320, 240);
+    let samples = [video_sample_with_timing(entry, 100, Some(50), 0, 16)];
+    muxer
+        .create_media_segment_metadata(&samples)
+        .expect("セグメントの生成に失敗した");
+
+    let mfra = muxer.mfra_bytes().expect("mfra の生成に失敗した");
+    let mfra_box = decode_mfra(&mfra);
+    let entry = &mfra_box.tfra_boxes[0].entries[0];
+    assert_eq!(
+        entry.time, 50,
+        "tfra.time が先頭の PTS (DTS=0, CTO=50) になっていない"
+    );
+    assert_eq!(entry.sample_number, 1, "sample_number が 1 でない");
+}
+
+/// 同期サンプルが無いセグメントは `tfra` のエントリーを作らないこと
+///
+/// 第 1 セグメントにはキーフレームが無く、第 2 セグメントにキーフレームがある。
+/// 第 2 セグメントの累積 DTS は第 1 セグメントの duration を引き継ぐ。
+#[test]
+fn tfra_omits_segments_without_sync_samples() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let entry = create_avc1_sample_entry(320, 240);
+    let first = [Sample {
+        keyframe: false,
+        ..video_sample_with_timing(entry.clone(), 100, Some(50), 0, 16)
+    }];
+    let second = [video_sample_with_timing(entry, 100, Some(20), 0, 16)];
+    muxer
+        .create_media_segment_metadata(&first)
+        .expect("第 1 セグメントの生成に失敗した");
+    muxer
+        .create_media_segment_metadata(&second)
+        .expect("第 2 セグメントの生成に失敗した");
+
+    let mfra = muxer.mfra_bytes().expect("mfra の生成に失敗した");
+    let mfra_box = decode_mfra(&mfra);
+    assert_eq!(mfra_box.tfra_boxes.len(), 1, "tfra の数が 1 でない");
+    let entries = &mfra_box.tfra_boxes[0].entries;
+    assert_eq!(
+        entries.len(),
+        1,
+        "同期サンプルの無い第 1 セグメントがエントリーになった"
+    );
+    assert_eq!(
+        entries[0].time, 120,
+        "第 2 セグメントの PTS (DTS=100, CTO=20) が tfra.time になっていない"
+    );
+    assert_eq!(entries[0].sample_number, 1, "sample_number が 1 でない");
+}
+
+/// 全セグメントに同期サンプルが無いとき、`tfra` を書き出さないこと
+#[test]
+fn tfra_omits_tfra_box_when_no_segment_has_sync_sample() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let entry = create_avc1_sample_entry(320, 240);
+    for _ in 0..2 {
+        let samples = [Sample {
+            keyframe: false,
+            ..video_sample_with_timing(entry.clone(), 100, None, 0, 16)
+        }];
+        muxer
+            .create_media_segment_metadata(&samples)
+            .expect("セグメントの生成に失敗した");
+    }
+
+    let mfra = muxer.mfra_bytes().expect("mfra の生成に失敗した");
+    let mfra_box = decode_mfra(&mfra);
+    assert!(
+        mfra_box.tfra_boxes.is_empty(),
+        "同期サンプルの無いトラックに tfra が書き出された"
+    );
+}
+
+/// `sample_number` の最大値に応じて `length_size_of_sample_num` が選ばれること
+///
+/// 255 サンプル目が最初の同期サンプルなら値 0（1 バイト）、256 サンプル目なら
+/// 値 1（2 バイト）になり、デコードした `sample_number` が元の値と一致する。
+#[test]
+fn tfra_sample_number_width_matches_maximum() {
+    for (sample_count, expected_length_size) in [(255usize, 0u8), (256usize, 1u8)] {
+        let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+        let entry = create_avc1_sample_entry(320, 240);
+        let samples: Vec<Sample> = (0..sample_count)
+            .map(|index| Sample {
+                keyframe: index + 1 == sample_count,
+                ..video_sample_with_timing(entry.clone(), 100, None, (index * 16) as u64, 16)
+            })
+            .collect();
+        muxer
+            .create_media_segment_metadata(&samples)
+            .expect("セグメントの生成に失敗した");
+
+        let mfra = muxer.mfra_bytes().expect("mfra の生成に失敗した");
+        let mfra_box = decode_mfra(&mfra);
+        let tfra = &mfra_box.tfra_boxes[0];
+        assert_eq!(
+            tfra.length_size_of_sample_num, expected_length_size,
+            "{sample_count} サンプル時の length_size_of_sample_num が {expected_length_size} でない"
+        );
+        assert_eq!(
+            tfra.length_size_of_trun_num, 0,
+            "trun_number の幅が 1 バイトでない"
+        );
+        let entry = &tfra.entries[0];
+        assert_eq!(
+            entry.sample_number,
+            u32::try_from(sample_count).expect("サンプル数は u32 に収まる"),
+            "デコードした sample_number が元の値と一致しない"
+        );
+        assert_eq!(
+            entry.time,
+            (u64::try_from(sample_count).expect("サンプル数は u64 に収まる") - 1) * 100,
+            "最初の同期サンプルの PTS が一致しない"
+        );
+    }
+}
+
+/// 最初の同期サンプルの PTS が負のとき、`mfra_bytes` が `MuxError::Overflow` を返すこと
+#[test]
+fn tfra_rejects_negative_pts_at_mfra_bytes() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let entry = create_avc1_sample_entry(320, 240);
+    let samples = [video_sample_with_timing(entry, 100, Some(-1), 0, 16)];
+    muxer
+        .create_media_segment_metadata(&samples)
+        .expect("sidx なしのセグメント生成は成功するべき");
+
+    let result = muxer.mfra_bytes();
+    assert!(
+        matches!(result, Err(MuxError::Overflow)),
+        "負 PTS では Overflow を期待したが {result:?} だった"
+    );
+}
+
 /// `styp` を指定したとき、`sidx` あり/なしのどちらでも
 /// `mfra` の `tfra.moof_offset` が実際の `moof` 位置と一致すること
 #[test]
@@ -3025,7 +3215,7 @@ fn mfra_moof_offset_matches_actual_position_with_styp() {
         .init_segment_bytes()
         .expect("init セグメントの作成に失敗した");
     let mfra = muxer.mfra_bytes().expect("mfra の作成に失敗した");
-    let (mfra_box, _) = MfraBox::decode(&mfra).expect("mfra のデコードに失敗した");
+    let mfra_box = decode_mfra(&mfra);
 
     // 映像トラック 1 本なので tfra は 1 つで、エントリー数はセグメント数と一致する
     assert_eq!(mfra_box.tfra_boxes.len(), 1, "tfra の数が 1 でない");

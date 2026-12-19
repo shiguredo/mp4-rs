@@ -231,8 +231,20 @@ struct TrackEntry {
 /// tfra ボックス用の 1 セグメント分のエントリー
 #[derive(Debug, Clone)]
 struct TfraSegmentEntry {
-    /// このセグメントの先頭サンプルのデコード時間
-    time: u64,
+    /// このセグメントの最初の同期サンプルの presentation time
+    ///
+    /// 単位はそのトラックの media timescale。`i128` で保持し、負の値や
+    /// `u64` を超える値は `mfra_bytes` でエラーにする。DTS が `u64`、CTO が `i64` で
+    /// あるため、その和を負値と `i64` 超過を含めて保持するには `i128` が必要である。
+    /// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.8.10.3 に基づくものであり、
+    /// 将来の改訂で変わる可能性がある。
+    time: i128,
+    /// この `trun` 内での最初の同期サンプルの 1 始まり番号
+    ///
+    /// ISO/IEC 14496-12:2022 の 8.8.10.3 の `sample_delta` は `trun` の先頭サンプルを
+    /// 基準とする相対番号であり、この muxer は 1 トラック 1 `trun` のため 1 始まり番号に
+    /// 一致する。将来の改訂で仕様が変わる可能性がある。
+    sample_number: u32,
     /// メディアセグメント列の先頭を 0 としたときの moof ボックスの相対オフセット
     moof_relative_offset: u64,
     /// moof 内でのこのトラックの traf の 1 ベースインデックス
@@ -748,7 +760,8 @@ impl Fmp4SegmentMuxer {
             .ok_or(MuxError::Overflow)?;
 
         // 当該セグメントで新規追加された tfra エントリーの moof_relative_offset に sidx サイズを加算する。
-        // build_media_segment_bytes は各 track_kind につき最大 1 件だけ push するため、
+        // build_media_segment_bytes は各 track_kind につき、同期サンプルがある場合だけ
+        // 最大 1 件 push するため、
         // pre_tfra_lens よりも長くなったトラックは末尾 1 件が今回の新規エントリーである。
         for (track_index, entries) in self.tfra_entries.iter_mut().enumerate() {
             // build_media_segment_bytes が新規トラックを追加した場合、self.tfra_entries は
@@ -1137,15 +1150,34 @@ impl Fmp4SegmentMuxer {
         let mut segment = moof_bytes;
         segment.extend_from_slice(&mdat_header_bytes);
 
-        // tfra エントリーを記録してから decode_time を更新する
+        // 各トラックの最初の同期サンプルを tfra エントリーとして記録してから decode_time を更新する
         let mut next_tfra_entries = self.tfra_entries.clone();
         while next_tfra_entries.len() < next_tracks.len() {
             next_tfra_entries.push(Vec::new());
         }
         for (traf_pos, resolved_track) in resolved_tracks.iter().enumerate() {
             let ti = resolved_track.track_index;
+            let mut dts = self.tracks.get(ti).map_or(0, |track| track.decode_time);
+            let mut first_sync_sample = None;
+            for (index, sample) in resolved_track.samples.iter().enumerate() {
+                if sample.keyframe {
+                    let sample_number = u32::try_from(index + 1).map_err(|_| MuxError::Overflow)?;
+                    // dts (u64) + cto (i64) は i128 の表現範囲を超え得ないため、単純加算でよい
+                    let pts =
+                        i128::from(dts) + i128::from(sample.composition_time_offset.unwrap_or(0));
+                    first_sync_sample = Some((pts, sample_number));
+                    break;
+                }
+                dts = dts
+                    .checked_add(u64::from(sample.duration))
+                    .ok_or(MuxError::Overflow)?;
+            }
+            let Some((time, sample_number)) = first_sync_sample else {
+                continue;
+            };
             let entry = TfraSegmentEntry {
-                time: self.tracks.get(ti).map_or(0, |track| track.decode_time),
+                time,
+                sample_number,
                 moof_relative_offset,
                 traf_number: u32::try_from(traf_pos + 1).expect("traf count exceeds u32::MAX"),
             };
@@ -1181,9 +1213,24 @@ impl Fmp4SegmentMuxer {
     /// `mfra` ボックスはファイルの末尾に付加することで、
     /// ランダムアクセスを高速化するために利用される。
     ///
-    /// `mfra` 内の `tfra.moof_offset` は、
-    /// このメソッドを呼んだ時点での [`init_segment_bytes()`](Self::init_segment_bytes)
-    /// のサイズを先頭オフセットとして計算される。
+    /// 各トラックの各セグメントについて、最初の同期サンプル（`keyframe == true`）を
+    /// 1 エントリーとして `tfra` に記録する。同期サンプルが無いセグメントはエントリーを
+    /// 作らない。エントリーが 1 件も無いトラックは `tfra` を書き出さず、
+    /// 全トラックにエントリーが無い場合は `tfra` を持たない `mfra` を返す。
+    ///
+    /// `tfra.time` はその同期サンプルの presentation time で、単位はそのトラックの
+    /// media timescale である。同期サンプルの presentation time が負、または `u64` に
+    /// 収まらない場合は [`MuxError::Overflow`] を返す。
+    /// `tfra.sample_number` はそのサンプルの `trun` 内での 1 始まり番号で、
+    /// `length_size_of_sample_num` はそのトラックのエントリーの `sample_number` の最大値に
+    /// 応じて 1〜4 バイトの幅を選ぶ。
+    /// なお、ここでのエントリーの選択、`time`、`sample_number` の扱いは
+    /// ISO/IEC 14496-12:2022 の 8.8.10.1 / 8.8.10.3 に基づくものであり、
+    /// 将来の改訂で変わる可能性がある。
+    ///
+    /// `mfra` 内の `tfra.moof_offset` は、このメソッドを呼んだ時点での
+    /// [`init_segment_bytes()`](Self::init_segment_bytes) のサイズを加えた
+    /// ファイル先頭からの絶対オフセットである。
     /// `styp` や `sidx` を付けたメディアセグメントでは、それらのサイズも加算した実際の `moof` 位置になる。
     ///
     /// したがって、`mfra` を実際に付加するファイルでは、
@@ -1198,6 +1245,9 @@ impl Fmp4SegmentMuxer {
 
         for (ti, entries) in self.tfra_entries.iter().enumerate() {
             if entries.is_empty() {
+                // ISO/IEC 14496-12:2022 8.8.10.3 では number_of_entry が 0 の tfra は
+                // 全サンプルが同期サンプルであることを意味する。同期サンプルが無い
+                // トラックに空の tfra を書き出さない。
                 continue;
             }
             let track = &self.tracks[ti];
@@ -1210,39 +1260,33 @@ impl Fmp4SegmentMuxer {
                 let moof_offset = init_segment_size
                     .checked_add(e.moof_relative_offset)
                     .ok_or(MuxError::Overflow)?;
-                if e.time > u32::MAX as u64 || moof_offset > u32::MAX as u64 {
+                let time = u64::try_from(e.time).map_err(|_| MuxError::Overflow)?;
+                if time > u32::MAX as u64 || moof_offset > u32::MAX as u64 {
                     needs_v1 = true;
                 }
                 tfra_entries.push(TfraEntry {
-                    time: e.time,
+                    time,
                     moof_offset,
                     traf_number: e.traf_number,
                     trun_number: 1,
-                    sample_number: 1,
+                    sample_number: e.sample_number,
                 });
             }
             let version = if needs_v1 { 1 } else { 0 };
 
-            // traf_number の最大値に応じてフィールドサイズを決定する
-            // ISO 14496-12: 0=1byte, 1=2bytes, 2=3bytes, 3=4bytes
+            // traf_number と sample_number の最大値に応じてフィールドサイズを決定する
             let max_traf_num = entries.iter().map(|e| e.traf_number).max().unwrap_or(0);
-            let length_size_of_traf_num: u8 = if max_traf_num <= 0xFF {
-                0
-            } else if max_traf_num <= 0xFFFF {
-                1
-            } else if max_traf_num <= 0xFF_FFFF {
-                2
-            } else {
-                3
-            };
+            let max_sample_num = entries.iter().map(|e| e.sample_number).max().unwrap_or(0);
+            let length_size_of_traf_num = variable_uint_length_size(max_traf_num);
+            let length_size_of_sample_num = variable_uint_length_size(max_sample_num);
 
             tfra_boxes.push(TfraBox {
                 version,
                 track_id: track.track_id,
                 length_size_of_traf_num,
-                // trun_number / sample_number は常に 1 なので 1 バイトで十分
+                // trun_number は常に 1 なので 1 バイトで十分
                 length_size_of_trun_num: 0,
-                length_size_of_sample_num: 0,
+                length_size_of_sample_num,
                 entries: tfra_entries,
             });
         }
@@ -1755,6 +1799,23 @@ fn compute_senc_sai_offsets(moof: &MoofBox) -> Result<Vec<Option<u32>>, MuxError
         traf_start = child_start;
     }
     Ok(offsets)
+}
+
+/// 可変長整数の値を表現するために必要な、`length_size_of_*` の値を返す
+///
+/// ISO/IEC 14496-12:2022 の 8.8.10.2 に従い、値の最大値が 1、2、3、4 バイトの
+/// どれに収まるかで 0〜3 を選ぶ。0 は 1 バイト、3 は 4 バイトを表す。
+/// 将来の改訂で仕様が変わる可能性がある。
+fn variable_uint_length_size(max_value: u32) -> u8 {
+    if max_value <= 0xFF {
+        0
+    } else if max_value <= 0xFFFF {
+        1
+    } else if max_value <= 0xFF_FFFF {
+        2
+    } else {
+        3
+    }
 }
 
 /// 参照トラックの各サンプルについて PTS を求め、その最小値、当該サンプルの `keyframe`、

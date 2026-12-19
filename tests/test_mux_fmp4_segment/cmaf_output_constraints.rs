@@ -810,6 +810,88 @@ fn cmaf_video_all_sample_entries_validate_pasp() {
     assert_cmaf_encode_error(result, "pasp box payload must be 8 bytes");
 }
 
+/// CMAF の映像トラックでは、先頭の映像サンプルエントリーの寸法が
+/// 全映像サンプルエントリーの最大値と一致すること
+///
+/// ISO/IEC 23000-19:2024 9.2.4 は、先頭サンプルエントリーの `width` / `height` が
+/// トラック内の全画像の最大クロップ寸法と等しいことを要求する。先頭より大きい寸法の
+/// エントリーを後から追加した場合はエラーになり、先頭が最大寸法なら小さい後続エントリーを
+/// 受理することを確認する。
+#[test]
+fn cmaf_video_first_sample_entry_must_be_largest() {
+    for (second_width, second_height) in [(640u16, 480u16), (640, 240), (320, 480)] {
+        let first_entry = create_avc1_sample_entry(320, 240);
+        let second_entry = create_avc1_sample_entry(second_width, second_height);
+        let mut muxer = cmaf_video_muxer();
+        muxer
+            .create_media_segment_metadata(&[cmaf_video_sample(
+                first_entry,
+                3000,
+                true,
+                None,
+                0,
+                16,
+            )])
+            .expect("CMAF の 1 本目の映像セグメントの作成に失敗した");
+
+        let result = muxer.create_media_segment_metadata(&[cmaf_video_sample(
+            second_entry,
+            3000,
+            true,
+            None,
+            0,
+            16,
+        )]);
+        assert_cmaf_encode_error(
+            result,
+            "first video sample entry dimensions 320x240 must equal the largest dimensions",
+        );
+
+        // 失敗したセグメントのサンプルエントリーが内部状態に残らないことを確認する
+        let init_segment = muxer
+            .init_segment_bytes()
+            .expect("9.2.4 の検査失敗後の init セグメントの作成に失敗した");
+        let moov_box = decode_init_moov(&init_segment);
+        assert_eq!(
+            moov_box.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries
+                .len(),
+            1,
+            "9.2.4 の検査で拒否したサンプルエントリーが stsd に残っている"
+        );
+    }
+
+    // 先頭が最大寸法なら、小さい後続エントリーを受理する
+    let first_entry = create_avc1_sample_entry(640, 480);
+    let second_entry = create_avc1_sample_entry(320, 240);
+    let mut muxer = cmaf_video_muxer();
+    muxer
+        .create_media_segment_metadata(&[cmaf_video_sample(first_entry, 3000, true, None, 0, 16)])
+        .expect("CMAF の 1 本目の映像セグメントの作成に失敗した");
+    muxer
+        .create_media_segment_metadata(&[cmaf_video_sample(second_entry, 3000, true, None, 0, 16)])
+        .expect("CMAF の 2 本目の映像セグメントの作成に失敗した");
+    let init_segment = muxer
+        .init_segment_bytes()
+        .expect("CMAF の複数映像サンプルエントリーの init セグメントの作成に失敗した");
+    let moov_box = decode_init_moov(&init_segment);
+    assert_eq!(
+        moov_box.trak_boxes[0]
+            .mdia_box
+            .minf_box
+            .stbl_box
+            .stsd_box
+            .entries
+            .len(),
+        2,
+        "CMAF の映像トラックの stsd に 2 つのサンプルエントリーが含まれていない"
+    );
+}
+
 /// CMAF の映像トラックでは、`pasp` の間隔値とボックスサイズも検証されること
 #[test]
 fn cmaf_video_pasp_values_and_box_size_are_validated() {

@@ -164,6 +164,8 @@ pub struct SegmentMuxerOptions {
     ///   AudioSampleEntry であり、`samplesize` が 16 であることを要求する
     /// - 映像トラックのすべてのサンプルエントリーが、このライブラリが型付きで保持する
     ///   VisualSampleEntry であり、`pasp` の形式が正しいことを要求する
+    /// - 先頭の映像サンプルエントリーの `width` / `height` が、全映像サンプルエントリーの
+    ///   `width` / `height` の最大値と等しいことを要求する
     /// - 先頭の映像サンプルエントリーに `pasp` があれば、その値で `tkhd.width` を
     ///   ピクセルアスペクト比で正規化する
     ///
@@ -497,7 +499,8 @@ impl Fmp4SegmentMuxer {
     /// [`MuxError::EncodeError`] を返す。また、`elst.media_timescale` がトラックの
     /// timescale と一致しない場合は [`MuxError::TimescaleMismatch`] を返す。
     ///
-    /// サンプルエントリーの種別、音声の `samplesize`、映像の `pasp` の制約は
+    /// サンプルエントリーの種別、音声の `samplesize`、映像の `pasp` と先頭映像の
+    /// 最大寸法の制約は
     /// [`create_media_segment_metadata()`](Self::create_media_segment_metadata) 系が
     /// メディアセグメントを生成するときに検査する。これらの CMAF の制約に違反する
     /// サンプルエントリーはメディアセグメント生成時に拒否され、初期化セグメント
@@ -540,8 +543,10 @@ impl Fmp4SegmentMuxer {
     /// また、CMAF 指定時は取り込むサンプルエントリーを検査する。音声トラックのすべての
     /// サンプルエントリーが、このライブラリが型付きで保持する AudioSampleEntry で
     /// `samplesize` が 16 であること、映像トラックのすべてのサンプルエントリーが、
-    /// このライブラリが型付きで保持する VisualSampleEntry で `pasp` の形式が正しいことを
-    /// 検査する。違反時は [`MuxError::EncodeError`] を返し、内部状態を変更しない。
+    /// このライブラリが型付きで保持する VisualSampleEntry で `pasp` の形式が正しいこと、
+    /// 先頭の映像サンプルエントリーの `width` / `height` が全映像サンプルエントリーの
+    /// 最大値と等しいことを検査する。違反時は [`MuxError::EncodeError`] を返し、
+    /// 内部状態を変更しない。
     ///
     /// `samples` に含まれるサンプルは `track_kind` でグループ化して扱われる。
     /// 同一セグメント内の同一トラックのサンプルは、`data_offset` の昇順で
@@ -2491,6 +2496,9 @@ fn validate_cmaf_edit_list_for_track(
 /// - 映像トラックのすべてのサンプルエントリーが、このライブラリが型付きで保持する
 ///   VisualSampleEntry であり、`pasp` の形式が正しいこと
 ///   (ISO/IEC 23000-19:2024 9.2.3)
+/// - 先頭の映像サンプルエントリーの `width` / `height` が、全映像サンプルエントリーの
+///   `width` / `height` の最大値と等しいこと
+///   (ISO/IEC 23000-19:2024 9.2.4)
 ///
 /// 型付きで保持していない AudioSampleEntry / VisualSampleEntry は、これらの制約を
 /// 検査できないため拒否する。ここでの制約は ISO/IEC 23000-19:2024 に基づくものであり、
@@ -2518,16 +2526,32 @@ fn validate_cmaf_sample_entries(
             }
         }
         TrackKind::Video => {
+            let mut max_width = 0u16;
+            let mut max_height = 0u16;
             for sample_entry in sample_entries {
                 // 映像トラックに映像以外のサンプルエントリーや、
                 // `pasp` を解釈できない未知のエントリーが混じる場合は、
                 // CMAF の要求を満たしているか判断できないため拒否する。
-                let Some((_visual, unknown_boxes)) = video_sample_entry_fields(sample_entry) else {
+                let Some((visual, unknown_boxes)) = video_sample_entry_fields(sample_entry) else {
                     return Err(MuxError::EncodeError(Error::invalid_input(
                         "cmaf video sample entry must be a supported VisualSampleEntry",
                     )));
                 };
                 find_pixel_aspect_ratio(unknown_boxes)?;
+                max_width = max_width.max(visual.width);
+                max_height = max_height.max(visual.height);
+            }
+            // 9.2.4 は、先頭サンプルエントリーの width / height がトラック内の全映像
+            // サンプルエントリーの width / height の最大値と等しいことを要求する。
+            // ここでは VisualSampleEntryFields の値を比較し、codec 固有の cropping は扱わない。
+            if let Some((first_visual, _)) =
+                sample_entries.first().and_then(video_sample_entry_fields)
+                && (first_visual.width != max_width || first_visual.height != max_height)
+            {
+                return Err(MuxError::EncodeError(Error::invalid_input(format!(
+                    "cmaf first video sample entry dimensions {}x{} must equal the largest dimensions {max_width}x{max_height}",
+                    first_visual.width, first_visual.height,
+                ))));
             }
         }
         TrackKind::Subtitle => {}

@@ -306,9 +306,10 @@ faststart 形式になる (`FinalizedBoxes::is_faststart_enabled()` で判定)�
   - `elst` を 1 エントリー、`segment_duration` 0、`media_rate` 1.0 に限る
   - 音声トラックのすべてのサンプルエントリーが、このライブラリが型付きで保持する AudioSampleEntry でない、または `samplesize` が 16 でない場合、`MuxError::EncodeError` を返す
   - 映像トラックのすべてのサンプルエントリーが、このライブラリが型付きで保持する VisualSampleEntry でない場合、`MuxError::EncodeError` を返す
+  - 先頭の映像サンプルエントリーの `width` / `height` が全映像サンプルエントリーの最大値でない場合、`MuxError::EncodeError` を返す
   - 映像トラックのすべてのサンプルエントリーで `pasp` の形式を検査し、先頭エントリーに `pasp` があれば `tkhd.width` をピクセルアスペクト比で正規化する。`pasp` の形式が不正な場合はエラーにする
   - 上記の制約違反によるエラーは原則 `MuxError::EncodeError` だが、`elst.media_timescale` の不一致は `MuxError::TimescaleMismatch`、累積時間のオーバーフローは `MuxError::Overflow` になる
-  - サンプルエントリーの種別、`samplesize`、`pasp` の制約はメディアセグメント生成時に検査する
+  - サンプルエントリーの種別、`samplesize`、`pasp`、先頭映像の最大寸法の制約はメディアセグメント生成時に検査する
   - 音声・字幕トラックの `elst` は構造だけを検査し、`media_time` の意味は検査しない。音声トラックの composition offset と offset edit list の整合も検査しない
   - `pasp` がない場合のコーデック固有の SAR (AVC / HEVC の SPS VUI 等) は扱わない
 - wasm の JSON API でも `psshBoxes` / `styp` / `cmaf` を指定できる。`cmaf` に指定できる値は `"cmfc"` だけで、`styp` と `cmaf` は同時に指定できない

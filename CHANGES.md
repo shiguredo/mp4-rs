@@ -316,6 +316,7 @@
   - 映像の `composition_time_offset` と `elst` の整合を検査し、負の composition offset と `elst` の併用、`elst` のない正の composition offset を拒否する。映像トラックに `elst` がある場合は、composition offset の有無にかかわらず `elst.media_time` が最早の presentation time と一致することを要求する
   - `elst` を 1 エントリー、`segment_duration` 0、`media_rate` 1.0 に限る
   - 音声トラックの全サンプルエントリーが、このライブラリが型付きで保持する AudioSampleEntry で `samplesize` が 16 であること、映像トラックの全サンプルエントリーが、このライブラリが型付きで保持する VisualSampleEntry で `pasp` の形式が正しいことを検査する
+  - 先頭の映像サンプルエントリーの `width` / `height` が、全映像サンプルエントリーの `width` / `height` の最大値と一致することを検査する
   - 先頭の映像サンプルエントリーに `pasp` があれば、その値で `tkhd.width` をピクセルアスペクト比で正規化し、`pasp` の形式が不正な場合はエラーにする
   - 上記の制約に違反する入力はエラーになる
   - @voluntas

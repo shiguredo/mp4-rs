@@ -2098,12 +2098,21 @@ fn leading_boxes_before_moof_are_skipped() -> noprop::TestResult {
 
     let mut runner = noprop::Runner::new(seed);
     runner.run(CASES, |ctx| {
-        // sidx を付ける muxer は PTS が負になる入力を拒否するため、
-        // composition_time_offset は非負の範囲から引く
+        // sidx を付ける muxer は PTS が負になる入力と、EPT が直後の DTS を超える
+        // 入力を拒否するため、sidx を付けるときは composition_time_offset を
+        // 0 以上サンプルの duration 以下から引く。これにより各サンプルで
+        // PTS_i <= DTS_{i+1} <= 直後の DTS となり、EPT は直後の DTS を超えない。
+        // sidx を付けないときは従来どおり 0 以上 3000 以下から引く
+        let with_sidx = noprop::sample_bool(ctx);
         let video_samples = sample_vec(ctx, 1..5, |ctx| {
             let sample = arb_video_sample(ctx, 0);
             let composition_time_offset = if noprop::sample_bool(ctx) {
-                Some(noprop::sample_u64_in(ctx, 0..3001) as i64)
+                let max = if with_sidx {
+                    u64::from(sample.duration)
+                } else {
+                    3000
+                };
+                Some(noprop::sample_u64_in(ctx, 0..=max) as i64)
             } else {
                 None
             };
@@ -2111,7 +2120,6 @@ fn leading_boxes_before_moof_are_skipped() -> noprop::TestResult {
         });
         // 音声トラックがない場合と、traf が 2 個になる場合の両方を含める
         let audio_samples = sample_vec(ctx, 0..5, |ctx| arb_audio_sample(ctx, 1));
-        let with_sidx = noprop::sample_bool(ctx);
         let default_base_is_moof = noprop::sample_bool(ctx);
         let leading_boxes = sample_vec(ctx, 1..5, arb_leading_box);
 

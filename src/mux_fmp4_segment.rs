@@ -614,6 +614,21 @@ impl Fmp4SegmentMuxer {
     /// [`MuxError::Overflow`] を返す。
     /// これらのエラーでは muxer の内部状態を変更しない。
     ///
+    /// `sidx` の `subsegment_duration` は、参照トラックのこのセグメントの直後の DTS から
+    /// `earliest_presentation_time` を引いた値である。直後の DTS は、このセグメント先頭時点の
+    /// このトラックの累積 DTS（未登録トラックなら 0）に、このセグメントの参照トラックの
+    /// サンプル duration の和を足した値である。単位は [`SidxBox::timescale`] である。
+    /// ISO/IEC 14496-12:2022 の 8.16.3.3 は、次サブセグメントの EPT（このセグメントの最後の
+    /// サブセグメントなら次セグメントの先頭サブセグメントの EPT、ストリーム最後では終端の
+    /// presentation time）との差を定めるが、このメソッドは次セグメントの EPT を持たないため、
+    /// 直後の DTS を使う近似である。次セグメントの CTO や次サブセグメント内のより早い PTS に
+    /// よって次セグメントの EPT が直後の DTS と異なる場合、この値は 8.16.3.3 の差と一致しない。
+    /// ストリーム最後のセグメントでも、終端の presentation time ではなく直後の DTS を使う。
+    /// 差が負、または `u32` に収まらない場合は [`MuxError::EncodeError`] を返し、
+    /// これらのエラーでは内部状態を変更しない。
+    /// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.16.3.3 に基づくものであり、将来の改訂で
+    /// 変わる可能性がある。
+    ///
     /// `sidx` の `referenced_size` が 31 ビットに収まらない場合は [`MuxError::EncodeError`] を返す。
     /// 64 ビット環境で `referenced_size` が `u32` を超える場合も [`MuxError::EncodeError`] を返す。
     /// 32 ビット環境では、メディアセグメント長の計算が `usize` を超えると [`MuxError::Overflow`] になる。
@@ -641,18 +656,6 @@ impl Fmp4SegmentMuxer {
         }
         let first_track_kind = samples[0].track_kind;
 
-        let subsegment_duration: u64 = samples
-            .iter()
-            .filter(|s| s.track_kind == first_track_kind)
-            .map(|s| s.duration as u64)
-            .sum();
-        // セグメントを構築して状態を進める前に検査する。構築後に失敗すると
-        // decode_time などが進んだままになり、次のセグメントの時刻がずれる
-        let subsegment_duration_u32 = u32::try_from(subsegment_duration).map_err(|_| {
-            MuxError::EncodeError(Error::invalid_data(
-                "subsegment_duration overflow: duration exceeds u32 max",
-            ))
-        })?;
         // build_media_segment_bytes 呼び出し前なので、ここでの decode_time は
         // 当該セグメント先頭の累積 DTS（未登録トラックなら 0）である。
         let decode_time = self
@@ -662,8 +665,22 @@ impl Fmp4SegmentMuxer {
             .map_or(0, |track| track.decode_time);
         // ISO/IEC 14496-12 8.16.3.3 の starts_with_SAP は「参照される subsegment が
         // SAP から始まる」の意味であり、EPT に対応するアクセスユニットが SAP かどうかが問われる。
-        let (earliest_presentation_time, sap_at_ept) =
+        let (earliest_presentation_time, sap_at_ept, next_decode_time) =
             compute_earliest_presentation_time(samples, first_track_kind, decode_time)?;
+        // 差の計算と範囲検査は、セグメントを構築して状態を進める前に済ませる。
+        // 構築後に失敗すると decode_time などが進んだままになり、次のセグメントの時刻がずれる。
+        let subsegment_duration = next_decode_time
+            .checked_sub(earliest_presentation_time)
+            .ok_or_else(|| {
+                MuxError::EncodeError(Error::invalid_data(
+                    "subsegment_duration underflow: earliest presentation time exceeds next decode time",
+                ))
+            })?;
+        let subsegment_duration_u32 = u32::try_from(subsegment_duration).map_err(|_| {
+            MuxError::EncodeError(Error::invalid_data(
+                "subsegment_duration overflow: next decode time minus earliest presentation time exceeds u32 max",
+            ))
+        })?;
 
         // build_media_segment_bytes を呼ぶ前に、トラックごとの tfra エントリー数を記録しておく。
         // sidx エンコード後にこの記録と比較すれば、今回の呼び出しで新規追加された
@@ -1740,11 +1757,14 @@ fn compute_senc_sai_offsets(moof: &MoofBox) -> Result<Vec<Option<u32>>, MuxError
     Ok(offsets)
 }
 
-/// 参照トラックの各サンプルについて PTS を求め、その最小値と当該サンプルの `keyframe` を返す
+/// 参照トラックの各サンプルについて PTS を求め、その最小値、当該サンプルの `keyframe`、
+/// 直後の DTS を返す
 ///
 /// `DTS_i = decode_time + Σ_{k < i} duration_k`（当該トラックのサンプルのみ）、
 /// `PTS_i = DTS_i + composition_time_offset.unwrap_or(0)`。
-/// 戻り値は `(min_pts, sap_at_ept)` で、第 2 要素は `min_pts` を採ったサンプルの `keyframe`。
+/// 戻り値は `(min_pts, sap_at_ept, next_decode_time)` で、第 2 要素は `min_pts` を採った
+/// サンプルの `keyframe`、第 3 要素は参照トラックの全サンプルの duration を足した直後の DTS
+/// である。
 /// PTS が同値のときは samples[] 内で先に出現したサンプルの `keyframe` を保持する
 /// （PTS が厳密に減少するときだけ第 2 要素を更新する）。
 /// PTS が負、あるいは PTS または累積 DTS が `u64` の表現範囲を外れた場合は
@@ -1756,7 +1776,7 @@ fn compute_earliest_presentation_time(
     samples: &[Sample],
     track_kind: TrackKind,
     decode_time: u64,
-) -> Result<(u64, bool), MuxError> {
+) -> Result<(u64, bool, u64), MuxError> {
     let mut dts = decode_time;
     // (min_pts, EPT サンプルの keyframe) を追跡する
     let mut min_pts: Option<(i128, bool)> = None;
@@ -1783,7 +1803,7 @@ fn compute_earliest_presentation_time(
     let (min_pts, sap_at_ept) =
         min_pts.expect("bug: reference track must have at least one sample");
     let min_pts = u64::try_from(min_pts).map_err(|_| MuxError::Overflow)?;
-    Ok((min_pts, sap_at_ept))
+    Ok((min_pts, sap_at_ept, dts))
 }
 
 /// `seig` のエントリーとして書き出す、実効 KID と実効 constant IV の組

@@ -13,22 +13,22 @@ Please read <https://github.com/shiguredo/oss> before use.
 
 ## Overview
 
-A zero-dependency, Sans I/O MP4 file mux/demux library implemented in Rust. It can also be used in `no_std` environments.
+A zero-dependency, Sans I/O MP4 file mux/demux library implemented in Rust.
 
 ## Features
 
 - Sans I/O
-  - <https://sans-io.readthedocs.io/index.html>
-- Zero dependencies
 - `no_std` compatible
-  - <https://docs.rust-embedded.org/book/intro/no-std.html>
+- Zero dependencies
+- No unsafe code
 - MP4 file mux/demux
-- Fragmented MP4 (fMP4) mux/demux
-- CMAF (Common Media Application Format) structural brands (`cmfc` / `cmfs`) output
-- CENC (Common Encryption) encryption information for fMP4 mux/demux (for DRM systems such as Widevine and FairPlay)
-  - Does not encrypt or decrypt sample data
+- Fragmented MP4 mux/demux
+- CMAF structural brand output
+  - `cmfc` / `cmfs`
+- CENC encryption information for Fragmented MP4 mux/demux
+  - For DRM systems such as Widevine and FairPlay
 - Provides high-level APIs
-- Provides WebAssembly APIs, including the npm package `@shiguredo/mp4`
+- Provides WebAssembly APIs
 - Supports Windows / macOS / Linux
 
 ## Supported Codecs
@@ -126,10 +126,6 @@ Sample implementations using WebAssembly are available on GitHub Pages.
 - [MP4 Dump](https://shiguredo.github.io/mp4-rs/examples/dump/)
 - [MP4 Transcode](https://shiguredo.github.io/mp4-rs/examples/transcode/)
 
-### npm Package
-
-The npm package for `@shiguredo/mp4` is in the top-level `js/` directory. Install it with `npm install @shiguredo/mp4`. Its version matches mp4-rs, and development versions are available with `npm install @shiguredo/mp4@canary`. It is ESM-only and supports Node.js 22.14 or later and browsers. The `WebCodecsFmp4Muxer` for creating fMP4 from WebCodecs `EncodedVideoChunk` / `EncodedAudioChunk` is available from `@shiguredo/mp4/webcodecs`.
-
 ## Specifications
 
 - ISO/IEC 13818-7
@@ -153,18 +149,13 @@ The npm package for `@shiguredo/mp4` is in the top-level `js/` directory. Instal
 - [Encapsulation of Opus in ISO Base Media File Format](https://gitlab.xiph.org/xiph/opus/-/blob/main/doc/opus_in_isobmff.html)
 - [Encapsulation of FLAC in ISO Base Media File Format](https://github.com/xiph/flac/blob/master/doc/isoflac.txt)
 
-## Roadmap
-
-- Support for AV2
-- Support for H.266 (VVC)
-
 ## License
 
 Apache License 2.0
 
 ```text
-Copyright 2024-2026, Takeru Ohta (Original Author)
 Copyright 2024-2026, Shiguredo Inc.
+Copyright 2024-2026, Takeru Ohta (Original Author)
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.

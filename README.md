@@ -18,20 +18,20 @@ Please read <https://github.com/shiguredo/oss> before use.
 
 ## 概要
 
-Rust で実装された依存 0 かつ Sans I/O な MP4 ファイルの mux/demux ライブラリです。`no_std` 環境でも利用できます。
+Rust で実装された依存 0 かつ Sans I/O な MP4 ファイルの mux/demux ライブラリです。
 
 ## 特徴
 
 - Sans I/O
-  - <https://sans-io.readthedocs.io/index.html>
-- 依存ライブラリ 0
 - `no_std` 対応
-  - <https://docs.rust-embedded.org/book/intro/no-std.html>
+- 依存ライブラリ 0
+- unsafe 0
 - MP4 ファイルの mux/demux
-- Fragmented MP4 (fMP4) の mux/demux
-- CMAF (Common Media Application Format) の構造ブランド (`cmfc` / `cmfs`) 出力
-- CENC (Common Encryption) の暗号化情報を扱う fMP4 の mux/demux (Widevine / FairPlay などの DRM 向け)
-  - サンプルデータの暗号化・復号は行わない
+- Fragmented MP4 の mux/demux
+- CMAF の構造ブランド出力
+  - `cmfc` / `cmfs`
+- CENC の暗号化情報を扱う Fragmented MP4 の mux/demux
+  - Widevine / FairPlay などの DRM 向け
 - 高レベル API の提供
 - WebAssembly API の提供
 - Windows / macOS / Linux 対応
@@ -131,20 +131,6 @@ WebAssembly を使ったサンプルを GitHub Pages に用意しています。
 - [MP4 Dump](https://shiguredo.github.io/mp4-rs/examples/dump/)
 - [MP4 Transcode](https://shiguredo.github.io/mp4-rs/examples/transcode/)
 
-### npm パッケージ
-
-ルート直下の `js/` に npm パッケージ `@shiguredo/mp4` を用意しています。`npm install @shiguredo/mp4` でインストールできます。バージョンは mp4-rs と同一で、開発中の版は `npm install @shiguredo/mp4@canary` でインストールできます。ESM のみで、Node.js 22.14 以上とブラウザーに対応します。WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する `WebCodecsFmp4Muxer` は `@shiguredo/mp4/webcodecs` で提供します。
-
-## Agent Skills
-
-[Agent Skills](https://agentskills.io/) 形式のスキルを同梱しています。`gh skill install` コマンドで対応する AI エージェント (Claude Code, Cursor, GitHub Copilot, Gemini CLI 等) にインストールでき、エージェントがこのライブラリの API や規格準拠仕様を理解した上で支援できるようになります。
-
-```bash
-gh skill install shiguredo/mp4-rs shiguredo-mp4
-```
-
-スキルの内容は [`skills/shiguredo-mp4/SKILL.md`](skills/shiguredo-mp4/SKILL.md) を参照してください。
-
 ## 規格書
 
 - ISO/IEC 13818-7
@@ -168,19 +154,13 @@ gh skill install shiguredo/mp4-rs shiguredo-mp4
 - [Encapsulation of Opus in ISO Base Media File Format](https://gitlab.xiph.org/xiph/opus/-/blob/main/doc/opus_in_isobmff.html)
 - [Encapsulation of FLAC in ISO Base Media File Format](https://github.com/xiph/flac/blob/master/doc/isoflac.txt)
 
-## ロードマップ
-
-- AV2 のサポート
-- H.266 (VVC) のサポート
-- [Open Audio Codec (OAC)](https://github.com/AOMediaCodec/oac) のサポート
-
 ## ライセンス
 
 Apache License 2.0
 
 ```text
-Copyright 2024 Takeru Ohta (Original Author)
 Copyright 2024 Shiguredo Inc.
+Copyright 2024 Takeru Ohta (Original Author)
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.

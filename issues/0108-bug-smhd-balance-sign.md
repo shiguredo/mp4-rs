@@ -1,7 +1,7 @@
 # `SmhdBox::balance` が符号なし 8.8 のため、左寄りの balance を表せない
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-smhd-balance-sign
 - Polished: 2026-12-19
 - Refreshed: 2026-11-14
@@ -39,3 +39,18 @@ ISO/IEC 14496-12:2022 の 12.2.2.2 は `template int(16) balance` である。12
 - `pbt/tests/prop_boxes.rs` と `pbt/tests/prop_container_boxes.rs` の `balance` を生成する箇所が、整数部 `balance_int` を `sample_i8`、小数部 `balance_frac` を `sample_u8` で生成するように追従している
 - `CHANGES.md` の develop に `[CHANGE]` エントリがある
 - CI と同じ次のコマンドが warning なしで通る: `cargo fmt --all --check` / `cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz -- -D warnings` / `cargo clippy --all-targets -- -D warnings`（`fuzz/` 内で実行。CI では Windows 以外が対象） / `cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz` / `cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`（環境変数 `RUSTDOCFLAGS="-D warnings"` を設定）
+
+## 解決方法
+
+- `src/boxes_moov_tree.rs`
+  - `SmhdBox::balance` と `SmhdBox::DEFAULT_BALANCE` の型を `FixedPointNumber<i8, u8>` に変更する
+  - `SmhdBox::balance` の doc に ISO/IEC 14496-12:2022 の 12.2.2.2 と 12.2.2.3、符号付きの固定小数 8.8 の意味、0 が中央、-1.0 が全左、+1.0 が全右、-0.5 が `0xFF80` になること、将来の改訂で変わる可能性があることを記載する
+- `tests/test_boxes_moov_tree.rs`
+  - 固定バイト列のテストを追加し、`0xFF00`（-1.0）、`0x0100`（1.0）、`0x0000`（0.0）、`0xFF80`（-0.5）のデコードとエンコード、サイズ 16 を確認する
+- `pbt/tests/prop_boxes.rs`、`pbt/tests/prop_container_boxes.rs`
+  - `balance_int` を `sample_i8` に変更し、`balance_frac` は `sample_u8` のままにする
+  - `MinfBox` の PBT で `MediaHeader::Smhd` 経由の `balance` がエンコード前と一致することを確認する
+- `fuzz/fuzz_targets/fuzz_basic_types.rs`
+  - `FixedPointNumber<u8, u8>` の型組み合わせのコメントを、ボックス用途ではなく公開 API の型組み合わせとしての説明に変更する
+- `CHANGES.md`
+  - 公開フィールドの型変更と後方互換のない変更として `[CHANGE]` を追記する

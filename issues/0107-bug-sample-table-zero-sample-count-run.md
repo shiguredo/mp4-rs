@@ -1,9 +1,9 @@
-# `SampleTableAccessor` が `sample_count == 0` の `stts` / `ctts` で隣の run の値を返すことがある
+# `SampleTableAccessor` が `sample_count == 0` の `stts` / `ctts` で同じ累計キーを作り、`binary_search_by_key` の同値キー選択に依存する
 
 - Created: 2026-09-29
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-sample-table-zero-sample-count-run
-- Polished: 2026-10-05
+- Polished: 2026-12-19
 
 ## 目的
 
@@ -16,6 +16,8 @@
 `SampleAccessor::duration`、`SampleAccessor::timestamp`、`SampleAccessor::composition_time_offset` は、この配列を `binary_search_by_key` で引く。Rust のドキュメントは、同じキーが複数あるとき、どれを返すかは決定的だが将来のバージョンで変わり得る、と書いている。特定の位置は保証しない。
 
 例: `stts` が `(sample_count: 0, sample_delta: 999)` の次に `(sample_count: 1, sample_delta: 10)` を持つ。テーブルのキーは `[0, 0]` になる。`ctts` を `(0, 999)` の次に `(1, 7)` にしても同じである。`SampleTableAccessor::new` は成功する。
+
+この 2 つの例の `stts` / `ctts` 以外のボックスは、例 1 では `stsd` を 1 エントリー、`stsz` を `Variable` で `entry_sizes` 1 個、`stsc` を `first_chunk = 1`、`sample_per_chunk = 1`、`sample_description_index = 1` の 1 エントリー、`stco` を 1 チャンクのオフセット 1 個に、例 2 では `entry_sizes` 2 個と `sample_per_chunk = 2` にすると、`SampleTableAccessor::new` は成功する。
 
 この並びを今の安定版で引くと、`duration` は 10、`composition_time_offset` は 7 になる。0 件の run の 999 にはならない。今の安定版は同じキーの右端を返す。左端を返す実装だと 999 になる。
 

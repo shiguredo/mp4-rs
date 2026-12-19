@@ -301,6 +301,7 @@ faststart 形式になる (`FinalizedBoxes::is_faststart_enabled()` で判定)�
 - CMAF 指定時は ISO/IEC 23000-19:2024 の制約に適合するように出力する。出力を調整するものと、入力を検査して拒否するものがある
   - 映像・音声トラックの `tkhd.flags` を 0x000007、字幕トラックの `layer` を -1 にし、いずれのトラックも `tkhd.flags` の track_in_preview を有効にする
   - 非同期サンプルを観測したトラックの初期化セグメントに空の `stss` を書き出す
+  - 非同期サンプルを観測した後に初期化セグメントを出力済みの場合は、`init_segment_bytes()` を呼び直して空の `stss` を反映した初期化セグメントを取得する
   - 映像 CMAF フラグメントの先頭サンプルが同期サンプルでない場合、`MuxError::EncodeError` を返す
   - 映像の `composition_time_offset` と `elst` を整合させる。負の composition offset と `elst` は併用せず、正の composition offset があるフラグメントには offset `elst` を要求する。映像トラックに `elst` がある場合は、composition offset の有無にかかわらず `elst.media_time` が最早の presentation time と一致することを要求する
   - `elst` を 1 エントリー、`segment_duration` 0、`media_rate` 1.0 に限る

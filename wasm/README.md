@@ -289,10 +289,12 @@ fMP4 の初期化セグメントとメディアセグメントを生成します
 | `static withOptions(optionsJson: string)` | オプション JSON からマルチプレクサを作成する。`creationTimestampSecs`、トラックごとの `edit_list`、`psshBoxes`、`styp`、`cmaf` を指定できる。不正な JSON や上限超過は例外 |
 | `createMediaSegment(samplesJson: string, sampleData: Uint8Array \| number[]): Uint8Array` | メディアセグメント全体を返す |
 | `createMediaSegmentWithSidx(samplesJson: string, sampleData: Uint8Array \| number[]): Uint8Array` | `sidx` 付きのメディアセグメント全体を返す |
-| `initSegment(): Uint8Array` | 初期化セグメントを返す。メディアセグメントを 1 つ以上生成した後に呼ぶ |
+| `initSegment(): Uint8Array` | 初期化セグメントを返す。メディアセグメントを 1 つ以上生成した後に呼ぶ。`cmaf` 指定時に非同期サンプルを観測した後は、空の `stss` を反映するために呼び直す |
 | `mfra(): Uint8Array` | ランダムアクセス用の `mfra` ボックスを返す |
 
-`styp` を指定すると、`createMediaSegment()` / `createMediaSegmentWithSidx()` の返り値の先頭に `styp` が付きます。`cmaf` に `"cmfc"` を指定すると、初期化セグメントの `ftyp` が `cmfc`、メディアセグメントの `styp` が `cmfs` になります。`styp` と `cmaf` は同時に指定できません。`cmaf` を指定した場合は ISO/IEC 23000-19:2024 の制約に適合するように出力し、満たせない入力は例外になります。例えば、映像 CMAF フラグメントの先頭サンプルが同期サンプルでない場合、音声トラックのサンプルエントリーがこのライブラリが型付きで保持する AudioSampleEntry でないか `samplesize` が 16 でない場合、映像トラックのサンプルエントリーがこのライブラリが型付きで保持する VisualSampleEntry でないか `pasp` の形式が不正な場合、映像トラックの composition offset と `edit_list` の整合がとれない場合に例外になります。出力される `tkhd.flags`、字幕の `layer`、空の `stss`、`pasp` による `tkhd.width` の正規化も制約に合わせます。
+`styp` を指定すると、`createMediaSegment()` / `createMediaSegmentWithSidx()` の返り値の先頭に `styp` が付きます。`cmaf` に `"cmfc"` を指定すると、初期化セグメントの `ftyp` が `cmfc`、メディアセグメントの `styp` が `cmfs` になります。`styp` と `cmaf` は同時に指定できません。`cmaf` を指定した場合は ISO/IEC 23000-19:2024 の制約に適合するように出力し、満たせない入力は例外になります。例えば、映像 CMAF フラグメントの先頭サンプルが同期サンプルでない場合、音声トラックのサンプルエントリーがこのライブラリが型付きで保持する AudioSampleEntry でないか `samplesize` が 16 でない場合、映像トラックのサンプルエントリーがこのライブラリが型付きで保持する VisualSampleEntry でないか `pasp` の形式が不正な場合、先頭の映像サンプルエントリーが他の映像サンプルエントリーより小さい場合、映像トラックの composition offset と `edit_list` の整合がとれない場合に例外になります。出力される `tkhd.flags`、字幕の `layer`、空の `stss`、`pasp` による `tkhd.width` の正規化も制約に合わせます。
+
+`cmaf` を指定した場合も、音声トラックの composition offset と offset edit list の整合、`pasp` がない場合のコーデック固有の SAR (AVC / HEVC の SPS VUI 等)、エンコード済みビットストリームや CMAF メディアプロファイルの制約は検査しません。
 
 `psshBoxes` を指定すると、初期化セグメントの `moov` に `pssh` ボックスが書き込まれます。
 

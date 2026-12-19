@@ -320,6 +320,14 @@
   - 先頭の映像サンプルエントリーに `pasp` があれば、その値で `tkhd.width` をピクセルアスペクト比で正規化し、`pasp` の形式が不正な場合はエラーにする
   - 上記の制約に違反する入力はエラーになる
   - @voluntas
+- [FIX] CENC の `seig` 解決で、`sbgp` の `sample_count` の合計が `traf` のサンプル数と一致しない入力を拒否するようにする
+  - `sbgp` の合計がサンプル数より少ない場合、これまでは余りのサンプルを `tenc` の既定値で埋めていた
+  - track fragment の `sbgp` は `sample_count` の合計がサンプル数と一致しなければならない (ISO/IEC 14496-12:2022 8.9.4)
+  - `sbgp` の `group_description_index` が 0 のサンプルは、これまでどおり `tenc` の既定値を使う
+  - @voluntas
+- [FIX] fMP4 の `traf` サンプル数合計のオーバーフローを防ぐ
+  - `Fmp4SegmentDemuxer` が複数の `trun` の `sample_count` を合計するときに `checked_add` を使い、32-bit 環境で合計が `usize` の上限を超える入力を `InvalidData` にする
+  - @voluntas
 
 ### misc
 

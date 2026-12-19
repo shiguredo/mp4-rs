@@ -543,8 +543,7 @@ impl Fmp4SegmentDemuxer {
 
                 // この `traf` のサンプルごとの暗号化情報を SAI (`senc` または `saiz` / `saio`)
                 // から解決する。`tenc` は `stsd` のサンプルエントリーから取る
-                let traf_sample_count =
-                    traf.trun_boxes.iter().map(trun_sample_count).sum::<usize>();
+                let traf_sample_count = checked_traf_sample_count(traf)?;
                 let encryption_infos = resolve_traf_encryption(
                     traf,
                     data,
@@ -630,7 +629,8 @@ impl Fmp4SegmentDemuxer {
                             TrafEncryptionInfos::Constant(info) => Some(info.clone()),
                             TrafEncryptionInfos::Runs { base, runs } => loop {
                                 let Some(run) = runs.get(encryption_run_index) else {
-                                    // `sbgp` の範囲外のサンプルは `tenc` の既定値を使う
+                                    // run を使い切った場合は防御的に `base` を使う。
+                                    // `sbgp` の合計一致は事前に検証しているため、受理される入力では到達しない
                                     break Some(base.clone());
                                 };
                                 let run_end =
@@ -1035,9 +1035,13 @@ struct EncryptionRun {
 /// `traf` の `seig` サンプルグループからサンプルごとの実効暗号化情報を解決する
 ///
 /// 返り値は `sbgp` のエントリー順の run である。`sbgp` が無い場合は [`None`] を返し、
-/// すべてのサンプルは `tenc` の既定値を使う。`sbgp` の `sample_count` の合計が
-/// `traf` のサンプル数より少ない場合、余りのサンプルは index `0` として扱う
-/// (ISO/IEC 14496-12:2022 8.9.4)。
+/// すべてのサンプルは `tenc` の既定値を使う。`sbgp` の `sample_count` の合計は
+/// `traf` のサンプル数と一致しなければならず、一致しない場合は
+/// [`crate::ErrorKind::InvalidData`] を返す (ISO/IEC 14496-12:2022 8.9.4)。
+/// 8.9.2.3 は合計が少ない場合のフォールバックを定めるが、track fragment の
+/// `sbgp` には 8.9.4 の要件を適用する。
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 8.9.2.3 と 8.9.4 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
 ///
 /// サンプルごとの実効 KID と実効 constant IV の解決は SAI の解釈とは独立して行う。
 /// `seig` 以外のサンプルグループ種別は解釈しない。
@@ -1089,9 +1093,14 @@ fn resolve_seig_sample_group(
                 DemuxError::DecodeError(Error::invalid_data("'sbgp' sample_count total overflow"))
             })?;
     }
-    if total_sample_count > sample_count {
+    if total_sample_count != sample_count {
+        let relation = if total_sample_count > sample_count {
+            "exceeds"
+        } else {
+            "is less than"
+        };
         return Err(DemuxError::DecodeError(Error::invalid_data(format!(
-            "'sbgp' sample_count total {total_sample_count} exceeds the number of samples in traf ({sample_count})"
+            "'sbgp' sample_count total {total_sample_count} {relation} the number of samples in traf ({sample_count})"
         ))));
     }
 
@@ -1286,8 +1295,9 @@ fn check_seig_entry_against_tenc(
 /// サンプルごとの暗号化情報に反映する
 ///
 /// `TrafEncryptionInfos::Constant` で既定値と異なるサンプルがあれば、run 単位の
-/// [`TrafEncryptionInfos::Runs`] を構築する。`runs` に含まれないサンプルは `tenc` の
-/// 既定値 (`kid: None` / `constant_iv: None`) のままになる。
+/// [`TrafEncryptionInfos::Runs`] を構築する。`runs` は `sbgp` の全エントリーを表し、
+/// `sbgp` の合計がサンプル数と一致することは解決時に検証している。
+/// `PerSample` では各サンプルに対応する run の KID と constant IV を設定する。
 fn apply_seig_sample_runs(
     encryption_infos: &mut TrafEncryptionInfos,
     runs: &[EncryptionRun],
@@ -1330,6 +1340,8 @@ fn apply_seig_sample_runs(
                         "'sbgp' sample_count total overflow",
                     ))
                 })?;
+                // 合計一致は解決時に検証しているため、受理される入力では
+                // ここで範囲外になることはない
                 let Some(target) = infos.get_mut(sample_index..end) else {
                     return Err(DemuxError::DecodeError(Error::invalid_data(
                         "'sbgp' sample_count total exceeds the number of samples in traf",
@@ -1359,6 +1371,25 @@ fn trun_sample_count(trun_box: &TrunBox) -> usize {
         TrunSamples::CountOnly(sample_count) => *sample_count as usize,
         TrunSamples::PerSample(samples) => samples.len(),
     }
+}
+
+/// `traf` に含まれるサンプル数の合計を返す
+///
+/// 複数の `trun` の `sample_count` を合計すると、32-bit ターゲットの `usize` を
+/// 超える可能性があるため、`checked_add` で計算する。
+fn checked_traf_sample_count(traf: &TrafBox) -> Result<usize, DemuxError> {
+    checked_sum_sample_counts(traf.trun_boxes.iter().map(trun_sample_count))
+}
+
+/// `sample_count` の合計を `checked_add` で計算する
+///
+/// 合計が `usize` の上限を超える場合は [`crate::ErrorKind::InvalidData`] を返す。
+fn checked_sum_sample_counts(mut counts: impl Iterator<Item = usize>) -> Result<usize, DemuxError> {
+    counts.try_fold(0usize, |total, count| {
+        total.checked_add(count).ok_or_else(|| {
+            DemuxError::DecodeError(Error::invalid_data("traf sample count total overflow"))
+        })
+    })
 }
 
 /// `traf` の `unknown_boxes` から指定された種別のボックスを 1 つだけ取り出す
@@ -1473,9 +1504,10 @@ enum TrafEncryptionInfos {
 
     /// `seig` サンプルグループの run ごとに異なる暗号化情報を持つ
     Runs {
-        /// `sbgp` の範囲外 (index 0) のサンプルに使う情報
+        /// 防御用の `tenc` 既定値
         ///
-        /// `sbgp` の `sample_count` の合計がサンプル数より少ない場合の余りを表す。
+        /// `sbgp` の合計一致は解決時に検証しているため、受理される入力では run が
+        /// 全サンプルを覆う。run の合計がサンプル数に満たない場合のフォールバックとしてのみ使う。
         base: SampleEncryptionInfo,
 
         /// `sbgp` のエントリー順の run
@@ -1905,6 +1937,32 @@ mod tests {
                 })
             ),
             "エラー種別が InvalidData ではない (error={error:?})"
+        );
+    }
+
+    /// `sample_count` の合計が `usize` の上限を超える場合に `InvalidData` になること
+    #[test]
+    fn checked_sum_sample_counts_overflow_is_invalid_data() {
+        assert_eq!(
+            checked_sum_sample_counts([1usize, 2, 3].into_iter()).expect("通常の合計で失敗した"),
+            6,
+            "sample_count の合計が正しく計算されていない"
+        );
+        let error = checked_sum_sample_counts([usize::MAX, 1].into_iter())
+            .expect_err("usize の上限を超える合計を受理してしまった");
+        let DemuxError::DecodeError(error) = &error else {
+            panic!("DecodeError を期待したが {error:?} だった");
+        };
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "エラー種別が InvalidData ではない (reason={})",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("traf sample count total overflow"),
+            "エラー理由が合計のオーバーフローではない (reason={})",
+            error.reason
         );
     }
 

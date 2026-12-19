@@ -210,6 +210,49 @@ fn rewrite_media_segment_moof(media_segment: &[u8], f: impl FnOnce(&mut MoofBox)
     rewritten
 }
 
+/// 32-bit 環境で `traf` の `trun` のサンプル数合計が `usize` の上限を超える場合に
+/// `InvalidData` になること
+///
+/// `trun` は 1 個あたり 16,777,216 サンプルまで受理されるため、256 個並べると
+/// 合計が 2^32 となり、32-bit の `usize` があふれる。
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn traf_sample_count_total_overflow_is_invalid_data() {
+    let (init_segment, media_segment) = build_init_and_media_segments();
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        moof_box.traf_boxes[0].trun_boxes = (0..256)
+            .map(|_| TrunBox {
+                data_offset: Some(0),
+                first_sample_flags: None,
+                samples: TrunSamples::CountOnly(16_777_216),
+            })
+            .collect();
+    });
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let error = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("traf のサンプル数合計が usize を超える入力を受理してしまった");
+    assert!(
+        matches!(
+            &error,
+            DemuxError::DecodeError(Error {
+                kind: ErrorKind::InvalidData,
+                ..
+            })
+        ),
+        "エラー種別が InvalidData ではない (error={error:?})"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("traf sample count total overflow"),
+        "エラー理由が合計のオーバーフローではない (error={error})"
+    );
+}
+
 /// 32 ビットの size=0 のボックス（入力の末尾まで続く）を組み立てる
 fn build_variable_size_box(box_type: &[u8; 4], payload_len: usize) -> Vec<u8> {
     let mut box_bytes = Vec::new();
@@ -2427,21 +2470,51 @@ fn normalizes_seig_kid_equal_to_tenc_default_kid() {
     );
 }
 
-/// `sbgp` の `sample_count` の合計がサンプル数より少ない場合、余りのサンプルの
-/// KID が `None` (tenc の既定 KID) になること
+/// `sbgp` の `sample_count` の合計がサンプル数より少ない入力が InvalidData になること
+///
+/// 3 サンプルに対して合計 2 (不足 1) の境界を確認する。
 #[test]
-fn remaining_samples_use_default_kid() {
+fn sbgp_sample_count_less_than_samples_is_invalid_data() {
     let (init_segment, media_segment) = build_cenc_encrypted_segments(3);
     let sgpd = build_seig_sgpd(&[build_seig_entry(1, 16, ROTATED_KID_A, None)], Some(20));
-    let sbgp = build_seig_sbgp(&[(1, 0x1_0001)]);
+    let sbgp = build_seig_sbgp(&[(2, 0x1_0001)]);
+    let rewritten = add_traf_sample_group_boxes(&media_segment, vec![sgpd, sbgp]);
+
+    let err = demux_sample_kids(&init_segment, &rewritten)
+        .expect_err("sample_count の合計がサンプル数より少ない sbgp を解釈してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "is less than the number of samples",
+        "sample_count の合計不足",
+    );
+}
+
+/// `sample_count` が 0 の `sbgp` エントリーを含んでも、合計がサンプル数と一致すれば
+/// 受理され、サンプルの解決が壊れないこと
+///
+/// `senc` を持つトラックであるため `PerSample` 経路を通る。先頭の 0 件エントリーが
+/// 指す KID A がサンプル 0 に適用されず、次のエントリーの KID B が適用されることで、
+/// 0 件 run のスキップを検出する。
+#[test]
+fn sbgp_zero_sample_count_entry_is_accepted_when_total_matches() {
+    let (init_segment, media_segment) = build_cenc_encrypted_segments(2);
+    let sgpd = build_seig_sgpd(
+        &[
+            build_seig_entry(1, 16, ROTATED_KID_A, None),
+            build_seig_entry(1, 16, ROTATED_KID_B, None),
+        ],
+        Some(20),
+    );
+    let sbgp = build_seig_sbgp(&[(0, 0x1_0001), (1, 0x1_0002), (1, 0)]);
     let rewritten = add_traf_sample_group_boxes(&media_segment, vec![sgpd, sbgp]);
 
     let kids = demux_sample_kids(&init_segment, &rewritten)
-        .expect("sbgp の sample_count の合計がサンプル数より少ないセグメントの処理に失敗した");
+        .expect("sample_count が 0 の run を含む sbgp の処理に失敗した");
     assert_eq!(
         kids,
-        vec![Some(ROTATED_KID_A), None, None],
-        "sbgp に含まれないサンプルの KID が既定 KID になっていない"
+        vec![Some(ROTATED_KID_B), None],
+        "sample_count が 0 の run を含む sbgp のサンプル解決が壊れている"
     );
 }
 
@@ -2654,8 +2727,10 @@ fn seig_per_sample_iv_size_mismatch_is_unsupported() {
 ///
 /// `senc` / `saiz` / `saio` を持たないセグメントに `sgpd` / `sbgp` を追加するため、
 /// `TrafEncryptionInfos::Constant` から `Runs` を構築する経路を通る。
-/// `sbgp` の `sample_count` の合計をサンプル数より少なくし、余りのサンプルが
-/// `tenc` の既定値 (KID と constant IV) になることも確認する。
+/// `sbgp` の先頭の 0 件エントリーは KID B を指すが、サンプル 0 には KID A が
+/// 適用されることで 0 件 run のスキップを検出する。3 番目のサンプルの
+/// `group_description_index` を 0 にして、3 番目のサンプルが `tenc` の既定値
+/// (KID と constant IV) になることも確認する。
 #[test]
 fn demuxes_kid_and_constant_iv_from_cbcs_seig() {
     let default_constant_iv = vec![0x77; 8];
@@ -2670,7 +2745,7 @@ fn demuxes_kid_and_constant_iv_from_cbcs_seig() {
         ],
         None,
     );
-    let sbgp = build_seig_sbgp(&[(1, 0x1_0001), (1, 0x1_0002)]);
+    let sbgp = build_seig_sbgp(&[(0, 0x1_0002), (1, 0x1_0001), (1, 0x1_0002), (1, 0)]);
     let media_segment = remove_all_sample_aux_info(&media_segment);
     let rewritten = add_traf_sample_group_boxes(&media_segment, vec![sgpd, sbgp]);
 
@@ -2710,7 +2785,7 @@ fn demuxes_kid_and_constant_iv_from_cbcs_seig() {
             kid: None,
             constant_iv: None,
         }),
-        "sbgp の範囲外のサンプルが tenc の既定値になっていない"
+        "group_description_index が 0 のサンプルが tenc の既定値になっていない"
     );
 }
 

@@ -158,8 +158,17 @@ impl<T: AsRef<StblBox>> SampleTableAccessor<T> {
                 .entries
                 .binary_search_by_key(&chunk_index, |x| x.first_chunk)
                 .unwrap_or_else(|j| j - 1);
-            first_sample_index = first_sample_index
-                .saturating_add(stbl_box_ref.stsc_box.entries[j].sample_per_chunk);
+            // first_sample_index は 1 始まりの次サンプルインデックス。
+            // saturating_add だと u32::MAX で止まって後段の sample_count との
+            // 突き合わせをすり抜けるため、checked_add で溢れを検出する。
+            let sample_per_chunk = stbl_box_ref.stsc_box.entries[j].sample_per_chunk;
+            first_sample_index = first_sample_index.checked_add(sample_per_chunk).ok_or(
+                SampleTableAccessorError::SampleCountOverflow {
+                    box_type: StscBox::TYPE,
+                    accumulated_sample_count: first_sample_index.get(),
+                    entry_sample_count: sample_per_chunk,
+                },
+            )?;
         }
         if first_sample_index.get() - 1 != sample_count {
             // stts と stsc でサンプル数が異なる
@@ -377,15 +386,22 @@ pub enum SampleTableAccessorError {
         chunk_count: u32,
     },
 
-    /// サンプル数の累計が [`u32`] の範囲を超えた
+    /// サンプル数の累計、または `stsc` から計算する 1 始まりの次サンプルインデックスが [`u32`] の範囲を超えた
+    ///
+    /// `stts` / `ctts` では `sample_count` の累計が [`u32`] を超えた場合、`stsc` では
+    /// 累計サンプル数が `u32` に収まっていても 1 始まりの次サンプルインデックスが `u32` を超えた場合に返る
     SampleCountOverflow {
-        /// オーバーフローが発生したボックスの種別（`stts` ないし `ctts`）
+        /// オーバーフローが発生したボックスの種別（`stts` / `ctts` / `stsc`）
         box_type: BoxType,
 
         /// オーバーフロー直前までの累計サンプル数
+        ///
+        /// `stsc` の場合は、累計サンプル数に 1 を足した 1 始まりの次サンプルインデックス
         accumulated_sample_count: u32,
 
         /// 加算しようとしたエントリーのサンプル数
+        ///
+        /// `stsc` ではそのチャンクの `sample_per_chunk`
         entry_sample_count: u32,
     },
 
@@ -463,10 +479,17 @@ impl core::fmt::Display for SampleTableAccessorError {
                 accumulated_sample_count,
                 entry_sample_count,
             } => {
-                write!(
-                    f,
-                    "Total sample count in `{box_type}` box overflows u32 (accumulated {accumulated_sample_count}, adding {entry_sample_count})"
-                )
+                if *box_type == StscBox::TYPE {
+                    write!(
+                        f,
+                        "Sample index derived from `{box_type}` box exceeds u32 (next sample index {accumulated_sample_count}, adding {entry_sample_count})"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Total sample count in `{box_type}` box overflows u32 (accumulated {accumulated_sample_count}, adding {entry_sample_count})"
+                    )
+                }
             }
             SampleTableAccessorError::SampleDataOffsetOverflow {
                 sample_index,

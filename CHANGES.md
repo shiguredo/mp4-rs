@@ -338,6 +338,9 @@
   - `isProtected = 0` で `Per_Sample_IV_Size` が 0 以外の入力と、`Per_Sample_IV_Size = 0` で constant IV が無い入力を拒否する
   - `SeigEntry::encode_to_vec` / `encode_into` / `encoded_size` でも `isProtected` / `Per_Sample_IV_Size` / constant IV の整合を検査する
   - @voluntas
+- [FIX] `BoxHeader` が `uuid` ボックスの `largesize` と `usertype` を ISO/IEC 14496-12:2022 の 4.2.2 と逆の順で読み書きするのを修正する
+  - `uuid` ボックスの `largesize` を `usertype` より前に置き、エンコードとデコードのフィールド順を仕様に合わせる
+  - @voluntas
 
 ### misc
 

@@ -434,15 +434,36 @@ fn box_header_normal_u32_roundtrip() -> noprop::TestResult {
 }
 
 /// BoxHeader の Roundtrip（Uuid タイプ、U32 サイズ）
+///
+/// ISO/IEC 14496-12:2022 の 4.2.2 のフィールド順（size、type、usertype）で
+/// 組み立てたバイト列と、エンコード結果が一致することも確認する
 #[test]
 fn box_header_uuid_u32_roundtrip() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
     noprop::Runner::new(seed).run(CASES, |ctx| {
+        let usertype = arb_box_type_uuid(ctx);
+        let size = arb_box_size_from_header_size(ctx, 24, u32::MAX as u64) as u32;
         let header = BoxHeader {
-            box_type: BoxType::Uuid(arb_box_type_uuid(ctx)),
-            box_size: BoxSize::U32(arb_box_size_from_header_size(ctx, 24, u32::MAX as u64) as u32),
+            box_type: BoxType::Uuid(usertype),
+            box_size: BoxSize::U32(size),
         };
-        assert_box_header_roundtrip(header, 24);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&size.to_be_bytes());
+        expected.extend_from_slice(b"uuid");
+        expected.extend_from_slice(&usertype);
+        let encoded = header
+            .encode_to_vec()
+            .expect("Vec への書き込みは失敗しない");
+        assert_eq!(
+            encoded, expected,
+            "uuid + 32-bit size のフィールド順が ISO/IEC 14496-12:2022 の 4.2.2 と異なる: {header:?}"
+        );
+
+        let (decoded, decode_size) = BoxHeader::decode(&expected)
+            .expect("4.2.2 の順序で組み立てた uuid + 32-bit size のヘッダーはデコードできる");
+        assert_eq!(decode_size, 24);
+        assert_eq!(decoded, header);
         Ok(())
     })?;
     Ok(())
@@ -464,15 +485,37 @@ fn box_header_normal_u64_roundtrip() -> noprop::TestResult {
 }
 
 /// BoxHeader の Roundtrip（Uuid タイプ、U64 サイズ）
+///
+/// ISO/IEC 14496-12:2022 の 4.2.2 のフィールド順（size、type、largesize、usertype）で
+/// 組み立てたバイト列と、エンコード結果が一致することも確認する
 #[test]
 fn box_header_uuid_u64_roundtrip() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
     noprop::Runner::new(seed).run(CASES, |ctx| {
+        let usertype = arb_box_type_uuid(ctx);
+        let size = arb_box_size_from_header_size(ctx, 32, u64::MAX);
         let header = BoxHeader {
-            box_type: BoxType::Uuid(arb_box_type_uuid(ctx)),
-            box_size: BoxSize::U64(arb_box_size_from_header_size(ctx, 32, u64::MAX)),
+            box_type: BoxType::Uuid(usertype),
+            box_size: BoxSize::U64(size),
         };
-        assert_box_header_roundtrip(header, 32);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        expected.extend_from_slice(b"uuid");
+        expected.extend_from_slice(&size.to_be_bytes());
+        expected.extend_from_slice(&usertype);
+        let encoded = header
+            .encode_to_vec()
+            .expect("Vec への書き込みは失敗しない");
+        assert_eq!(
+            encoded, expected,
+            "uuid + largesize のフィールド順が ISO/IEC 14496-12:2022 の 4.2.2 と異なる: {header:?}"
+        );
+
+        let (decoded, decode_size) = BoxHeader::decode(&expected)
+            .expect("4.2.2 の順序で組み立てた uuid + largesize のヘッダーはデコードできる");
+        assert_eq!(decode_size, 32);
+        assert_eq!(decoded, header);
         Ok(())
     })?;
     Ok(())
@@ -723,6 +766,30 @@ mod error_cases {
         Ok(())
     }
 
+    // 不十分なバッファでのエンコード: BoxHeader (Uuid, U64)
+    #[test]
+    fn box_header_uuid_u64_encode_insufficient_buffer() -> noprop::TestResult {
+        let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
+        noprop::Runner::new(seed).run(CASES, |ctx| {
+            let ty = arb_box_type_uuid(ctx);
+            let size = noprop::sample_u64_in(
+                ctx,
+                ((u32::MAX as u64) + 1)..=((u32::MAX as u64) + 1_000_000),
+            );
+            let buf_size = noprop::sample_usize_in(ctx, 0..32);
+            let header = BoxHeader {
+                box_type: BoxType::Uuid(ty),
+                box_size: BoxSize::U64(size),
+            };
+            let mut buf = vec![0u8; buf_size];
+            let result = header.encode(&mut buf);
+            assert!(result.is_err());
+            assert_eq!(result.unwrap_err().kind, ErrorKind::InsufficientBuffer);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     // 切り詰められた入力でのデコード: FullBoxFlags
     #[test]
     fn full_box_flags_decode_truncated() -> noprop::TestResult {
@@ -762,6 +829,27 @@ mod error_cases {
             let buf = vec![0xFFu8; buf_size];
             let result = BoxHeader::decode(&buf);
             assert!(result.is_err());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    // 切り詰められた入力でのデコード: BoxHeader (Uuid, U64)
+    #[test]
+    fn box_header_uuid_u64_decode_truncated() -> noprop::TestResult {
+        let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
+        noprop::Runner::new(seed).run(CASES, |ctx| {
+            let usertype = arb_box_type_uuid(ctx);
+            let size = noprop::sample_u64_in(ctx, 32..=1_000_000);
+            let mut header_bytes = Vec::new();
+            header_bytes.extend_from_slice(&1u32.to_be_bytes());
+            header_bytes.extend_from_slice(b"uuid");
+            header_bytes.extend_from_slice(&size.to_be_bytes());
+            header_bytes.extend_from_slice(&usertype);
+            let buf_size = noprop::sample_usize_in(ctx, 0..32);
+            let result = BoxHeader::decode(&header_bytes[..buf_size]);
+            assert!(result.is_err());
+            assert_eq!(result.unwrap_err().kind, ErrorKind::InsufficientBuffer);
             Ok(())
         })?;
         Ok(())

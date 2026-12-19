@@ -1,7 +1,7 @@
 # `BoxHeader` が `uuid` ボックスの largesize と usertype を ISO/IEC 14496-12 と逆の順で読み書きする
 
 - Created: 2026-09-24
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-box-header-uuid-largesize-order
 - Polished: 2026-12-19
 - Refreshed: 2026-11-24
@@ -60,13 +60,12 @@ issue 0094 で追加した `arb_leading_box`（`pbt/tests/prop_fmp4_segment_mux_
 ## 解決方法
 
 - `src/basic_types.rs`
-  - `impl Decode for BoxHeader` と `impl Encode for BoxHeader` の読み書きの順序を直す
-  - `BoxSize` の doc の仕様の引用を、4.2.2 の `BoxHeader` の構文に合わせる
+  - `impl Decode for BoxHeader` と `impl Encode for BoxHeader` のフィールド順を、ISO/IEC 14496-12:2022 の 4.2.2 の `aligned(8) class BoxHeader` に合わせて size、type、size が 1 の場合は largesize、type が uuid の場合は usertype に修正する
+  - `BoxHeader::MAX_SIZE` の doc と定数式、`BoxSize` の doc の仕様引用と variant の説明、フィールド順のコメントを 4.2.2 に合わせる
 - テスト（shiguredo-rust の役割分担に従い、正常系は PBT で検証する）
-  - `pbt/tests/prop_basic_types.rs`: 既存の `box_header_uuid_u64_roundtrip` に、サンプルした usertype と largesize（0 または 32 以上）から 4.2.2 の順序で手で組み立てたバイト列が、エンコード結果と一致することの検証を加える。そのバイト列をデコードすると、元のヘッダーに戻ることも検証する
-  - `pbt/tests/prop_fmp4_segment_mux_demux.rs` の `arb_skippable_box`（`arb_leading_box` の委譲先）
-    - `uuid` を明示的に選ぶ枝を追加し、16 バイトの usertype を生成する
-    - ヘッダーは 32 ビット size なら size=`24 + ペイロード長`、`uuid`、usertype の順、largesize 形式なら size=1、`uuid`、largesize=`32 + ペイロード長`、usertype の順に組み立てる
-    - 任意の 4CC を引く枝は usertype を書かないため、`uuid` の棄却は残す
-    - doc コメントの「`moof` / `uuid` 以外の任意の 4CC」と除外理由の段落を、新しい生成方法に合わせて書き直す
-- `CHANGES.md` に `[FIX]` として記載する
+  - `pbt/tests/prop_basic_types.rs`: `box_header_uuid_u32_roundtrip` と `box_header_uuid_u64_roundtrip` に、4.2.2 の順序で手で組み立てたバイト列との一致とデコードの検証を加える
+  - 同: Uuid + U64 の不十分なバッファでのエンコードと、切り詰めた入力のデコードの PBT を追加する
+  - `pbt/tests/prop_fmp4_segment_mux_demux.rs` の `arb_skippable_box` に `uuid` を明示的に選ぶ枝と 16 バイトの usertype の生成を追加し、32 ビット size と largesize の両方の形式を生成する。doc コメントを新しい生成方法に合わせる
+  - 同: `leading_boxes_before_moof_are_skipped` で 32 ビット size と largesize の `uuid` が生成されたことをカウンタで確認する
+  - `tests/test_basic_types.rs`: `BoxHeader::MAX_SIZE` のコメントのフィールド順を仕様に合わせる
+- `CHANGES.md` に `[FIX]` を追記する

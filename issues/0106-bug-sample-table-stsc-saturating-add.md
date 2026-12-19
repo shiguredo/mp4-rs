@@ -1,7 +1,7 @@
 # `SampleTableAccessor` が `stsc` のサンプル数合計のオーバーフローを飽和加算で見逃し、`ChunkAccessor::samples` が panic する
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-sample-table-stsc-saturating-add
 - Polished: 2026-12-19
 
@@ -51,3 +51,15 @@
 - `SampleCountOverflow` の `box_type` フィールドの doc が `stts` / `ctts` / `stsc` を挙げている
 - `SampleCountOverflow` の `accumulated_sample_count` フィールドの doc が、`stsc` では 1 始まりの次サンプルインデックスが入ることを説明している
 - `SampleCountOverflow` の `Display` が、`stts` / `ctts` では現行の文言を返し、`stsc` では 1 始まりの次サンプルインデックスが上限を超えたことを表す別の文言を返す
+
+## 解決方法
+
+- `src/auxiliary.rs`
+  - `SampleTableAccessor::new` の `stsc` の開始サンプル位置の加算を `checked_add` にし、1 始まりの次サンプルインデックスが `u32` を超えたら `SampleCountOverflow { box_type: StscBox::TYPE, accumulated_sample_count: first_sample_index.get(), entry_sample_count: sample_per_chunk }` を返す
+  - `SampleCountOverflow` の variant / `box_type` / `accumulated_sample_count` / `entry_sample_count` の doc を `stsc` に対応させる
+  - `Display` で `stsc` のときだけ 1 始まりの次サンプルインデックスの超過が分かる文言を返し、`stts` / `ctts` の文言は維持する
+- `tests/test_auxiliary.rs`
+  - `stsc_overflow_stbl_box` と 2 本のテスト（`stsc_sample_count_overflow_returns_error`、`stsc_sample_count_u32_max_returns_overflow`）を追加し、再現入力が `Ok` から `SampleCountOverflow` になり、`stsc` の合計が `u32::MAX` で `stts` / `stsz` と一致する入力が `InconsistentSampleCount` から `SampleCountOverflow` になることを確認する
+  - `Display` テストに `stsc` と `ctts` のケースを追加し、`stts` / `ctts` の既存文言と `stsc` の文言を確認する
+  - 既存テストの doc を、`stts` の合計が `u32::MAX` で `stsc` が空のケースであることが分かるように更新する
+- `CHANGES.md` に `[FIX]` を追記する

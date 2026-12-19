@@ -888,9 +888,9 @@ impl Fmp4SegmentMuxer {
                     Some(current) => current.min(offset),
                     None => offset,
                 });
-                cumulative_duration = cumulative_duration
-                    .checked_add(u64::from(sample.duration))
-                    .ok_or(MuxError::Overflow)?;
+                // このセグメントのサンプル尺の合計は resolve_segment_tracks が
+                // checked_add で検証しているため、ここでの加算はオーバーフローしない
+                cumulative_duration += u64::from(sample.duration);
             }
 
             let min_offset =

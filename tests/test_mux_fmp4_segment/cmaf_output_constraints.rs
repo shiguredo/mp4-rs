@@ -455,11 +455,11 @@ fn cmaf_audio_edit_list_structure_is_validated_at_init() {
 ///
 /// 音声トラックの edit list は構造だけを検査し、`media_time` と最早の presentation time の
 /// 一致や、composition offset と offset edit list の整合は検査しない。
-/// `media_time` が 0 でない edit list と正の composition offset を併用しても成功し、
-/// 入力した `media_time` がそのまま出力されることを確認する。
+/// `media_time` が最早の presentation time と異なる edit list と正の composition offset を
+/// 併用しても成功し、入力した `media_time` がそのまま出力されることを確認する。
 #[test]
 fn cmaf_audio_valid_edit_list_is_accepted_without_media_time_check() {
-    let edit_list = offset_edit_list(1000, AUDIO_TIMESCALE, 1000);
+    let edit_list = offset_edit_list(1000, AUDIO_TIMESCALE, 0);
     let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
         cmaf: Some(CmafTrackFileBrand::Cmfc),
         audio_track: TrackMetadata {
@@ -495,7 +495,7 @@ fn cmaf_audio_valid_edit_list_is_accepted_without_media_time_check() {
         "CMAF の音声トラックの編集リストのエントリー数が 1 でない"
     );
     assert_eq!(
-        elst_box.entries[0].media_time, 1000,
+        elst_box.entries[0].media_time, 0,
         "CMAF の音声トラックの編集リストの media_time が入力と一致しない"
     );
 }

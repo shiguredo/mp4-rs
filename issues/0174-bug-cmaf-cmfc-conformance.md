@@ -1,7 +1,7 @@
 # CMAF の `cmfc` 出力を ISO/IEC 23000-19:2024 の制約に適合させる
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-cmaf-cmfc-conformance
 - Polished: {YYYY-MM-DD}
 
@@ -55,3 +55,16 @@
 - 制約検査でエラーを返した場合に、muxer の内部状態が変わらない。
 - wasm / SKILL のドキュメントに、非同期サンプルを観測した後に初期化セグメントを取得し直す条件と、既知の未検査制約が書かれている。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
+
+## 解決方法
+
+- `validate_cmaf_sample_entries` で、音声トラックの全サンプルエントリーが型付きの AudioSampleEntry で `samplesize` が 16 であること、映像トラックの全サンプルエントリーが型付きの VisualSampleEntry で `pasp` の形式が正しいこと、先頭の映像サンプルエントリーの `width` / `height` が全映像サンプルエントリーの最大値と等しいことを検査するようにした。検査は `resolve_segment_tracks` の結果を内部状態へ反映する前に行う。
+- `build_init_trak` で、CMAF 指定時に映像・音声トラックの `tkhd.flags` を 0x000007、字幕トラックの `layer` を -1 にし、全トラックで `track_in_preview` を有効にした。非同期サンプルを観測したトラックには空の `stss` を書き出す。
+- `resolve_segment_tracks` で、非同期サンプルの観測、負の composition offset の観測、最早の presentation time をトラックごとに記録するようにした。
+- `validate_cmaf_segment_constraints` で、映像 CMAF フラグメントの先頭サンプルが同期サンプルであること、負の composition offset と `elst` の併用禁止、正の composition offset に offset `elst` を要求すること、version 1 `trun` の最早 presentation time が `baseMediaDecodeTime` と一致すること、映像 `elst` の `media_time` が最早 presentation time と一致し後続フラグメントがそれを下回らないことを検査するようにした。
+- `validate_cmaf_edit_list_structure` / `validate_cmaf_edit_list_for_track` で、`elst` のエントリー数、`edit_duration`、`media_rate`、映像の `media_time` を検査するようにした。
+- `extract_video_dimensions` / `find_pixel_aspect_ratio` / `normalize_tkhd_width` で、先頭の映像サンプルエントリーの `pasp` による `tkhd.width` の正規化と、正規化幅が `i16` の上限を超える場合のエラーを追加した。
+- `SegmentMuxerOptions::cmaf`、`init_segment_bytes`、`create_media_segment_metadata` の doc と、`skills/shiguredo-mp4/SKILL.md`、`wasm/README.md`、`wasm/src/fmp4_segment_mux.rs` に、制約の内容、非同期サンプルを観測した後に初期化セグメントを取得し直す条件、既知の未検査制約 (音声の composition offset と offset edit list の整合、`pasp` がない場合のコーデック固有の SAR、音声・字幕の `elst.media_time`、ビットストリームと CMAF メディアプロファイルの制約) を明記した。
+- `tests/test_mux_fmp4_segment/cmaf_output_constraints.rs` に、`tkhd`、空の `stss`、音声・映像サンプルエントリー、`pasp`、9.2.4 の最大寸法、`elst`、composition offset、正規化幅、状態が変わらないことのテストを追加した。既存の `cmaf_audio_valid_edit_list_is_accepted_without_media_time_check` の入力を、音声の `media_time` を検査しないことを実際に確認できる値に修正した。
+- `validate_cmaf_segment_constraints` の累積時間の `checked_add` は `resolve_segment_tracks` と同じサンプル列を二重に検査していたため削除した。
+- `CHANGES.md` の `## develop` に `[FIX]` を追加した。`cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功することを確認した。

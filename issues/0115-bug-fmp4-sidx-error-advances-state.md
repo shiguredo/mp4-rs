@@ -4,7 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-fmp4-sidx-error-advances-state
 - Polished: 2026-10-06
-- Deps-Open: 0112
+- Deps-Closed: 0112
 - Deps-Closed: 0111
 
 ## 目的

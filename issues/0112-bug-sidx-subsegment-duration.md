@@ -1,7 +1,7 @@
 # `Fmp4SegmentMuxer` の `sidx.references[0].subsegment_duration` がサンプル duration の和になっている
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-sidx-subsegment-duration
 - Polished: 2026-12-19
 
@@ -51,3 +51,21 @@ EPT は 20。サンプル duration の和は 200。次サブセグメントの�
 - `create_media_segment_metadata_with_sidx` の doc に、次セグメントの CTO と次サブセグメント内のより早い PTS を使わないこと、ストリーム最後では終端の presentation time ではなく直後の DTS を使うこと、差が負の場合と `u32` を超える場合のエラー、差のエラーでは内部状態を変更しないことを記載する。`referenced_size` のエラーの状態は issue 0115 の範囲とし、この doc の記述に含めない
 - 既存の wasm テスト `sidx の時間があふれる場合は内部状態を進めない` の `/subsegment_duration/` と状態不変の契約が維持される
 - `CHANGES.md` の develop に `[FIX]` エントリがある
+
+## 解決方法
+
+- `src/mux_fmp4_segment.rs`
+  - `subsegment_duration` を、参照トラックのこのセグメントの直後の DTS から `earliest_presentation_time` を引いた値に変更した
+  - `compute_earliest_presentation_time` が EPT と SAP の情報に加えて直後の DTS を返すようにし、参照トラックの duration の和の二重計算をなくした。累積 DTS の加算は `checked_add` で行い、`u64` を超える場合は `MuxError::Overflow` を返す
+  - 直後の DTS と EPT の差が負の場合は `MuxError::EncodeError(Error::invalid_data(...))` を返し、差を `u32` に変換できない場合も `MuxError::EncodeError(Error::invalid_data(...))` を返す。どちらも理由に `subsegment_duration` を含める
+  - 差の計算と範囲検査は `build_media_segment_bytes` より前に行い、エラー時に内部状態を変更しない
+  - `create_media_segment_metadata_with_sidx` の doc に、直後の DTS と EPT の差であること、8.16.3.3 の次サブセグメントの EPT や終端の presentation time ではなく直後の DTS を使う近似であること、次セグメントの CTO や次サブセグメント内のより早い PTS により仕様値と一致しないこと、差が負または `u32` を超える場合はエラーにし内部状態を変更しないことを記載した
+- `tests/test_mux_fmp4_segment.rs`
+  - 表の入力で EPT 20、`subsegment_duration` 180 になること、CTO が 0 の場合は duration の和のままであること、負 CTO で EPT が先頭 DTS より前なら duration の和より長くなることを確認するテストを追加または更新した
+  - 差が 0 の成功、差が負の場合の `EncodeError`、差が `u32` を超える場合の `EncodeError`、和が `u32` に収まるが差が `u32` を超える場合の `EncodeError`、和が `u32` を超えても差が収まる場合の成功をテストした
+  - 差のエラーでは、失敗直後に track が登録されていないことと、失敗後に作ったセグメント、init セグメント、mfra が失敗を経験していない muxer と一致することを確認した
+  - 参照トラック以外の duration が `subsegment_duration` に混入しないことを確認した
+- `pbt/tests/prop_fmp4_segment_mux_demux.rs`
+  - `leading_boxes_before_moof_are_skipped` で、sidx を付けるときは参照トラックの CTO を `0..=duration` に制限し、EPT が直後の DTS を超えないようにした。sidx を付けないときは従来の範囲を維持した
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、直後の DTS と EPT の差への変更、近似の限界、差のエラーと状態不変を記載した

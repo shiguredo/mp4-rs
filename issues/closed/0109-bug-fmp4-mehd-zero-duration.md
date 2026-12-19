@@ -1,7 +1,7 @@
 # `Fmp4SegmentMuxer` が全体長不明のまま `mehd.fragment_duration` に 0 を書く
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-fmp4-mehd-zero-duration
 - Polished: 2026-12-19
 - Refreshed: 2026-11-14
@@ -34,3 +34,15 @@ ISO/IEC 14496-12:2022 の 8.8.2.3 では、`fragment_duration` はフラグメ�
 - `Fmp4SegmentMuxer` の公開 API に `fragment_duration` や `mehd` を設定・更新するメソッドを追加していない
 - `CHANGES.md` の develop に `[FIX]` エントリがある
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する
+
+## 解決方法
+
+- `src/mux_fmp4_segment.rs`
+  - `Fmp4SegmentMuxer::build_init_moov` の `mvex_box.mehd_box` を `None` にし、全体長が確定しない init セグメントに `mehd` を出力しないようにした。`mvhd.duration` と `tkhd.duration` は 0 のまま
+  - 0 が全体長 0 の宣言になることを避ける理由として、ISO/IEC 14496-12:2022 の 8.8.2.1 / 8.8.2.3 と将来の改訂の可能性をコメントに記載する
+  - `init_segment_bytes` の doc に、`mehd` を含めず `mvhd.duration` と各 `tkhd.duration` を 0 にすることを記載する
+  - 使われなくなった `MehdBox` の import を削除する
+- `tests/test_mux_fmp4_segment.rs`
+  - `init_segment_has_no_mehd_and_zero_durations` を追加し、init セグメントの `mvex_box.mehd_box` が `None`、`trex_boxes` と `trak_boxes` が 1 件、`mvhd.duration` と `tkhd.duration` が 0 であることを確認する
+  - テストファイルのモジュール doc に確認内容を追記する
+- `CHANGES.md` の develop に `[FIX]` を追記し、`mvex` から `mehd` が消えて init セグメントのバイト列が変わることを記載する

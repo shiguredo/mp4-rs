@@ -354,6 +354,10 @@
   - `sample_count == 0` のエントリーを `sample_durations` / `sample_composition_offsets` に追加しない
   - この修正の前後で `duration` / `timestamp` / `composition_time_offset` の値は変わらないが、同値キーが複数あるときの選択位置の保証に依存しなくなる
   - @voluntas
+- [FIX] `Fmp4SegmentMuxer` が全体長不明のまま `mehd.fragment_duration` に 0 を書いていたのを修正する
+  - ISO/IEC 14496-12:2022 の 8.8.2.1 / 8.8.2.3 に従い、init セグメントに `mehd` を出力しない（常に省略する）
+  - このため init セグメントの `mvex` から `mehd` が消え、バイト列が変わる
+  - @voluntas
 
 ### misc
 

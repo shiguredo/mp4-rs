@@ -29,6 +29,9 @@ Rust で実装された依存 0 かつ Sans I/O な MP4 ファイルの mux/demu
   - <https://docs.rust-embedded.org/book/intro/no-std.html>
 - MP4 ファイルの mux/demux
 - Fragmented MP4 (fMP4) の mux/demux
+- CMAF (Common Media Application Format) の構造ブランド (`cmfc` / `cmfs`) 出力
+- CENC (Common Encryption) の暗号化情報を扱う fMP4 の mux/demux (Widevine / FairPlay などの DRM 向け)
+  - サンプルデータの暗号化・復号は行わない
 - 高レベル API の提供
 - WebAssembly API の提供
 - Windows / macOS / Linux 対応
@@ -151,6 +154,8 @@ gh skill install shiguredo/mp4-rs shiguredo-mp4
 - ISO/IEC 14496-14
 - ISO/IEC 14496-15
 - ISO/IEC 14496-30
+- ISO/IEC 23000-19
+- ISO/IEC 23001-7
 - 3GPP TS 26.245
 - [ITU-T H.264](https://www.itu.int/rec/T-REC-H.264/en)
 - [RFC 6184: RTP Payload Format for H.264 Video](https://www.rfc-editor.org/rfc/rfc6184)

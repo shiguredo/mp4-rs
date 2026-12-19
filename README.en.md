@@ -24,6 +24,9 @@ A zero-dependency, Sans I/O MP4 file mux/demux library implemented in Rust. It c
   - <https://docs.rust-embedded.org/book/intro/no-std.html>
 - MP4 file mux/demux
 - Fragmented MP4 (fMP4) mux/demux
+- CMAF (Common Media Application Format) structural brands (`cmfc` / `cmfs`) output
+- CENC (Common Encryption) encryption information for fMP4 mux/demux (for DRM systems such as Widevine and FairPlay)
+  - Does not encrypt or decrypt sample data
 - Provides high-level APIs
 - Provides WebAssembly APIs, including the npm package `@shiguredo/mp4`
 - Supports Windows / macOS / Linux
@@ -136,6 +139,8 @@ The npm package for `@shiguredo/mp4` is in the top-level `js/` directory. Instal
 - ISO/IEC 14496-14
 - ISO/IEC 14496-15
 - ISO/IEC 14496-30
+- ISO/IEC 23000-19
+- ISO/IEC 23001-7
 - 3GPP TS 26.245
 - [ITU-T H.264](https://www.itu.int/rec/T-REC-H.264/en)
 - [RFC 6184: RTP Payload Format for H.264 Video](https://www.rfc-editor.org/rfc/rfc6184)

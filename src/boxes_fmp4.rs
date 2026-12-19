@@ -304,6 +304,9 @@ pub struct TfhdBox {
     pub default_sample_flags: Option<SampleFlags>,
 
     /// 継続時間が空（サンプル 0 個相当）であることを示す
+    ///
+    /// ISO/IEC 14496-12:2022 の 8.8.7.1 では、`tfhd` または `trex` の既定のサンプル duration 分の
+    /// サンプルの無い時間を表す。8.8.8.1 では、このフラグが立つとき `trun` を持たない。
     pub duration_is_empty: bool,
 
     /// `base_data_offset` の既定値を moof の先頭にする

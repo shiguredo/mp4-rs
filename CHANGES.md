@@ -358,6 +358,13 @@
   - ISO/IEC 14496-12:2022 の 8.8.2.1 / 8.8.2.3 に従い、init セグメントに `mehd` を出力しない（常に省略する）
   - このため init セグメントの `mvex` から `mehd` が消え、バイト列が変わる
   - @voluntas
+- [FIX] `Fmp4SegmentDemuxer` と `Fmp4FileDemuxer` が `tfdt` の無いフラグメントの先頭 DTS を 0 にしていたのを修正する
+  - トラックごとに累積 DTS を保持し、`tfdt` の無いフラグメントは保持している累積 DTS を先頭 DTS にする
+  - `tfdt` があるフラグメントは、その `base_media_decode_time` を先頭 DTS とし、処理後の累積をその値とサンプル duration の和で更新する
+  - 同じ `moof` に同じトラックの `traf` が複数ある場合も、先に処理した `traf` の分を含める
+  - `duration-is-empty` の空き時間も累積 DTS に含める
+  - `Fmp4SegmentDemuxer::handle_media_segment` がエラーを返した場合は累積 DTS を更新しない
+  - @voluntas
 
 ### misc
 

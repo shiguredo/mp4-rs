@@ -104,8 +104,13 @@ pub struct Sample<'a> {
     ///
     /// 秒単位のタイムスタンプは、この値を `track.timescale` で割ることで求められる
     ///
-    /// なお、この値は「同じトラック内の前方に位置するサンプルの尺の累積値」を計算することで求めらている。
-    /// すなわち、この値は decode timestamp を表す。
+    /// なお、この値は decode timestamp を表す。
+    /// 非 fragmented MP4 では「同じトラック内の前方に位置するサンプルの尺の累積値」を
+    /// 計算することで求められている。
+    /// fMP4 では、`tfdt` のあるトラックフラグメントはその `base_media_decode_time` を先頭 DTS とし、
+    /// `tfdt` の無いトラックフラグメントは、同じトラックの先行する `tfdt` が無ければ 0 から、
+    /// あればその値から数えた累積 DTS を先頭 DTS とする。フラグメント内の 2 個目以降のサンプルは、
+    /// 直前のサンプルの duration を足した値になる。`duration-is-empty` の空き時間も含む。
     /// PTS は `timestamp + composition_time_offset` で計算できる。
     pub timestamp: u64,
 

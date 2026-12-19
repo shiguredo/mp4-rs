@@ -57,6 +57,14 @@ struct TrackRuntime {
     trex: TrexBox,
     current_sample_description_index: Option<u32>,
 
+    /// 次に `tfdt` の無い `traf` が始まるデコード時刻（累積 DTS）
+    ///
+    /// 初期値は 0。`tfdt` がある `traf` を処理した場合は、その `base_media_decode_time` に
+    /// その `traf` のサンプルの duration の和を足した値になる。`tfdt` が無い `traf` を
+    /// 処理した場合は、この値にその `traf` のサンプルの duration の和を足した値になる。
+    /// `duration-is-empty` の空き時間も含む。
+    next_decode_time: u64,
+
     /// 初期化セグメントの `stbl` にある `grouping_type` が `seig` の `sgpd`
     ///
     /// `traf` の `sbgp` が `1..=0x10000` の index で参照する。
@@ -236,6 +244,7 @@ impl Fmp4SegmentDemuxer {
                 sample_entries,
                 trex,
                 current_sample_description_index: None,
+                next_decode_time: 0,
                 seig_sgpd,
             });
         }
@@ -302,6 +311,13 @@ impl Fmp4SegmentDemuxer {
     /// `sample_entry` は各トラックの最初のサンプル、または
     /// sample description index が変わったサンプルでのみ `Some` になる。
     ///
+    /// 返す各サンプルの `timestamp` は、`tfdt` のあるトラックフラグメントではその
+    /// `base_media_decode_time` を、`tfdt` の無いトラックフラグメントでは、同じトラックの
+    /// 先行する `tfdt` が無ければ 0 から、あればその値から数えた累積 DTS を先頭 DTS とする。
+    /// 同じ `moof` 内に同じトラックの `traf` が複数ある場合は、先に処理した `traf` の
+    /// サンプル duration も含める。フラグメント内の 2 個目以降のサンプルは、直前のサンプルの
+    /// duration を足した値になる。`duration-is-empty` の空き時間も含める。
+    ///
     /// # 対応していないトラック
     ///
     /// [`handle_init_segment()`](Self::handle_init_segment) で読み飛ばしたトラックの `traf` からは
@@ -316,6 +332,10 @@ impl Fmp4SegmentDemuxer {
     /// 1 回の呼び出しで処理できるのは単一の `moof` + `mdat` ペアのみ。
     /// `mdat` の後ろに `moof` がある場合（入力に `moof` + `mdat` のペアが複数含まれる場合）や、
     /// `moof` の後ろで `mdat` より先に別の `moof` が出た場合はエラーになる。
+    ///
+    /// ISO/IEC 14496-12:2022 の 8.8.12.1 は、`tfdt` が先行するサンプルの duration の和を
+    /// 超える場合に直前サンプルの duration を延ばすことを定めているが、この実装ではその
+    /// 延長を行わない。
     ///
     /// 次の入力もエラーになる。
     ///
@@ -339,8 +359,8 @@ impl Fmp4SegmentDemuxer {
     ///
     /// エラーを返した場合も内部状態は変わらない。
     /// そのため、エラーの後も同じインスタンスを使い続けられる。
-    /// その後に渡したメディアセグメントで `sample_entry` が `Some` になるサンプルは、
-    /// エラーを返した呼び出しがなかった場合と同じになる。
+    /// その後に渡したメディアセグメントで `sample_entry` が `Some` になるサンプルと
+    /// `timestamp` は、エラーを返した呼び出しがなかった場合と同じになる。
     /// [`styp()`](Self::styp) が返す値も、エラーを返した呼び出しの前後で変わらない。
     pub fn handle_media_segment(&mut self, data: &[u8]) -> Result<Vec<Sample<'_>>, DemuxError> {
         self.handle_media_segment_inner(data, None)
@@ -475,7 +495,7 @@ impl Fmp4SegmentDemuxer {
             )));
         }
 
-        let (pending_samples, current_sample_description_indices) = {
+        let (pending_samples, current_sample_description_indices, next_decode_times) = {
             let track_infos = &self.track_infos;
             let track_runtimes = self
                 .track_runtimes
@@ -495,6 +515,13 @@ impl Fmp4SegmentDemuxer {
             let mut current_sample_description_indices: Vec<Option<u32>> = track_runtimes
                 .iter()
                 .map(|track_runtime| track_runtime.current_sample_description_index)
+                .collect();
+
+            // `tfdt` の無い `traf` の先頭 DTS に使う累積 DTS も、エラー時に `track_runtimes` の値を
+            // 変えないよう、作業用に複製する。
+            let mut next_decode_times: Vec<u64> = track_runtimes
+                .iter()
+                .map(|track_runtime| track_runtime.next_decode_time)
                 .collect();
 
             let mut pending_samples = Vec::new();
@@ -554,16 +581,20 @@ impl Fmp4SegmentDemuxer {
                     track_runtime.seig_sgpd.as_ref(),
                 )?;
 
+                // `tfdt` がある場合はその値を先頭 DTS にし、無い場合はこのトラックの累積 DTS を使う。
+                // ISO/IEC 14496-12:2022 の 8.8.12.1 / 8.8.12.3 は、`tfdt` が任意であることと、
+                // その値がトラックフラグメント先頭の絶対デコード時刻であることを定めている。
+                // 将来の改訂で仕様が変わる可能性がある。
                 let base_media_decode_time = traf
                     .tfdt_box
                     .as_ref()
                     .map(|tfdt_box| tfdt_box.base_media_decode_time)
-                    .unwrap_or(0);
+                    .unwrap_or(next_decode_times[track_index]);
 
                 let base_data_offset =
                     traf_base_data_offset(traf, moof_offset, prev_traf_data_end, file_offset)?;
 
-                let mut trun_decode_time = base_media_decode_time;
+                let mut traf_decode_time = base_media_decode_time;
                 let mut traf_data_end = base_data_offset;
                 let mut prev_trun_data_end: Option<usize> = None;
                 let mut traf_sample_index = 0usize;
@@ -651,7 +682,7 @@ impl Fmp4SegmentDemuxer {
                             track_index,
                             sample_entry_index,
                             emit_sample_entry,
-                            timestamp: trun_decode_time,
+                            timestamp: traf_decode_time,
                             duration,
                             keyframe,
                             data_offset: sample_data_offset as u64,
@@ -664,7 +695,7 @@ impl Fmp4SegmentDemuxer {
                             Some(sample_description_index);
                         emit_sample_entry = false;
 
-                        trun_decode_time = trun_decode_time
+                        traf_decode_time = traf_decode_time
                             .checked_add(duration as u64)
                             .ok_or_else(|| {
                                 DemuxError::DecodeError(Error::invalid_data(
@@ -678,15 +709,42 @@ impl Fmp4SegmentDemuxer {
                     traf_data_end = traf_data_end.max(sample_data_offset);
                 }
 
+                // ISO/IEC 14496-12:2022 の 8.8.7.1 の `duration-is-empty` は、`tfhd` または
+                // `trex` の既定 duration 分のサンプルの無い時間を表す。8.8.8.1 は
+                // `duration-is-empty` の場合に `trun` を持たないと定めるため、`trun` が
+                // 共存する不正入力ではサンプルを処理し、空き時間は加算しない。`trun` の無い
+                // `traf` で空き時間を累積 DTS に足す。将来の改訂で仕様が変わる可能性がある。
+                if traf.tfhd_box.duration_is_empty && traf.trun_boxes.is_empty() {
+                    let empty_duration = traf
+                        .tfhd_box
+                        .default_sample_duration
+                        .unwrap_or(track_runtime.trex.default_sample_duration);
+                    traf_decode_time = traf_decode_time
+                        .checked_add(u64::from(empty_duration))
+                        .ok_or_else(|| {
+                            DemuxError::DecodeError(Error::invalid_data(
+                                "duration-is-empty decode time overflow",
+                            ))
+                        })?;
+                }
+
+                // この `traf` までの累積 DTS を、次に `tfdt` の無い `traf` の
+                // 先頭 DTS として作業用に保持する。
+                next_decode_times[track_index] = traf_decode_time;
+
                 prev_traf_data_end = Some(traf_data_end);
             }
 
-            (pending_samples, current_sample_description_indices)
+            (
+                pending_samples,
+                current_sample_description_indices,
+                next_decode_times,
+            )
         };
 
         // `mdat` の後ろも、入力の末尾まで `moof` 以外のトップレベルボックスを読み飛ばす。
         // この検査を `traf` のループの後ろに置くのは、エラーを返した場合に内部状態を変えないためである
-        // （作業用の sample description index の書き戻しは、この検査より後ろにある）。
+        // （作業用の sample description index と累積 DTS の書き戻しは、この検査より後ろにある）。
         // 32 ビットの size=0 のボックスは、4.2.2 によりコンテナの最後のボックスなので、
         // 入力の末尾まで続くものとして受け付ける（`Fmp4FileDemuxer` が `mdat` の後ろの size=0 を受け付けるのと揃える）。
         // size=1 + largesize=0 は仕様上の意味が定められておらず、読み飛ばし先を決められない。
@@ -725,7 +783,7 @@ impl Fmp4SegmentDemuxer {
             trailing_offset = next_offset;
         }
 
-        // ここより後でエラーを返すことはないので、作業用の sample description index を書き戻す
+        // ここより後でエラーを返すことはないので、作業用の sample description index と累積 DTS を書き戻す。
         let track_runtimes = self
             .track_runtimes
             .as_mut()
@@ -735,6 +793,9 @@ impl Fmp4SegmentDemuxer {
             .zip(current_sample_description_indices)
         {
             track_runtime.current_sample_description_index = sample_description_index;
+        }
+        for (track_runtime, next_decode_time) in track_runtimes.iter_mut().zip(next_decode_times) {
+            track_runtime.next_decode_time = next_decode_time;
         }
         // 先頭の `styp` も、すべての検証が通った後にまとめて書き戻す。
         // これにより、エラーを返した呼び出しの前後で `styp()` の値が変わらない

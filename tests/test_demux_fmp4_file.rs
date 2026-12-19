@@ -23,6 +23,9 @@
 //!
 //! CENC (DRM) の初期化データについては、`pssh` を保持した init セグメントを含むファイルで
 //! `pssh_boxes()` が init セグメントの `pssh` を返すことを確認する。
+//!
+//! `tfdt` の無いセグメントの `timestamp` が、内部の `Fmp4SegmentDemuxer` の累積 DTS に
+//! なることを確認する。
 
 use std::num::NonZeroU32;
 
@@ -608,5 +611,52 @@ fn pssh_boxes_returns_init_segment_pssh_boxes() {
         sample_sizes,
         vec![payload.len()],
         "メディアセグメントのサンプルが 1 個だけ取り出せるべき"
+    );
+}
+
+// ===== tfdt のテスト =====
+
+/// `tfdt` の無いセグメントの `timestamp` が、直前のセグメントの累積 DTS になること
+///
+/// 1 個目のセグメントの `tfdt` を 90000 にし、2 個目のセグメントの `tfdt` を削除する。
+/// 2 個目の先頭 `timestamp` が 93000 になることで、`Fmp4FileDemuxer` が内部の
+/// `Fmp4SegmentDemuxer` の累積 DTS を使うことを確認する。
+#[test]
+fn tfdt_absent_segment_uses_accumulated_decode_time() {
+    let (init_segment, first_segment) = build_init_and_media_segments();
+    let first_segment = rewrite_media_segment_moof(&first_segment, |moof_box| {
+        moof_box.traf_boxes[0].tfdt_box = Some(TfdtBox {
+            version: 1,
+            base_media_decode_time: 90_000,
+        });
+    });
+
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let mut second_segment = muxer
+        .create_media_segment_metadata(&[create_video_sample(16)])
+        .expect("メディアセグメントの作成に失敗した");
+    second_segment.extend_from_slice(&[0u8; 16]);
+    let second_segment = rewrite_media_segment_moof(&second_segment, |moof_box| {
+        moof_box.traf_boxes[0].tfdt_box = None;
+    });
+
+    let mut file_data = init_segment;
+    file_data.extend_from_slice(&first_segment);
+    file_data.extend_from_slice(&second_segment);
+
+    let mut demuxer = Fmp4FileDemuxer::new();
+    let mut timestamps = Vec::new();
+    loop {
+        match demuxer.next_sample() {
+            Ok(Some(sample)) => timestamps.push(sample.timestamp),
+            Ok(None) => break,
+            Err(DemuxError::InputRequired(_)) => feed_required_input(&mut demuxer, &file_data),
+            Err(error) => panic!("next_sample エラー: {error}"),
+        }
+    }
+    assert_eq!(
+        timestamps,
+        vec![90_000, 93_000],
+        "tfdt の無いセグメントの timestamp が累積 DTS になっていない"
     );
 }

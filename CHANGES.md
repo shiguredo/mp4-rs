@@ -328,6 +328,11 @@
 - [FIX] fMP4 の `traf` サンプル数合計のオーバーフローを防ぐ
   - `Fmp4SegmentDemuxer` が複数の `trun` の `sample_count` を合計するときに `checked_add` を使い、32-bit 環境で合計が `usize` の上限を超える入力を `InvalidData` にする
   - @voluntas
+- [FIX] `seig` エントリーの constant IV の有無条件と保護パラメーターの検証を仕様に合わせる
+  - constant IV は `Per_Sample_IV_Size` が 0 のとき `isProtected` の値にかかわらず存在する。これまでは `isProtected` が 1 の場合だけ読んでいた
+  - `isProtected = 0` で `Per_Sample_IV_Size` が 0 以外の入力と、`Per_Sample_IV_Size = 0` で constant IV が無い入力を拒否する
+  - `SeigEntry::encode_to_vec` / `encode_into` / `encoded_size` でも `isProtected` / `Per_Sample_IV_Size` / constant IV の整合を検査する
+  - @voluntas
 
 ### misc
 

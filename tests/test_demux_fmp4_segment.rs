@@ -40,6 +40,11 @@
 //! CENC (DRM) の初期化データについては、`pssh` を保持した init セグメントと `Encv` / `Enca` を
 //! 使ったメディアセグメントを組み立て、`pssh_boxes()` と各トラックの最初のサンプルの
 //! `sample_entry` を確認する。
+//!
+//! `tfdt` の無いトラックフラグメントの先頭 DTS が、トラックごとの累積 DTS になることを単体テストで確認する。
+//! 同じ `moof` 内の複数 `traf`、`tfdt` の無いフラグメントが連続する場合、複数サンプルの duration の和、
+//! トラックごとの独立、最初のフラグメントの 0、`tfdt` による累積の上書き、空の `traf`、
+//! `duration-is-empty` の空き時間、エラー時の累積 DTS 不変も対象にする。
 
 use std::num::NonZeroU32;
 
@@ -103,26 +108,34 @@ fn create_video_sample(data_size: usize) -> Sample {
     }
 }
 
+/// payload が `data_size` バイトの音声サンプル 1 個分の `Sample` を組み立てる
+///
+/// `data_offset` はメディアセグメント内のサンプルデータ開始位置とする。
+/// 時刻の累積を確認するテストに使うため、サンプルエントリーは最小の `UnknownBox` にする。
+fn create_audio_sample(data_offset: u64, data_size: usize) -> Sample {
+    Sample {
+        encryption_info: None,
+        track_kind: TrackKind::Audio,
+        timescale: NonZeroU32::new(AUDIO_TIMESCALE).expect("タイムスケールは非ゼロ"),
+        sample_entry: Some(SampleEntry::Unknown(UnknownBox {
+            box_type: BoxType::Normal(*b"test"),
+            box_size: BoxSize::U32(8),
+            payload: Vec::new(),
+        })),
+        duration: 1000,
+        keyframe: true,
+        composition_time_offset: None,
+        data_offset,
+        data_size,
+    }
+}
+
 /// 正当な init セグメントとメディアセグメント（`moof` + `mdat` payload 付き）を組み立てる
 ///
 /// demux 側の検証では構文的に正しいバイト列が必要なため、別 muxer の公開 API だけで生成する。
 fn build_init_and_media_segments() -> (Vec<u8>, Vec<u8>) {
-    // payload 長はこのファイルで検証するエラーパスには無関係の任意値。
-    // `mdat` のヘッダーは payload サイズに応じて 8 / 16 バイトを選ぶため、
-    // `u32::MAX - 8` を超えない範囲であれば境界の選択に影響しない。
-    let payload = [0u8; 16];
-
-    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
-    let mut media_segment = muxer
-        .create_media_segment_metadata(&[create_video_sample(payload.len())])
-        .expect("media セグメントの作成に失敗した");
-    media_segment.extend_from_slice(&payload);
-
-    let init_segment = muxer
-        .init_segment_bytes()
-        .expect("init セグメントの作成に失敗した");
-
-    (init_segment, media_segment)
+    let (init_segment, mut segments) = build_media_segments(1);
+    (init_segment, segments.remove(0))
 }
 
 /// メディアセグメントを `moof` と、それに続くバイト列（`mdat` 以降）に分ける
@@ -208,6 +221,140 @@ fn rewrite_media_segment_moof(media_segment: &[u8], f: impl FnOnce(&mut MoofBox)
     );
     rewritten.extend_from_slice(&media_segment[moof_box_size..]);
     rewritten
+}
+
+/// 1 サンプルのメディアセグメントを指定個数組み立て、init セグメントと各セグメントを返す
+///
+/// 各セグメントは duration 3000 の映像サンプル 1 個を含み、payload は 16 バイトの 0 とする。
+fn build_media_segments(count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let sample = create_video_sample(16);
+    let mut segments = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut segment = muxer
+            .create_media_segment_metadata(std::slice::from_ref(&sample))
+            .expect("メディアセグメントの作成に失敗した");
+        segment.extend_from_slice(&[0u8; 16]);
+        segments.push(segment);
+    }
+    let init_segment = muxer
+        .init_segment_bytes()
+        .expect("init セグメントの作成に失敗した");
+    (init_segment, segments)
+}
+
+/// 指定した duration の映像サンプルを持つメディアセグメントと init セグメントを返す
+///
+/// 各サンプルの payload は 16 バイトの 0 とし、data_offset は先頭から連続させる。
+fn build_video_segment_with_durations(durations: &[u32]) -> (Vec<u8>, Vec<u8>) {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let mut samples = Vec::with_capacity(durations.len());
+    for (index, &duration) in durations.iter().enumerate() {
+        let mut sample = create_video_sample(16);
+        sample.duration = duration;
+        sample.data_offset = (index * 16) as u64;
+        samples.push(sample);
+    }
+    let mut segment = muxer
+        .create_media_segment_metadata(&samples)
+        .expect("メディアセグメントの作成に失敗した");
+    segment.extend_from_slice(&vec![0u8; 16 * durations.len()]);
+    let init_segment = muxer
+        .init_segment_bytes()
+        .expect("init セグメントの作成に失敗した");
+    (init_segment, segment)
+}
+
+/// 映像と音声の 2 トラックを持つメディアセグメントを指定個数組み立て、init セグメントと各セグメントを返す
+///
+/// 各セグメントは映像 1 サンプル（duration 3000）と音声 1 サンプル（duration 1000）を持ち、
+/// payload は 32 バイトの 0 とする。
+fn build_video_and_audio_segments(count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let video_sample = create_video_sample(16);
+    let audio_sample = create_audio_sample(16, 16);
+    let mut segments = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut segment = muxer
+            .create_media_segment_metadata(&[video_sample.clone(), audio_sample.clone()])
+            .expect("メディアセグメントの作成に失敗した");
+        segment.extend_from_slice(&[0u8; 32]);
+        segments.push(segment);
+    }
+    let init_segment = muxer
+        .init_segment_bytes()
+        .expect("init セグメントの作成に失敗した");
+    (init_segment, segments)
+}
+
+/// メディアセグメントの `tfdt` を指定した値に書き換える。`None` なら `tfdt` を削除する
+///
+/// 1 トラック 1 `traf` の muxer 出力を前提にする。
+fn rewrite_tfdt(media_segment: &[u8], tfdt: Option<u64>) -> Vec<u8> {
+    rewrite_media_segment_moof(media_segment, |moof_box| {
+        assert_eq!(
+            moof_box.traf_boxes.len(),
+            1,
+            "1 トラックのメディアセグメントを期待した"
+        );
+        let traf_box = &mut moof_box.traf_boxes[0];
+        match tfdt {
+            Some(value) => {
+                traf_box
+                    .tfdt_box
+                    .as_mut()
+                    .expect("muxer は traf に tfdt を出力する")
+                    .base_media_decode_time = value;
+            }
+            None => {
+                traf_box.tfdt_box = None;
+            }
+        }
+    })
+}
+
+/// muxer が出力した 2 サンプルの `moof` を、同じトラックの 2 つの `traf` に分ける
+///
+/// 1 つ目の `traf` に 1 サンプル目、2 つ目の `traf` に 2 サンプル目を入れ、2 つ目の `tfdt` を
+/// 削除する。2 つ目の `trun.data_offset` は 1 サンプル目のサイズだけ進める。
+fn split_trun_into_two_trafs_without_second_tfdt(moof_box: &mut MoofBox, first_tfdt: u64) {
+    assert_eq!(
+        moof_box.traf_boxes.len(),
+        1,
+        "muxer 出力の traf が 1 つでない"
+    );
+    let mut first_traf_box = moof_box.traf_boxes.remove(0);
+    assert_eq!(
+        first_traf_box.trun_boxes.len(),
+        1,
+        "muxer 出力の trun が 1 つでない"
+    );
+    let mut second_traf_box = first_traf_box.clone();
+    let (first_sample_size, second_samples) = match &mut first_traf_box.trun_boxes[0].samples {
+        TrunSamples::PerSample(samples) => {
+            assert_eq!(samples.len(), 2, "2 サンプルの trun を期待した");
+            let first_sample_size = samples[0]
+                .size
+                .expect("muxer は trun にサンプルサイズを書く");
+            (first_sample_size, samples.split_off(1))
+        }
+        TrunSamples::CountOnly(_) => panic!("muxer は trun にサンプルごとの値を書く"),
+    };
+    second_traf_box.trun_boxes[0].samples = TrunSamples::PerSample(second_samples);
+    let first_data_offset = first_traf_box.trun_boxes[0]
+        .data_offset
+        .expect("muxer は trun に data_offset を書く");
+    second_traf_box.trun_boxes[0].data_offset = Some(
+        i32::try_from(i64::from(first_data_offset) + i64::from(first_sample_size))
+            .expect("2 つ目の traf の data_offset は i32 に収まる"),
+    );
+    second_traf_box.tfdt_box = None;
+    first_traf_box
+        .tfdt_box
+        .as_mut()
+        .expect("muxer は traf に tfdt を出力する")
+        .base_media_decode_time = first_tfdt;
+    moof_box.traf_boxes = vec![first_traf_box, second_traf_box];
 }
 
 /// 32-bit 環境で `traf` の `trun` のサンプル数合計が `usize` の上限を超える場合に
@@ -4235,5 +4382,502 @@ fn styp_is_unchanged_when_media_segment_decoding_fails() {
         demuxer.styp(),
         Some(&kept_styp),
         "エラーを返した呼び出しで styp() の値が変わった"
+    );
+}
+
+// ===== tfdt のテスト =====
+
+/// `tfdt` の無いフラグメントの先頭 DTS が、直前の `tfdt` とそれ以降のサンプル duration の和に
+/// よる累積 DTS になること
+///
+/// 1 個目の `tfdt` を 90000 にし、2 個目と 3 個目の `tfdt` を削除する。2 個目と 3 個目の
+/// 先頭 `timestamp` が 93000、96000 になることで、呼び出しをまたいだ累積と、`tfdt` の無い
+/// フラグメントが続く場合の累積を確認する。
+#[test]
+fn tfdt_absent_fragments_use_accumulated_decode_time() {
+    let (init_segment, segments) = build_media_segments(3);
+    let first = rewrite_tfdt(&segments[0], Some(90_000));
+    let second = rewrite_tfdt(&segments[1], None);
+    let third = rewrite_tfdt(&segments[2], None);
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+
+    let samples = demuxer
+        .handle_media_segment(&first)
+        .expect("tfdt のあるメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples.len(),
+        1,
+        "1 個目のセグメントのサンプル数が 1 でない"
+    );
+    assert_eq!(
+        samples[0].timestamp, 90_000,
+        "1 個目の先頭 timestamp が tfdt と一致しない"
+    );
+
+    let samples = demuxer
+        .handle_media_segment(&second)
+        .expect("1 個目の後に続く tfdt の無いメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples.len(),
+        1,
+        "2 個目のセグメントのサンプル数が 1 でない"
+    );
+    assert_eq!(
+        samples[0].timestamp, 93_000,
+        "2 個目の先頭 timestamp が 1 個目の tfdt と duration の和と一致しない"
+    );
+
+    let samples = demuxer
+        .handle_media_segment(&third)
+        .expect("2 個目の後に続く tfdt の無いメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples.len(),
+        1,
+        "3 個目のセグメントのサンプル数が 1 でない"
+    );
+    assert_eq!(
+        samples[0].timestamp, 96_000,
+        "3 個目の先頭 timestamp が 1 個目の tfdt と 2 個目までの duration の和と一致しない"
+    );
+}
+
+/// `tfdt` が以前の累積より小さい値に切り替わったとき、累積がその値で上書きされること
+///
+/// 1 個目を `tfdt` 90000、2 個目を `tfdt` 0、3 個目を `tfdt` なしにする。3 個目の先頭
+/// `timestamp` が 2 個目の `tfdt` と duration の和である 3000 になることを確認する。
+#[test]
+fn tfdt_overwrites_accumulated_decode_time() {
+    let (init_segment, segments) = build_media_segments(3);
+    let first = rewrite_tfdt(&segments[0], Some(90_000));
+    let second = rewrite_tfdt(&segments[1], Some(0));
+    let third = rewrite_tfdt(&segments[2], None);
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let samples = demuxer
+        .handle_media_segment(&first)
+        .expect("1 個目のメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples[0].timestamp, 90_000,
+        "1 個目の先頭 timestamp が tfdt と一致しない"
+    );
+    let samples = demuxer
+        .handle_media_segment(&second)
+        .expect("2 個目のメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples[0].timestamp, 0,
+        "tfdt が以前の累積より小さいとき、2 個目の先頭 timestamp が tfdt に上書きされない"
+    );
+    let samples = demuxer
+        .handle_media_segment(&third)
+        .expect("3 個目のメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples[0].timestamp, 3_000,
+        "3 個目の先頭 timestamp が 2 個目の tfdt と duration の和と一致しない"
+    );
+}
+
+/// `tfdt` の無いフラグメントの先頭 DTS が、直前のフラグメントの全サンプルの duration の和を
+/// 含むこと
+///
+/// 1 個目のフラグメントに duration 1000 と 2000 の 2 サンプル、2 個目に duration 3000 の
+/// 1 サンプルを置き、1 個目の `tfdt` を 90000 にして 2 個目の `tfdt` を削除する。
+/// 1 個目内の 2 サンプル目の `timestamp` と、2 個目の先頭 `timestamp` が、全サンプルの
+/// duration の和を反映することを確認する。
+#[test]
+fn tfdt_absent_next_fragment_uses_all_sample_durations() {
+    let (init_segment, first_segment) = build_video_segment_with_durations(&[1_000, 2_000]);
+    let (_, second_segment) = build_video_segment_with_durations(&[3_000]);
+    let first = rewrite_tfdt(&first_segment, Some(90_000));
+    let second = rewrite_tfdt(&second_segment, None);
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+
+    let samples = demuxer
+        .handle_media_segment(&first)
+        .expect("2 サンプルを持つメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples.len(),
+        2,
+        "1 個目のセグメントのサンプル数が 2 でない"
+    );
+    assert_eq!(
+        samples[0].timestamp, 90_000,
+        "1 個目の 1 サンプル目の timestamp が tfdt と一致しない"
+    );
+    assert_eq!(
+        samples[1].timestamp, 91_000,
+        "1 個目の 2 サンプル目の timestamp が 1 サンプル目の duration を反映していない"
+    );
+
+    let samples = demuxer
+        .handle_media_segment(&second)
+        .expect("2 個目のメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples.len(),
+        1,
+        "2 個目のセグメントのサンプル数が 1 でない"
+    );
+    assert_eq!(
+        samples[0].timestamp, 93_000,
+        "2 個目の先頭 timestamp が 1 個目の全サンプルの duration の和と一致しない"
+    );
+}
+
+/// `tfdt` の無いフラグメントの累積 DTS がトラックごとに独立していること
+///
+/// 映像と音声の 2 トラックを持つ 2 つのフラグメントで、1 個目の `tfdt` を映像 90000、
+/// 音声 50000 にし、2 個目の `tfdt` を両方削除する。2 個目の先頭 `timestamp` が映像 93000、
+/// 音声 51000 になることで、トラックごとに別の累積 DTS を持つことを確認する。
+#[test]
+fn tfdt_absent_fragments_keep_per_track_decode_time() {
+    let (init_segment, segments) = build_video_and_audio_segments(2);
+    let first = rewrite_media_segment_moof(&segments[0], |moof_box| {
+        for traf_box in &mut moof_box.traf_boxes {
+            let base = match traf_box.tfhd_box.track_id {
+                1 => 90_000,
+                2 => 50_000,
+                track_id => panic!("想定していない track_id={track_id}"),
+            };
+            traf_box
+                .tfdt_box
+                .as_mut()
+                .expect("muxer は traf に tfdt を出力する")
+                .base_media_decode_time = base;
+        }
+    });
+    let second = rewrite_media_segment_moof(&segments[1], |moof_box| {
+        for traf_box in &mut moof_box.traf_boxes {
+            traf_box.tfdt_box = None;
+        }
+    });
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+
+    let samples = demuxer
+        .handle_media_segment(&first)
+        .expect("2 トラックを持つ 1 個目のメディアセグメントの処理に失敗した");
+    let video = samples
+        .iter()
+        .find(|sample| sample.track.kind == TrackKind::Video)
+        .expect("映像トラックのサンプルが見つからない");
+    let audio = samples
+        .iter()
+        .find(|sample| sample.track.kind == TrackKind::Audio)
+        .expect("音声トラックのサンプルが見つからない");
+    assert_eq!(
+        video.timestamp, 90_000,
+        "映像トラックの先頭 timestamp が tfdt と一致しない"
+    );
+    assert_eq!(
+        audio.timestamp, 50_000,
+        "音声トラックの先頭 timestamp が tfdt と一致しない"
+    );
+
+    let samples = demuxer
+        .handle_media_segment(&second)
+        .expect("2 トラックを持つ 2 個目のメディアセグメントの処理に失敗した");
+    let video = samples
+        .iter()
+        .find(|sample| sample.track.kind == TrackKind::Video)
+        .expect("映像トラックのサンプルが見つからない");
+    let audio = samples
+        .iter()
+        .find(|sample| sample.track.kind == TrackKind::Audio)
+        .expect("音声トラックのサンプルが見つからない");
+    assert_eq!(
+        video.timestamp, 93_000,
+        "映像トラックの 2 個目の先頭 timestamp が 1 個目の duration の和と一致しない"
+    );
+    assert_eq!(
+        audio.timestamp, 51_000,
+        "音声トラックの 2 個目の先頭 timestamp が 1 個目の duration の和と一致しない"
+    );
+}
+
+/// `tfdt` の無い最初のフラグメントの先頭 `timestamp` が 0 のままであること
+#[test]
+fn tfdt_absent_first_fragment_starts_at_zero() {
+    let (init_segment, segments) = build_media_segments(1);
+    let no_tfdt = rewrite_tfdt(&segments[0], None);
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let samples = demuxer
+        .handle_media_segment(&no_tfdt)
+        .expect("tfdt の無い最初のメディアセグメントの処理に失敗した");
+    assert_eq!(samples.len(), 1, "サンプル数が 1 でない");
+    assert_eq!(
+        samples[0].timestamp, 0,
+        "tfdt の無い最初のフラグメントの先頭 timestamp が 0 でない"
+    );
+}
+
+/// 同じ `moof` の 2 番目の `traf` が `tfdt` を持たないとき、1 番目の `traf` の分を含めた DTS になること
+#[test]
+fn same_moof_second_traf_without_tfdt_uses_first_traf_decode_time() {
+    let (init_segment, segment) = build_video_segment_with_durations(&[3_000, 3_000]);
+    let rewritten = rewrite_media_segment_moof(&segment, |moof_box| {
+        split_trun_into_two_trafs_without_second_tfdt(moof_box, 90_000);
+    });
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let samples = demuxer
+        .handle_media_segment(&rewritten)
+        .expect("同じ moof に同じトラックの traf が 2 つあるメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples.len(),
+        2,
+        "同じ moof の 2 つの traf のサンプル数が 2 でない"
+    );
+    assert_eq!(
+        samples[0].timestamp, 90_000,
+        "1 番目の traf の先頭 timestamp が tfdt と一致しない"
+    );
+    assert_eq!(
+        samples[1].timestamp, 93_000,
+        "2 番目の traf の先頭 timestamp が 1 番目の traf の tfdt と duration の和と一致しない"
+    );
+}
+
+/// サンプルの無い `traf` に `tfdt` があるとき、その値が次の `tfdt` の無いフラグメントの
+/// 先頭 DTS になること
+///
+/// 1 個目のセグメントの `traf` からサンプルを除き、`tfdt` を 90000 にする。2 個目の
+/// `tfdt` を削除し、その先頭 `timestamp` が 90000 になることを確認する。
+#[test]
+fn empty_traf_with_tfdt_sets_following_decode_time() {
+    let (init_segment, segments) = build_media_segments(2);
+    let empty_with_tfdt = rewrite_media_segment_moof(&segments[0], |moof_box| {
+        assert_eq!(
+            moof_box.traf_boxes.len(),
+            1,
+            "1 トラックのメディアセグメントを期待した"
+        );
+        let traf_box = &mut moof_box.traf_boxes[0];
+        let TrunSamples::PerSample(samples) = &mut traf_box.trun_boxes[0].samples else {
+            panic!("muxer は trun にサンプルごとの値を書く");
+        };
+        samples.clear();
+        traf_box
+            .tfdt_box
+            .as_mut()
+            .expect("muxer は traf に tfdt を出力する")
+            .base_media_decode_time = 90_000;
+    });
+    let second = rewrite_tfdt(&segments[1], None);
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let samples = demuxer
+        .handle_media_segment(&empty_with_tfdt)
+        .expect("サンプルの無い traf を持つメディアセグメントの処理に失敗した");
+    assert!(
+        samples.is_empty(),
+        "サンプルの無い traf からサンプルが返った"
+    );
+    let samples = demuxer
+        .handle_media_segment(&second)
+        .expect("サンプルの無い traf の後に続くメディアセグメントの処理に失敗した");
+    assert_eq!(samples.len(), 1, "サンプル数が 1 でない");
+    assert_eq!(
+        samples[0].timestamp, 90_000,
+        "サンプルの無い traf の tfdt が次の先頭 timestamp に反映されていない"
+    );
+}
+
+/// `duration-is-empty` の空き時間が累積 DTS に含まれること
+///
+/// 1 個目のセグメントを `tfdt` 90000 のサンプル 1 個（duration 3000）にし、2 個目の
+/// セグメントを `tfdt` なしの `duration-is-empty`（空き時間 2000）にする。3 個目の
+/// `tfdt` を削除し、その先頭 `timestamp` が 95000 になることを確認する。
+#[test]
+fn duration_is_empty_traf_advances_decode_time() {
+    let (init_segment, segments) = build_media_segments(3);
+    let first = rewrite_tfdt(&segments[0], Some(90_000));
+    let empty = rewrite_media_segment_moof(&segments[1], |moof_box| {
+        assert_eq!(
+            moof_box.traf_boxes.len(),
+            1,
+            "1 トラックのメディアセグメントを期待した"
+        );
+        let traf_box = &mut moof_box.traf_boxes[0];
+        traf_box.tfdt_box = None;
+        traf_box.tfhd_box.duration_is_empty = true;
+        traf_box.tfhd_box.default_sample_duration = Some(2_000);
+        traf_box.trun_boxes.clear();
+    });
+    let second = rewrite_tfdt(&segments[2], None);
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let samples = demuxer
+        .handle_media_segment(&first)
+        .expect("1 個目のメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples[0].timestamp, 90_000,
+        "1 個目の先頭 timestamp が tfdt と一致しない"
+    );
+
+    let samples = demuxer
+        .handle_media_segment(&empty)
+        .expect("duration-is-empty のメディアセグメントの処理に失敗した");
+    assert!(
+        samples.is_empty(),
+        "duration-is-empty の traf からサンプルが返った"
+    );
+
+    let samples = demuxer
+        .handle_media_segment(&second)
+        .expect("duration-is-empty の後に続くメディアセグメントの処理に失敗した");
+    assert_eq!(samples.len(), 1, "サンプル数が 1 でない");
+    assert_eq!(
+        samples[0].timestamp, 95_000,
+        "duration-is-empty の空き時間が次の先頭 timestamp に反映されていない"
+    );
+}
+
+/// `duration-is-empty` の空き時間が `trex` の既定 duration から決まること
+///
+/// init セグメントの `trex.default_sample_duration` を 2000 にし、2 個目のセグメントの
+/// `tfhd.default_sample_duration` を設定しない。3 個目の `tfdt` を削除し、その先頭
+/// `timestamp` が 95000 になることを確認する。
+#[test]
+fn duration_is_empty_uses_trex_default_sample_duration() {
+    let (init_segment, segments) = build_media_segments(3);
+    let init_segment = rewrite_init_segment(&init_segment, |moov_box| {
+        moov_box
+            .mvex_box
+            .as_mut()
+            .expect("muxer は moov に mvex を出力する")
+            .trex_boxes[0]
+            .default_sample_duration = 2_000;
+    });
+    let first = rewrite_tfdt(&segments[0], Some(90_000));
+    let empty = rewrite_media_segment_moof(&segments[1], |moof_box| {
+        assert_eq!(
+            moof_box.traf_boxes.len(),
+            1,
+            "1 トラックのメディアセグメントを期待した"
+        );
+        let traf_box = &mut moof_box.traf_boxes[0];
+        traf_box.tfdt_box = None;
+        traf_box.tfhd_box.duration_is_empty = true;
+        assert_eq!(
+            traf_box.tfhd_box.default_sample_duration, None,
+            "muxer は tfhd に default_sample_duration を書かない"
+        );
+        traf_box.trun_boxes.clear();
+    });
+    let second = rewrite_tfdt(&segments[2], None);
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let samples = demuxer
+        .handle_media_segment(&first)
+        .expect("1 個目のメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples[0].timestamp, 90_000,
+        "1 個目の先頭 timestamp が tfdt と一致しない"
+    );
+
+    let samples = demuxer
+        .handle_media_segment(&empty)
+        .expect("duration-is-empty のメディアセグメントの処理に失敗した");
+    assert!(
+        samples.is_empty(),
+        "duration-is-empty の traf からサンプルが返った"
+    );
+
+    let samples = demuxer
+        .handle_media_segment(&second)
+        .expect("duration-is-empty の後に続くメディアセグメントの処理に失敗した");
+    assert_eq!(samples.len(), 1, "サンプル数が 1 でない");
+    assert_eq!(
+        samples[0].timestamp, 95_000,
+        "trex の既定 duration が duration-is-empty の空き時間に反映されていない"
+    );
+}
+
+/// エラーを返した呼び出しが、累積 DTS を進めないこと
+///
+/// 1 個目の正しいセグメントで累積 DTS を 3000 にした後、有効な `traf` の後ろに 2 つ目の
+/// `moof` を置いて `mdat` の後ろでエラーにする。同じエラー入力を再試行した後に `tfdt` の
+/// 無い正しいセグメントを渡し、その先頭 `timestamp` が 3000 のままであることを確認する。
+#[test]
+fn media_segment_error_does_not_advance_decode_time() {
+    let (init_segment, segments) = build_media_segments(3);
+    let first = rewrite_tfdt(&segments[0], None);
+    let second = rewrite_tfdt(&segments[1], None);
+    let mut invalid = second.clone();
+    invalid.extend_from_slice(&segments[2]);
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let samples = demuxer
+        .handle_media_segment(&first)
+        .expect("エラー前の正しいメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples.len(),
+        1,
+        "エラー前のセグメントのサンプル数が 1 でない"
+    );
+    assert_eq!(
+        samples[0].timestamp, 0,
+        "エラー前のセグメントの先頭 timestamp が 0 でない"
+    );
+
+    let first_error = match demuxer.handle_media_segment(&invalid) {
+        Err(DemuxError::DecodeError(error)) => error.reason,
+        Err(other) => panic!("DecodeError を期待したが {other:?} だった"),
+        Ok(_) => panic!("エラーを期待したが成功した"),
+    };
+    assert!(
+        first_error.contains("found moof box after mdat"),
+        "mdat の後ろの moof によるエラーではない (reason={first_error})"
+    );
+
+    let second_error = match demuxer.handle_media_segment(&invalid) {
+        Err(DemuxError::DecodeError(error)) => error.reason,
+        Err(other) => panic!("DecodeError を期待したが {other:?} だった"),
+        Ok(_) => panic!("エラーを期待したが成功した"),
+    };
+    assert_eq!(
+        second_error, first_error,
+        "同じエラー入力を再試行したときのエラーが変わった"
+    );
+
+    let samples = demuxer
+        .handle_media_segment(&second)
+        .expect("エラー後の正しいメディアセグメントの処理に失敗した");
+    assert_eq!(samples.len(), 1, "サンプル数が 1 でない");
+    assert_eq!(
+        samples[0].timestamp, 3_000,
+        "エラー後に累積 DTS が進んだ、または戻った"
     );
 }

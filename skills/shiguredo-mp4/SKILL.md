@@ -415,6 +415,7 @@ let mfra = muxer.mfra_bytes()?;
 
 `TrunBox` のフィールドに `Option` を渡すと、対応するフラグが立っていない場合はフィールドが省略される。
 サンプルごとのフィールドが 1 つもない `trun` と `sample_count` が 0 の `trun` は、decode すると `TrunSamples::CountOnly` で件数だけを持つ。各サンプルの尺・サイズ・フラグは `tfhd`、次いで `trex` の既定値を使い、先頭サンプルのフラグは `first_sample_flags` があればそれを使う。
+`first_sample_flags` とサンプルごとの `flags` は同時に指定できず、encode は `ErrorKind::InvalidInput` を返す。
 
 ### CENC / DRM ボックス (`boxes_cenc`)
 

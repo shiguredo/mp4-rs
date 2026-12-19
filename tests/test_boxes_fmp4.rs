@@ -755,6 +755,20 @@ mod trun_sample_option_consistency {
             "composition_time_offset: Some → None",
         );
     }
+
+    /// `first_sample_flags` が `Some` でも、先に per-sample Option の不整合が報告されること
+    #[test]
+    fn first_sample_flags_with_mixed_flags_reports_consistency_error() {
+        let mut first = empty_sample();
+        first.flags = Some(SampleFlags::empty());
+        let second = empty_sample();
+        let trun = TrunBox {
+            data_offset: None,
+            first_sample_flags: Some(SampleFlags::new(0x02000000)),
+            samples: TrunSamples::PerSample(vec![first, second]),
+        };
+        assert_invalid_input_on_encode(&trun, "first_sample_flags とサンプル間で混在する flags");
+    }
 }
 
 // ===== 境界値テスト =====
@@ -1002,7 +1016,7 @@ mod fmp4_boxes_boundary_tests {
     fn trun_box_multiple_samples() {
         let trun = TrunBox {
             data_offset: None,
-            first_sample_flags: Some(SampleFlags::new(0x02000000)),
+            first_sample_flags: None,
             samples: TrunSamples::PerSample(vec![
                 TrunSample {
                     duration: Some(1024),
@@ -1026,6 +1040,134 @@ mod fmp4_boxes_boundary_tests {
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].duration, Some(1024));
         assert_eq!(samples[1].size, Some(256));
+    }
+
+    /// TrunBox: `first_sample_flags` とサンプルごとの `flags` の同時指定は `InvalidInput` になること
+    #[test]
+    fn trun_box_rejects_first_sample_flags_with_sample_flags() {
+        let trun = TrunBox {
+            data_offset: None,
+            first_sample_flags: Some(SampleFlags::new(0x02000000)),
+            samples: TrunSamples::PerSample(vec![
+                TrunSample {
+                    duration: None,
+                    size: None,
+                    flags: Some(SampleFlags::new(0x01010000)),
+                    composition_time_offset: None,
+                },
+                TrunSample {
+                    duration: None,
+                    size: None,
+                    flags: Some(SampleFlags::new(0x01010000)),
+                    composition_time_offset: None,
+                },
+            ]),
+        };
+        assert_eq!(
+            trun.full_box_flags().get()
+                & (TrunBox::FLAG_FIRST_SAMPLE_FLAGS_PRESENT | TrunBox::FLAG_SAMPLE_FLAGS_PRESENT),
+            TrunBox::FLAG_FIRST_SAMPLE_FLAGS_PRESENT | TrunBox::FLAG_SAMPLE_FLAGS_PRESENT,
+            "読み取り用の full_box_flags は従来どおり両方のビットを立てる"
+        );
+        let error = trun
+            .encode_to_vec()
+            .expect_err("first_sample_flags とサンプルごとの flags の同時指定が成功してしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "同時指定のエラー種別が InvalidInput ではない (reason={})",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("first_sample_flags")
+                && error.reason.contains("per-sample flags"),
+            "同時指定の理由に両方のフィールド名が含まれない (reason={})",
+            error.reason
+        );
+
+        // 検証はヘッダを書く前に行うため、空のバッファでも InsufficientBuffer ではなく InvalidInput になる
+        let mut empty = [];
+        let error = trun
+            .encode(&mut empty)
+            .expect_err("空バッファへの encode が成功してしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "空バッファへの encode のエラー種別が InvalidInput ではない (reason={})",
+            error.reason
+        );
+    }
+
+    /// TrunBox: `first_sample_flags` だけがある場合は encode できること
+    #[test]
+    fn trun_box_first_sample_flags_only_is_valid() {
+        let trun = TrunBox {
+            data_offset: None,
+            first_sample_flags: Some(SampleFlags::new(0x02000000)),
+            samples: TrunSamples::PerSample(vec![
+                TrunSample {
+                    duration: Some(1024),
+                    size: Some(512),
+                    flags: None,
+                    composition_time_offset: None,
+                },
+                TrunSample {
+                    duration: Some(1024),
+                    size: Some(256),
+                    flags: None,
+                    composition_time_offset: None,
+                },
+            ]),
+        };
+        let encoded = trun.encode_to_vec().expect("Vec への書き込みは失敗しない");
+        let (decoded, _) = TrunBox::decode(&encoded)
+            .expect("直前にエンコードした有効な TrunBox は必ずデコードできる");
+        assert_eq!(decoded.first_sample_flags, trun.first_sample_flags);
+        let samples = per_sample_rows(&decoded);
+        assert_eq!(samples.len(), 2);
+        assert!(samples.iter().all(|sample| sample.flags.is_none()));
+
+        // CountOnly と空の PerSample はサンプルごとの flags を持たないため成功する
+        for samples in [
+            TrunSamples::PerSample(Vec::new()),
+            TrunSamples::CountOnly(2),
+        ] {
+            let trun = TrunBox {
+                data_offset: None,
+                first_sample_flags: Some(SampleFlags::new(0x02000000)),
+                samples,
+            };
+            trun.encode_to_vec()
+                .expect("サンプルごとの flags を持たない TrunBox の encode が失敗した");
+        }
+    }
+
+    /// TrunBox: 両方のフラグが立った固定バイトを decode できること
+    ///
+    /// 一度もこのクレートの encode を通さない固定入力で、既存ファイルを読む互換性を固定する。
+    #[test]
+    fn trun_box_decode_accepts_first_sample_flags_and_sample_flags() {
+        let tr_flags = TrunBox::FLAG_FIRST_SAMPLE_FLAGS_PRESENT
+            | TrunBox::FLAG_SAMPLE_FLAGS_PRESENT
+            | TrunBox::FLAG_SAMPLE_SIZE_PRESENT;
+        let first_sample_flags = SampleFlags::new(0x00000000);
+        let mut fields = first_sample_flags.get().to_be_bytes().to_vec();
+        fields.extend_from_slice(&16u32.to_be_bytes());
+        fields.extend_from_slice(&SampleFlags::new(0x00010000).get().to_be_bytes());
+        fields.extend_from_slice(&32u32.to_be_bytes());
+        fields.extend_from_slice(&SampleFlags::new(0x00010000).get().to_be_bytes());
+        let bytes = trun_bytes(tr_flags, 2, &fields);
+        let (decoded, size) =
+            TrunBox::decode(&bytes).expect("両方のフラグを持つ trun のデコードに失敗した");
+        assert_eq!(size, bytes.len());
+        assert_eq!(decoded.first_sample_flags, Some(first_sample_flags));
+        let samples = per_sample_rows(&decoded);
+        assert_eq!(samples.len(), 2);
+        assert!(
+            samples
+                .iter()
+                .all(|sample| sample.flags == Some(SampleFlags::new(0x00010000)))
+        );
     }
 
     /// TrunBox: 負の composition_time_offset (version 1)

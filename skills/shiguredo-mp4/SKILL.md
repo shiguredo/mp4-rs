@@ -298,6 +298,21 @@ faststart 形式になる (`FinalizedBoxes::is_faststart_enabled()` で判定)�
 - メディアセグメントの先頭に `styp` を書き出す場合は `SegmentMuxerOptions::styp` に `StypBox` を指定する。`styp` を指定しない場合の出力バイト列は変わらない。`sidx` を付ける場合も `styp` は `sidx` より前に置くため、`sidx.referenced_size` は `moof` と `mdat` の合計のままである
 - CMAF の構造ブランドとして出力する場合は `SegmentMuxerOptions::cmaf` に `CmafTrackFileBrand::Cmfc` を指定する。初期化セグメントの `ftyp` は `major_brand = cmfc`、メディアセグメントの `styp` は `major_brand = cmfs` になり、`ftyp` の互換 brand は映像コーデックブランドも含めた集合、`styp` の互換 brand はそれに `cmfs` を加えた集合になる。`styp` の互換 brand は各メディアセグメントの生成時点で観測済みのトラックから組み立てる
 - CMAF の構造ブランドは 1 ファイル 1 メディアトラックを前提とする。複数の `TrackKind` を観測した場合、1 つの `moof` に複数の `traf` を書く場合、初期化セグメントの `trak` が複数になる場合は `MuxError::EncodeError` を返す。`SegmentMuxerOptions::styp` とは同時に指定できない
+- CMAF 指定時は ISO/IEC 23000-19:2024 の制約に適合するように出力する。出力を調整するものと、入力を検査して拒否するものがある
+  - 映像・音声トラックの `tkhd.flags` を 0x000007、字幕トラックの `layer` を -1 にし、いずれのトラックも `tkhd.flags` の track_in_preview を有効にする
+  - 非同期サンプルを観測したトラックの初期化セグメントに空の `stss` を書き出す
+  - 非同期サンプルを観測した後に初期化セグメントを出力済みの場合は、`init_segment_bytes()` を呼び直して空の `stss` を反映した初期化セグメントを取得する
+  - 映像 CMAF フラグメントの先頭サンプルが同期サンプルでない場合、`MuxError::EncodeError` を返す
+  - 映像の `composition_time_offset` と `elst` を整合させる。負の composition offset と `elst` は併用せず、正の composition offset があるフラグメントには offset `elst` を要求する。映像トラックに `elst` がある場合は、composition offset の有無にかかわらず `elst.media_time` が最早の presentation time と一致することを要求する
+  - `elst` を 1 エントリー、`segment_duration` 0、`media_rate` 1.0 に限る
+  - 音声トラックのすべてのサンプルエントリーが、このライブラリが型付きで保持する AudioSampleEntry でない、または `samplesize` が 16 でない場合、`MuxError::EncodeError` を返す
+  - 映像トラックのすべてのサンプルエントリーが、このライブラリが型付きで保持する VisualSampleEntry でない場合、`MuxError::EncodeError` を返す
+  - 先頭の映像サンプルエントリーの `width` / `height` が全映像サンプルエントリーの最大値でない場合、`MuxError::EncodeError` を返す
+  - 映像トラックのすべてのサンプルエントリーで `pasp` の形式を検査し、先頭エントリーに `pasp` があれば `tkhd.width` をピクセルアスペクト比で正規化する。`pasp` の形式が不正な場合はエラーにする
+  - 上記の制約違反によるエラーは原則 `MuxError::EncodeError` だが、`elst.media_timescale` の不一致は `MuxError::TimescaleMismatch`、累積時間のオーバーフローは `MuxError::Overflow` になる
+  - サンプルエントリーの種別、`samplesize`、`pasp`、先頭映像の最大寸法の制約はメディアセグメント生成時に検査する
+  - 音声・字幕トラックの `elst` は構造だけを検査し、`media_time` の意味は検査しない。音声トラックの composition offset と offset edit list の整合も検査しない
+  - `pasp` がない場合のコーデック固有の SAR (AVC / HEVC の SPS VUI 等) は扱わない
 - wasm の JSON API でも `psshBoxes` / `styp` / `cmaf` を指定できる。`cmaf` に指定できる値は `"cmfc"` だけで、`styp` と `cmaf` は同時に指定できない
 - npm パッケージでは WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する `WebCodecsFmp4Muxer` を `@shiguredo/mp4/webcodecs` で提供する
 - サンプルエントリーが `Encv` / `Enca` のトラックでは `Sample.encryption_info` の有無と `tenc` の `default_is_protected` を一致させる。`default_is_protected = 1` のトラックでは全サンプルに `Some` が必要で、`iv` の長さは `tenc` の `default_per_sample_iv_size` と一致させる。選択的暗号化 (`default_is_protected = 0` のトラックに `Some`) は拒否する。`kid` / `constant_iv` の切り替えを許可する構成は `Sample` の `encryption_info` の説明を参照
@@ -305,7 +320,7 @@ faststart 形式になる (`FinalizedBoxes::is_faststart_enabled()` で判定)�
 - `Sample.data_offset` は「ファイル全体の絶対位置」ではなく「今回のセグメントの `mdat` payload 領域の先頭からの相対位置」
 - 同一セグメント内の同一トラックのサンプルは `data_offset` 昇順で連続配置する必要がある (1 track = 1 traf = 1 trun 前提)
 - `composition_time_offset` は `trun` に書くため `i32::MIN..=i32::MAX` の範囲に限られる。負値と `> i32::MAX` の値の混在はエラー
-- 映像トラックの全サンプルが `keyframe = false` でも `NoSyncSamples` にはならない (`trun` の `SampleFlags` と `sidx` の SAP 判定に使われる)
+- 映像トラックの全サンプルが `keyframe = false` でも `NoSyncSamples` にはならない (`trun` の `SampleFlags`、`sidx` の SAP 判定、CMAF の空 `stss` を書くかの判定に使われる)
 - `mfra_bytes()` は、実際にファイル先頭に配置する init segment を確定させた後で呼ぶこと (tfra の `moof_offset` は init segment のサイズ基準で計算される)
 
 ```rust

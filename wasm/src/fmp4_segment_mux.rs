@@ -131,6 +131,8 @@ impl Fmp4SegmentMuxer {
     /// 初期化セグメント（`ftyp` と `moov`）を返す
     ///
     /// メディアセグメントを 1 つ以上生成した後に呼び出す必要がある。
+    /// `cmaf` を指定して非同期サンプルを観測した後に初期化セグメントを取得済みの場合は、
+    /// 空の `stss` を反映するためにもう一度呼び出す必要がある。
     #[wasm_bindgen(js_name = initSegment)]
     pub fn init_segment(&self) -> Result<Vec<u8>, JsError> {
         self.inner

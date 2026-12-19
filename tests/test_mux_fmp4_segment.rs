@@ -31,6 +31,11 @@
 //!   - `cmaf` と `styp` の同時指定が `MuxError::EncodeError` になること
 //!   - `Fmp4SegmentDemuxer` で読み戻した `styp()` とサンプルが入力と一致すること
 //!
+//! - CMAF の出力制約
+//!   - `tkhd.flags` / `layer`、空の `stss`、サンプルエントリーの種別と `samplesize` / `pasp`、
+//!     edit list、composition timing、`pasp` による `tkhd.width` の正規化
+//!   - 各制約の違反が `MuxError::EncodeError` / `TimescaleMismatch` / `Overflow` になること
+//!
 //! - CENC (DRM) の `pssh` / `encv` / `enca` を含む init セグメントの生成
 //!   - `create_media_segment_metadata` が `Encv` / `Enca` のサンプルエントリーを受け付けること
 //!   - `SegmentMuxerOptions::pssh_boxes` の `pssh` が `moov` にそのまま出力されること
@@ -45,17 +50,25 @@
 use std::num::{NonZeroU16, NonZeroU32};
 
 use shiguredo_mp4::{
-    BoxHeader, BoxType, Decode, Encode, ErrorKind, FixedPointNumber, TrackKind, Uint,
+    BoxHeader, BoxSize, BoxType, Decode, Encode, ErrorKind, FixedPointNumber, TrackKind, Uint,
+    Utf8String,
     boxes::{
-        AudioSampleEntryFields, Avc1Box, AvccBox, Brand, DopsBox, EncaBox, EncvBox, FrmaBox,
-        FtypBox, MfraBox, MoofBox, MoovBox, OpusBox, PsshBox, SaioBox, SaizBox,
+        AudioSampleEntryFields, Avc1Box, AvccBox, Brand, DopsBox, ElstBox, ElstEntry, EncaBox,
+        EncvBox, FrmaBox, FtypBox, MfraBox, MoofBox, MoovBox, OpusBox, PsshBox, SaioBox, SaizBox,
         SampleEncryptionInfo, SampleEntry, SbgpBox, SbgpEntry, SchiBox, SchmBox, SeigEntry,
-        SencBox, SencSample, SgpdBox, SgpdEntry, SidxBox, SinfBox, StypBox, Subsample, TencBox,
-        VisualSampleEntryFields,
+        SencBox, SencSample, SgpdBox, SgpdEntry, SidxBox, SinfBox, StppBox, StypBox, Subsample,
+        TencBox, UnknownBox, VisualSampleEntryFields,
     },
     demux::Fmp4SegmentDemuxer,
-    mux::{CmafTrackFileBrand, Fmp4SegmentMuxer, MuxError, Sample, SegmentMuxerOptions},
+    mux::{
+        CmafTrackFileBrand, EditList, Fmp4SegmentMuxer, MuxError, Sample, SegmentMuxerOptions,
+        TrackMetadata,
+    },
 };
+
+// テストターゲットのルートは tests/ なので、サブモジュールの配置先を明示する
+#[path = "test_mux_fmp4_segment/cmaf_output_constraints.rs"]
+mod cmaf_output_constraints;
 
 const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = 48_000;
@@ -153,6 +166,138 @@ fn audio_sample_with_timing(
         composition_time_offset,
         data_offset,
         data_size,
+    }
+}
+
+/// init セグメントから `ftyp` を読み飛ばして `moov` をデコードする
+///
+/// init セグメントが `ftyp` + `moov` のみで構成されることも合わせて確認する。
+fn decode_init_moov(init_segment: &[u8]) -> MoovBox {
+    let (_, ftyp_size) =
+        FtypBox::decode(init_segment).expect("init セグメントからの ftyp デコードに失敗した");
+    let (moov_box, moov_size) = MoovBox::decode(&init_segment[ftyp_size..])
+        .expect("init セグメントからの moov デコードに失敗した");
+    assert_eq!(
+        ftyp_size + moov_size,
+        init_segment.len(),
+        "init セグメントは ftyp + moov のみを含む"
+    );
+    moov_box
+}
+
+/// `pasp` ボックス付きの `avc1` サンプルエントリーを組み立てる
+fn create_avc1_sample_entry_with_pasp(
+    width: u16,
+    height: u16,
+    h_spacing: u32,
+    v_spacing: u32,
+) -> SampleEntry {
+    let mut entry = create_avc1_sample_entry(width, height);
+    if let SampleEntry::Avc1(avc1) = &mut entry {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&h_spacing.to_be_bytes());
+        payload.extend_from_slice(&v_spacing.to_be_bytes());
+        avc1.unknown_boxes.push(UnknownBox {
+            box_type: BoxType::Normal(*b"pasp"),
+            box_size: BoxSize::U32(16),
+            payload,
+        });
+    }
+    entry
+}
+
+/// 最小限の `stpp` サンプルエントリーを組み立てる
+fn create_stpp_sample_entry() -> SampleEntry {
+    SampleEntry::Stpp(StppBox {
+        data_reference_index: StppBox::DEFAULT_DATA_REFERENCE_INDEX,
+        namespace: Utf8String::new("http://www.w3.org/ns/ttml").expect("null 文字を含まない"),
+        schema_location: Utf8String::EMPTY,
+        auxiliary_mime_types: Utf8String::EMPTY,
+        unknown_boxes: vec![],
+    })
+}
+
+/// CMAF の offset edit list を組み立てる
+///
+/// `edit_duration` は 0、`media_rate` は 1.0 にする。
+fn offset_edit_list(movie_timescale: u32, media_timescale: u32, media_time: i64) -> EditList {
+    EditList {
+        movie_timescale: NonZeroU32::new(movie_timescale).expect("movie_timescale は非ゼロ"),
+        media_timescale: NonZeroU32::new(media_timescale).expect("media_timescale は非ゼロ"),
+        elst_box: ElstBox {
+            entries: vec![ElstEntry {
+                edit_duration: 0,
+                media_time,
+                media_rate: FixedPointNumber::new(1i16, 0i16),
+            }],
+        },
+    }
+}
+
+/// `cmaf: Some(Cmfc)` の映像用 muxer を作る
+fn cmaf_video_muxer() -> Fmp4SegmentMuxer {
+    Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+        cmaf: Some(CmafTrackFileBrand::Cmfc),
+        ..Default::default()
+    })
+    .expect("CMAF の Fmp4SegmentMuxer::with_options に失敗した")
+}
+
+/// `cmaf: Some(Cmfc)` の映像用 muxer を、指定した edit list 付きで作る
+fn cmaf_video_muxer_with_edit_list(edit_list: Option<EditList>) -> Fmp4SegmentMuxer {
+    Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+        cmaf: Some(CmafTrackFileBrand::Cmfc),
+        video_track: TrackMetadata {
+            edit_list,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .expect("CMAF の Fmp4SegmentMuxer::with_options に失敗した")
+}
+
+/// edit list 付きで CMAF の映像セグメントを作り、init セグメントを返す
+///
+/// 編集リストの制約はメディアセグメント生成時にも検査されるため、
+/// その時点のエラーをそのまま返す。
+fn cmaf_init_with_edit_list(edit_list: EditList) -> Result<Vec<u8>, MuxError> {
+    let mut muxer = cmaf_video_muxer_with_edit_list(Some(edit_list));
+    muxer.create_media_segment_metadata(&[cmaf_video_sample(
+        create_avc1_sample_entry(320, 240),
+        3000,
+        true,
+        None,
+        0,
+        16,
+    )])?;
+    muxer.init_segment_bytes()
+}
+
+/// 返り値が `MuxError::EncodeError` で、理由に指定の文字列を含むことを確認する
+fn assert_cmaf_encode_error(result: Result<Vec<u8>, MuxError>, expected_reason: &str) {
+    assert_cmaf_encode_error_with_kind(result, ErrorKind::InvalidInput, expected_reason);
+}
+
+/// 返り値が `MuxError::EncodeError` で、種別と理由が期待した値であることを確認する
+fn assert_cmaf_encode_error_with_kind(
+    result: Result<Vec<u8>, MuxError>,
+    expected_kind: ErrorKind,
+    expected_reason: &str,
+) {
+    match result {
+        Err(MuxError::EncodeError(error)) => {
+            assert_eq!(
+                error.kind, expected_kind,
+                "エラーの種別が期待したものと違う"
+            );
+            assert!(
+                error.reason.contains(expected_reason),
+                "エラーの理由が期待した文字列を含まない: expected={expected_reason}, actual={}",
+                error.reason
+            );
+        }
+        Err(other) => panic!("EncodeError を期待したが {other:?} だった"),
+        Ok(_) => panic!("EncodeError を期待したが成功した"),
     }
 }
 
@@ -2935,7 +3080,10 @@ fn cmaf_and_styp_cannot_both_be_specified() {
 /// `styp()` とサンプルが入力と一致すること
 ///
 /// `composition_time_offset` は、muxer が 1 つでも `Some` があると全サンプルを `Some` に
-/// 正規化するため、全 `Some` と全 `None` の 2 通りで往復を確認する。
+/// 正規化するため、全 `None` と全 `Some` の 2 通りで往復を確認する。
+/// 全 `Some` のケースは CMAF の映像トラック制約
+/// (ISO/IEC 23000-19:2024 9.2.5) を満たすため、先頭を 0、2 個目を -3000 にして
+/// 最早の presentation time が baseMediaDecodeTime と一致するようにしている。
 /// `data_offset` の数値は muxer と demuxer で基準が異なるため比較せず、
 /// `data_offset` が指すバイト列を payload と比較する。
 #[test]
@@ -2943,14 +3091,13 @@ fn cmaf_segment_roundtrips_through_segment_demuxer() {
     let payloads: [&[u8]; 2] = [b"first", b"second"];
     let sample_entry = create_avc1_sample_entry(320, 240);
 
-    for with_composition_time_offset in [false, true] {
-        let composition_time_offset = with_composition_time_offset.then_some(3000i64);
+    for composition_time_offsets in [[None, None], [Some(0i64), Some(-3000i64)]] {
         let samples = [
             cmaf_video_sample(
                 sample_entry.clone(),
                 3000,
                 true,
-                composition_time_offset,
+                composition_time_offsets[0],
                 0,
                 payloads[0].len(),
             ),
@@ -2958,7 +3105,7 @@ fn cmaf_segment_roundtrips_through_segment_demuxer() {
                 sample_entry.clone(),
                 3000,
                 false,
-                composition_time_offset,
+                composition_time_offsets[1],
                 payloads[0].len() as u64,
                 payloads[1].len(),
             ),

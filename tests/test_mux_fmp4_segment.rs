@@ -16,6 +16,8 @@
 //!   - EPT が I フレームのとき `starts_with_sap=true` / `sap_type=1`
 //!   - 非参照トラックの `keyframe` に引きずられないこと
 //!   - PTS 同値時は samples[] 内で先出現のサンプルの `keyframe` が採られること
+//! - `create_media_segment_metadata_with_sidx` の `referenced_size` が 31 ビットを超える場合の
+//!   エラー契約と、`u32` 超過エラーの維持
 //!
 //! - `SegmentMuxerOptions::styp` を指定したときの出力
 //!   - 出力順が `styp` + `moof` + `mdat`、および `styp` + `sidx` + `moof` + `mdat` になること
@@ -630,6 +632,78 @@ fn sidx_ept_ignores_non_reference_track_samples() {
         decode_sidx(&segment).earliest_presentation_time,
         0,
         "非参照トラックの CTO が EPT に混入していない場合、EPT は 0 であるべき"
+    );
+}
+
+/// `referenced_size` が 31 ビットを超えるとき、muxer が `SidxBox` に渡す前にエラーを返すこと
+///
+/// `data_size` が `0x8000_0000` のサンプル 1 つで、2 GiB のメモリを確保せずに
+/// 31 ビット超過の参照サイズを再現できる。
+#[test]
+fn sidx_rejects_referenced_size_over_31_bits() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let sample = video_sample_with_timing(
+        create_avc1_sample_entry(320, 240),
+        3_000,
+        None,
+        0,
+        0x8000_0000,
+    );
+    let error = match muxer.create_media_segment_metadata_with_sidx(&[sample]) {
+        Err(MuxError::EncodeError(error)) => error,
+        Err(other) => panic!("EncodeError を期待したが {other:?} だった"),
+        Ok(_) => panic!("31 ビットを超える referenced_size のセグメントが生成できてしまった"),
+    };
+    assert_eq!(
+        error.kind,
+        ErrorKind::InvalidData,
+        "31 ビット超過のエラー種別が InvalidData ではない (reason={})",
+        error.reason
+    );
+    assert!(
+        error.reason.contains("referenced_size"),
+        "31 ビット超過の理由に referenced_size が含まれない (reason={})",
+        error.reason
+    );
+    assert!(
+        error.reason.contains("31"),
+        "31 ビット超過の理由に 31 が含まれない (reason={})",
+        error.reason
+    );
+}
+
+/// `referenced_size` が `u32` を超えるときの既存エラー種別と理由が変わらないこと
+///
+/// 64 ビット環境で `data_size` が `u32::MAX` のサンプル 1 つを使う。
+/// 既存の `u32` 超過検査が 31 ビット検査より先に評価されることを固定する。
+/// 32 ビット環境では `media_segment_size` の `usize` 加算がオーバーフローして
+/// `MuxError::Overflow` になり、`u32` 超過検査の文言を検証できないため 64 ビット専用とする。
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn sidx_preserves_referenced_size_u32_overflow_error() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let sample = video_sample_with_timing(
+        create_avc1_sample_entry(320, 240),
+        3_000,
+        None,
+        0,
+        u32::MAX as usize,
+    );
+    let error = match muxer.create_media_segment_metadata_with_sidx(&[sample]) {
+        Err(MuxError::EncodeError(error)) => error,
+        Err(other) => panic!("EncodeError を期待したが {other:?} だった"),
+        Ok(_) => panic!("u32 を超える referenced_size のセグメントが生成できてしまった"),
+    };
+    assert_eq!(
+        error.kind,
+        ErrorKind::InvalidData,
+        "u32 超過のエラー種別が InvalidData ではない (reason={})",
+        error.reason
+    );
+    assert_eq!(
+        error.reason.as_str(),
+        "referenced_size overflow: media segment size exceeds u32 max",
+        "既存の u32 超過の理由文言が変わった"
     );
 }
 

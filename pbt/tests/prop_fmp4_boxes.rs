@@ -307,7 +307,7 @@ fn arb_moof_box(ctx: &mut TestCaseContext) -> MoofBox {
 fn arb_sidx_reference(ctx: &mut TestCaseContext) -> SidxReference {
     SidxReference {
         reference_type: noprop::sample_bool(ctx),
-        referenced_size: noprop::sample_u64_in(ctx, 0..0x7FFF_FFFF) as u32,
+        referenced_size: noprop::sample_u64_in(ctx, 0..=0x7FFF_FFFF) as u32,
         subsegment_duration: noprop::sample_u32(ctx),
         starts_with_sap: noprop::sample_bool(ctx),
         sap_type: noprop::sample_u64_in(ctx, 0..8) as u8,
@@ -894,14 +894,7 @@ fn sidx_box_roundtrip() -> noprop::TestResult {
             .expect("直前にエンコードした有効な SidxBox は必ずデコードできる");
 
         assert_eq!(size, encoded.len());
-        assert_eq!(decoded.reference_id, sidx.reference_id);
-        assert_eq!(decoded.timescale, sidx.timescale);
-        assert_eq!(
-            decoded.earliest_presentation_time,
-            sidx.earliest_presentation_time
-        );
-        assert_eq!(decoded.first_offset, sidx.first_offset);
-        assert_eq!(decoded.references.len(), sidx.references.len());
+        assert_eq!(decoded, sidx, "SidxBox が往復しない");
         Ok(())
     })?;
     Ok(())

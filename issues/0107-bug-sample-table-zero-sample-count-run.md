@@ -1,7 +1,7 @@
 # `SampleTableAccessor` が `sample_count == 0` の `stts` / `ctts` で同じ累計キーを作り、`binary_search_by_key` の同値キー選択に依存する
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-sample-table-zero-sample-count-run
 - Polished: 2026-12-19
 
@@ -41,3 +41,14 @@
 - `(1, 10)`、`(0, 999)`、`(1, 20)` の `stts` と、`(1, 3)`、`(0, 999)`、`(1, 4)` の `ctts` では、2 個目のサンプルの `duration` が 20、`composition_time_offset` が 4 である。0 件 run の 999 にはならない。この 2 つの値は修正の前後で変わらない（現行 stable は最右の同値要素を返すため）
 - `stts` が `(sample_count: 0, sample_delta: 1)` の 1 エントリ、`stsz` が `StszBox::Variable` で `entry_sizes` が空、`stsc` と `stco` が空の `StblBox` では、`new` が成功して `sample_count()` が 0 になる
 - 0 件の run が無い入力の尺とオフセットは今と変わらない
+
+## 解決方法
+
+- `src/auxiliary.rs`
+  - `SampleTableAccessor::new` の `stts` / `ctts` の表構築で、`sample_count == 0` のエントリーを `sample_durations` / `sample_composition_offsets` に追加しないようにする
+  - `sample_count` と累計尺の加算は従来どおり全エントリーに対して行い、検索の `binary_search_by_key` は変更しない
+  - フィールドのコメントに、表が 0 件の run を含まないことを追記する
+- `src/auxiliary.rs` の `#[cfg(test)]` の単体テスト
+  - 先頭および途中に `sample_count == 0` の run がある `stts` / `ctts` で、private な表が非 0 件エントリーだけから作られることと、サンプルの `duration` / `composition_time_offset` が例のとおりであることを確認する
+  - `sample_count == 0` の run しかない入力で `new` が成功し、`sample_count()` が 0、`sample_durations` が空になることを確認する
+- `CHANGES.md` に `[FIX]` を追記する

@@ -543,8 +543,7 @@ impl Fmp4SegmentDemuxer {
 
                 // この `traf` のサンプルごとの暗号化情報を SAI (`senc` または `saiz` / `saio`)
                 // から解決する。`tenc` は `stsd` のサンプルエントリーから取る
-                let traf_sample_count =
-                    traf.trun_boxes.iter().map(trun_sample_count).sum::<usize>();
+                let traf_sample_count = checked_traf_sample_count(traf)?;
                 let encryption_infos = resolve_traf_encryption(
                     traf,
                     data,
@@ -1374,6 +1373,25 @@ fn trun_sample_count(trun_box: &TrunBox) -> usize {
     }
 }
 
+/// `traf` に含まれるサンプル数の合計を返す
+///
+/// 複数の `trun` の `sample_count` を合計すると、32-bit ターゲットの `usize` を
+/// 超える可能性があるため、`checked_add` で計算する。
+fn checked_traf_sample_count(traf: &TrafBox) -> Result<usize, DemuxError> {
+    checked_sum_sample_counts(traf.trun_boxes.iter().map(trun_sample_count))
+}
+
+/// `sample_count` の合計を `checked_add` で計算する
+///
+/// 合計が `usize` の上限を超える場合は [`crate::ErrorKind::InvalidData`] を返す。
+fn checked_sum_sample_counts(mut counts: impl Iterator<Item = usize>) -> Result<usize, DemuxError> {
+    counts.try_fold(0usize, |total, count| {
+        total.checked_add(count).ok_or_else(|| {
+            DemuxError::DecodeError(Error::invalid_data("traf sample count total overflow"))
+        })
+    })
+}
+
 /// `traf` の `unknown_boxes` から指定された種別のボックスを 1 つだけ取り出す
 ///
 /// 同じ種別のボックスが複数ある場合は、どの SAI を使うべきか決められないため
@@ -1919,6 +1937,32 @@ mod tests {
                 })
             ),
             "エラー種別が InvalidData ではない (error={error:?})"
+        );
+    }
+
+    /// `sample_count` の合計が `usize` の上限を超える場合に `InvalidData` になること
+    #[test]
+    fn checked_sum_sample_counts_overflow_is_invalid_data() {
+        assert_eq!(
+            checked_sum_sample_counts([1usize, 2, 3].into_iter()).expect("通常の合計で失敗した"),
+            6,
+            "sample_count の合計が正しく計算されていない"
+        );
+        let error = checked_sum_sample_counts([usize::MAX, 1].into_iter())
+            .expect_err("usize の上限を超える合計を受理してしまった");
+        let DemuxError::DecodeError(error) = &error else {
+            panic!("DecodeError を期待したが {error:?} だった");
+        };
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "エラー種別が InvalidData ではない (reason={})",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("traf sample count total overflow"),
+            "エラー理由が合計のオーバーフローではない (reason={})",
+            error.reason
         );
     }
 

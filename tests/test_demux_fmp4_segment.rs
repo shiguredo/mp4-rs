@@ -210,6 +210,49 @@ fn rewrite_media_segment_moof(media_segment: &[u8], f: impl FnOnce(&mut MoofBox)
     rewritten
 }
 
+/// 32-bit 環境で `traf` の `trun` のサンプル数合計が `usize` の上限を超える場合に
+/// `InvalidData` になること
+///
+/// `trun` は 1 個あたり 16,777,216 サンプルまで受理されるため、256 個並べると
+/// 合計が 2^32 となり、32-bit の `usize` があふれる。
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn traf_sample_count_total_overflow_is_invalid_data() {
+    let (init_segment, media_segment) = build_init_and_media_segments();
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        moof_box.traf_boxes[0].trun_boxes = (0..256)
+            .map(|_| TrunBox {
+                data_offset: Some(0),
+                first_sample_flags: None,
+                samples: TrunSamples::CountOnly(16_777_216),
+            })
+            .collect();
+    });
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let error = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("traf のサンプル数合計が usize を超える入力を受理してしまった");
+    assert!(
+        matches!(
+            &error,
+            DemuxError::DecodeError(Error {
+                kind: ErrorKind::InvalidData,
+                ..
+            })
+        ),
+        "エラー種別が InvalidData ではない (error={error:?})"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("traf sample count total overflow"),
+        "エラー理由が合計のオーバーフローではない (error={error})"
+    );
+}
+
 /// 32 ビットの size=0 のボックス（入力の末尾まで続く）を組み立てる
 fn build_variable_size_box(box_type: &[u8; 4], payload_len: usize) -> Vec<u8> {
     let mut box_bytes = Vec::new();

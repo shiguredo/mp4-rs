@@ -325,6 +325,9 @@
   - track fragment の `sbgp` は `sample_count` の合計がサンプル数と一致しなければならない (ISO/IEC 14496-12:2022 8.9.4)
   - `sbgp` の `group_description_index` が 0 のサンプルは、これまでどおり `tenc` の既定値を使う
   - @voluntas
+- [FIX] fMP4 の `traf` サンプル数合計のオーバーフローを防ぐ
+  - `Fmp4SegmentDemuxer` が複数の `trun` の `sample_count` を合計するときに `checked_add` を使い、32-bit 環境で合計が `usize` の上限を超える入力を `InvalidData` にする
+  - @voluntas
 
 ### misc
 

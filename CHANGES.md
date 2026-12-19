@@ -341,6 +341,11 @@
 - [FIX] `BoxHeader` が `uuid` ボックスの `largesize` と `usertype` を ISO/IEC 14496-12:2022 の 4.2.2 と逆の順で読み書きするのを修正する
   - `uuid` ボックスの `largesize` を `usertype` より前に置き、エンコードとデコードのフィールド順を仕様に合わせる
   - @voluntas
+- [FIX] `SampleTableAccessor` が `stsc` の次サンプルインデックスのオーバーフローを飽和加算で見逃し、`ChunkAccessor::samples` が panic するのを修正する
+  - `stsc` の開始サンプル位置の加算を `checked_add` にし、1 始まりの次サンプルインデックスが `u32` を超える入力を `SampleCountOverflow` で拒否する
+  - `stsc` から数えたサンプル数が `u32::MAX` で `stts` / `stsz` と一致する入力は、`InconsistentSampleCount` から `SampleCountOverflow` になる
+  - `SampleCountOverflow` の doc と `Display` を `stsc` に対応させる
+  - @voluntas
 
 ### misc
 

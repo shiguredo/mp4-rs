@@ -275,8 +275,8 @@ fn sample_data_offset_overflow_single_sample_chunk_tail() {
     );
 }
 
-/// サンプル数の合計がちょうど u32::MAX のとき、SampleCountOverflow ではなく
-/// InconsistentSampleCount が返ること
+/// `stts` のサンプル数合計がちょうど `u32::MAX` で、`stsc` が空のとき、
+/// `SampleCountOverflow` ではなく `InconsistentSampleCount` が返ること
 ///
 /// `checked_add` は境界の取り違えを起こさない実装だが、将来これを手書きの上限
 /// 比較に置き換えた際の回帰検出として境界ちょうどの入力を検証する。
@@ -339,7 +339,123 @@ fn sample_count_exactly_u32_max_returns_inconsistent_not_overflow() {
     assert_eq!(other_sample_count, 0, "stsc のサンプル数が 0 であること");
 }
 
-/// 新規 2 バリアントの Display 出力が仕様通りであること
+/// `stsc` の 2 チャンク目の加算で 1 始まりの次サンプルインデックスが `u32::MAX` を超える `StblBox` を作る
+///
+/// `stts` と `stsz` のサンプル数は `sample_count` に揃える。`stsc` の各エントリーは
+/// 1 チャンクずつに適用され、1 チャンク目で `1 + (u32::MAX - 1) = u32::MAX`、
+/// 2 チャンク目で `u32::MAX + 1` が溢れる。`stsz` は `Fixed` にして
+/// `entry_sizes` の巨大な確保を避ける。
+fn stsc_overflow_stbl_box(sample_count: u32) -> StblBox {
+    StblBox {
+        stsd_box: stsd_box(),
+        stts_box: SttsBox {
+            entries: vec![SttsEntry {
+                sample_count,
+                sample_delta: 1,
+            }],
+        },
+        ctts_box: None,
+        cslg_box: None,
+        stsc_box: StscBox {
+            entries: vec![
+                StscEntry {
+                    first_chunk: NonZeroU32::MIN,
+                    sample_per_chunk: u32::MAX - 1,
+                    sample_description_index: NonZeroU32::MIN,
+                },
+                StscEntry {
+                    first_chunk: NonZeroU32::new(2).expect("2 は非ゼロなので失敗しない"),
+                    sample_per_chunk: 1,
+                    sample_description_index: NonZeroU32::MIN,
+                },
+            ],
+        },
+        stsz_box: StszBox::Fixed {
+            sample_size: NonZeroU32::new(1).expect("1 は非ゼロなので失敗しない"),
+            sample_count,
+        },
+        stco_or_co64_box: Either::A(StcoBox {
+            chunk_offsets: vec![0, 0],
+        }),
+        stss_box: None,
+        sdtp_box: None,
+        unknown_boxes: Vec::new(),
+    }
+}
+
+/// `stsc` から数えたサンプル数が `stts` と一致しない場合でも、飽和加算で見逃さず
+/// `SampleCountOverflow` を返すこと
+///
+/// 修正前は飽和加算で `first_sample_index` が `u32::MAX` のまま止まり、`stts` の
+/// `u32::MAX - 1` と一致してしまうため、`new` が成功して 2 チャンク目の
+/// `ChunkAccessor::samples` が panic する。
+#[test]
+fn stsc_sample_count_overflow_returns_error() {
+    let stbl_box = stsc_overflow_stbl_box(u32::MAX - 1);
+
+    let result = SampleTableAccessor::new(&stbl_box);
+    let Err(SampleTableAccessorError::SampleCountOverflow {
+        box_type,
+        accumulated_sample_count,
+        entry_sample_count,
+    }) = result
+    else {
+        panic!("SampleCountOverflow が返るはずが、実際は {result:?} だった");
+    };
+
+    assert_eq!(
+        box_type,
+        StscBox::TYPE,
+        "オーバーフローしたボックス種別が stsc であること"
+    );
+    assert_eq!(
+        accumulated_sample_count,
+        u32::MAX,
+        "オーバーフロー直前の 1 始まりの次サンプルインデックスが u32::MAX であること"
+    );
+    assert_eq!(
+        entry_sample_count, 1,
+        "加算しようとしたチャンクの sample_per_chunk が 1 であること"
+    );
+}
+
+/// `stsc` から数えたサンプル数が `stts` / `stsz` と一致して `u32::MAX` のときも、
+/// 1 始まりの次サンプルインデックスが `u32::MAX` を超えるため `SampleCountOverflow` を返すこと
+///
+/// 修正前は飽和加算で `first_sample_index` が `u32::MAX` のまま止まり、
+/// `InconsistentSampleCount` になっていた。
+#[test]
+fn stsc_sample_count_u32_max_returns_overflow() {
+    let stbl_box = stsc_overflow_stbl_box(u32::MAX);
+
+    let result = SampleTableAccessor::new(&stbl_box);
+    let Err(SampleTableAccessorError::SampleCountOverflow {
+        box_type,
+        accumulated_sample_count,
+        entry_sample_count,
+    }) = result
+    else {
+        panic!("SampleCountOverflow が返るはずが、実際は {result:?} だった");
+    };
+
+    assert_eq!(
+        box_type,
+        StscBox::TYPE,
+        "オーバーフローしたボックス種別が stsc であること"
+    );
+    assert_eq!(
+        accumulated_sample_count,
+        u32::MAX,
+        "オーバーフロー直前の 1 始まりの次サンプルインデックスが u32::MAX であること"
+    );
+    assert_eq!(
+        entry_sample_count, 1,
+        "加算しようとしたチャンクの sample_per_chunk が 1 であること"
+    );
+}
+
+/// `SampleCountOverflow`（`stts` / `ctts` / `stsc`）と `SampleDataOffsetOverflow` の
+/// Display 出力が仕様通りであること
 #[test]
 fn display_of_new_variants_matches_spec() {
     let sample_count_overflow = SampleTableAccessorError::SampleCountOverflow {
@@ -351,6 +467,28 @@ fn display_of_new_variants_matches_spec() {
         sample_count_overflow.to_string(),
         "Total sample count in `stts` box overflows u32 (accumulated 2147483648, adding 2147483648)",
         "SampleCountOverflow の Display 出力が仕様と一致すること"
+    );
+
+    let ctts_sample_count_overflow = SampleTableAccessorError::SampleCountOverflow {
+        box_type: CttsBox::TYPE,
+        accumulated_sample_count: 0x8000_0000,
+        entry_sample_count: 0x8000_0000,
+    };
+    assert_eq!(
+        ctts_sample_count_overflow.to_string(),
+        "Total sample count in `ctts` box overflows u32 (accumulated 2147483648, adding 2147483648)",
+        "ctts の SampleCountOverflow の Display 出力が仕様と一致すること"
+    );
+
+    let stsc_sample_count_overflow = SampleTableAccessorError::SampleCountOverflow {
+        box_type: StscBox::TYPE,
+        accumulated_sample_count: u32::MAX,
+        entry_sample_count: 1,
+    };
+    assert_eq!(
+        stsc_sample_count_overflow.to_string(),
+        "Sample index derived from `stsc` box exceeds u32 (next sample index 4294967295, adding 1)",
+        "stsc の SampleCountOverflow の Display 出力が仕様と一致すること"
     );
 
     let offset_overflow = SampleTableAccessorError::SampleDataOffsetOverflow {

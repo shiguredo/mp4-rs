@@ -612,7 +612,13 @@ impl Fmp4SegmentMuxer {
     /// PTS（`DTS + composition_time_offset`、`None` は 0）の最小値である。
     /// PTS が負、あるいは PTS または参照トラックの累積 DTS が `u64` の表現範囲を外れた場合は
     /// [`MuxError::Overflow`] を返す。
-    /// エラー時は muxer の内部状態を変更しない。
+    /// これらのエラーでは muxer の内部状態を変更しない。
+    ///
+    /// `sidx` の `referenced_size` が 31 ビットに収まらない場合は [`MuxError::EncodeError`] を返す。
+    /// 64 ビット環境で `referenced_size` が `u32` を超える場合も [`MuxError::EncodeError`] を返す。
+    /// 32 ビット環境では、メディアセグメント長の計算が `usize` を超えると [`MuxError::Overflow`] になる。
+    /// これらの検査は `build_media_segment_bytes` の成功後に行うため、内部状態を変更する
+    /// （呼び出し前の状態に戻らない）。
     ///
     /// `sidx` の `starts_with_sap` / `sap_type` は、EPT を採ったサンプル（参照トラックで
     /// PTS が最小のサンプル。同値時は samples[] 内で先に出現したもの）の `keyframe` を基準にする。
@@ -689,6 +695,14 @@ impl Fmp4SegmentMuxer {
                 "referenced_size overflow: media segment size exceeds u32 max",
             ))
         })?;
+        // 既存の u32 超過検査のあとに 31 ビット上限を検査する。31 ビットを超えると
+        // SidxBox::encode が InvalidInput を返すが、muxer 側で先に 31 ビット超過と
+        // 分かる InvalidData を返す。
+        if referenced_size > 0x7FFF_FFFF {
+            return Err(MuxError::EncodeError(Error::invalid_data(format!(
+                "referenced_size exceeds 31 bits: {referenced_size}"
+            ))));
+        }
         let sidx_box = SidxBox {
             reference_id: reference_track.track_id,
             timescale: reference_track.timescale.get(),

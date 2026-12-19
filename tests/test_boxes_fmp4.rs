@@ -1235,6 +1235,123 @@ mod fmp4_boxes_boundary_tests {
         assert_eq!(decoded.references[1].sap_delta_time, 1000);
     }
 
+    /// `referenced_size` と `sap_type` を指定した参照 1 個の `SidxBox` を組み立てる
+    fn sidx_box_with_reference(referenced_size: u32, sap_type: u8) -> SidxBox {
+        SidxBox {
+            reference_id: 1,
+            timescale: 90_000,
+            earliest_presentation_time: 0,
+            first_offset: 0,
+            references: vec![SidxReference {
+                reference_type: false,
+                referenced_size,
+                subsegment_duration: 1,
+                starts_with_sap: false,
+                sap_type,
+                sap_delta_time: 0,
+            }],
+        }
+    }
+
+    /// `referenced_size` の最大値と `sap_type` の 3 ビットの最大値は encode でき、往復すること
+    #[test]
+    fn sidx_box_accepts_max_referenced_size_and_sap_type() {
+        let sidx = sidx_box_with_reference(0x7FFF_FFFF, 7);
+        let encoded = sidx.encode_to_vec().expect("Vec への書き込みは失敗しない");
+        let (decoded, _) = SidxBox::decode(&encoded)
+            .expect("直前にエンコードした有効な SidxBox は必ずデコードできる");
+        assert_eq!(
+            decoded.references[0].referenced_size, 0x7FFF_FFFF,
+            "referenced_size の最大値が往復しない"
+        );
+        assert_eq!(
+            decoded.references[0].sap_type, 7,
+            "3 ビットに収まる予約値 7 が往復しない"
+        );
+    }
+
+    /// 31 ビットを超える `referenced_size` と 3 ビットを超える `sap_type` は encode で拒否すること
+    #[test]
+    fn sidx_box_rejects_out_of_range_reference_fields() {
+        for (referenced_size, sap_type, field_name) in [
+            (0x8000_0000, 0, "referenced_size"),
+            (0, 8, "sap_type"),
+            (0, u8::MAX, "sap_type"),
+        ] {
+            let sidx = sidx_box_with_reference(referenced_size, sap_type);
+            let error = sidx
+                .encode_to_vec()
+                .expect_err("範囲外の参照フィールドが encode できてしまった");
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidInput,
+                "{field_name} の範囲外エラーが InvalidInput ではない (reason={})",
+                error.reason
+            );
+            assert!(
+                error.reason.contains(field_name),
+                "エラー理由に {field_name} が含まれない (reason={})",
+                error.reason
+            );
+
+            // ヘッダーを書く前に検査するため、空のバッファでも InvalidInput になる
+            let mut empty = [];
+            let error = sidx
+                .encode(&mut empty)
+                .expect_err("範囲外の参照フィールドが空バッファへの encode で受理された");
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidInput,
+                "{field_name} の空バッファへの encode が InvalidInput ではない (reason={})",
+                error.reason
+            );
+        }
+    }
+
+    /// 先頭以外の参照が範囲外でも、すべての参照を検査して encode を拒否すること
+    #[test]
+    fn sidx_box_checks_all_references() {
+        for (referenced_size, sap_type, field_name) in
+            [(0x8000_0000, 0, "referenced_size"), (1, 8, "sap_type")]
+        {
+            let mut sidx = sidx_box_with_reference(1, 0);
+            sidx.references.push(SidxReference {
+                reference_type: false,
+                referenced_size,
+                subsegment_duration: 1,
+                starts_with_sap: false,
+                sap_type,
+                sap_delta_time: 0,
+            });
+            let error = sidx
+                .encode_to_vec()
+                .expect_err("2 番目の参照の範囲外フィールドが encode できてしまった");
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidInput,
+                "2 番目の参照の {field_name} の範囲外エラーが InvalidInput ではない (reason={})",
+                error.reason
+            );
+            assert!(
+                error.reason.contains(field_name),
+                "2 番目の参照のエラー理由に {field_name} が含まれない (reason={})",
+                error.reason
+            );
+
+            // ヘッダーを書く前に全参照を検査するため、空のバッファでも InvalidInput になる
+            let mut empty = [];
+            let error = sidx
+                .encode(&mut empty)
+                .expect_err("2 番目の参照の範囲外フィールドが空バッファへの encode で受理された");
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidInput,
+                "2 番目の参照の {field_name} の空バッファへの encode が InvalidInput ではない (reason={})",
+                error.reason
+            );
+        }
+    }
+
     /// MoofBox: 最小構成
     #[test]
     fn moof_box_minimal() {

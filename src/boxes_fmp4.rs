@@ -1106,6 +1106,9 @@ impl BaseBox for StypBox {
 ///
 /// セグメントインデックスボックス。DASH などで使用される。
 /// メディアセグメントへの参照情報を格納する。
+///
+/// `referenced_size` が 31 ビットを超える、または `sap_type` が 3 ビットを超える参照を含む場合、
+/// [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SidxBox {
     /// 参照対象のストリーム識別子（通常は対応する `tkhd` の `track_id`）
@@ -1135,6 +1138,26 @@ impl SidxBox {
 
 impl Encode for SidxBox {
     fn encode(&self, buf: &mut [u8]) -> Result<usize> {
+        // ISO/IEC 14496-12:2022 の 8.16.3.2 では、referenced_size は unsigned int(31)、
+        // SAP_type は unsigned int(3) である。8.16.3.3 では SAP_type の 7 が予約値だが、
+        // 3 ビットに収まるため受理する。範囲外の値をマスクせずエラーにする。
+        // ヘッダーを書き込む前に全参照を検査し、バッファ長によってエラー種別が変わらない
+        // ようにする。将来の改訂で仕様が変わる可能性がある。
+        for reference in &self.references {
+            if reference.referenced_size > 0x7FFF_FFFF {
+                return Err(Error::invalid_input(format!(
+                    "SidxBox referenced_size exceeds 31 bits: {}",
+                    reference.referenced_size
+                )));
+            }
+            if reference.sap_type > 0x7 {
+                return Err(Error::invalid_input(format!(
+                    "SidxBox sap_type exceeds 3 bits: {}",
+                    reference.sap_type
+                )));
+            }
+        }
+
         let header = BoxHeader::new_variable_size(Self::TYPE);
         let mut offset = header.encode(buf)?;
         offset += FullBoxHeader::from_box(self).encode(&mut buf[offset..])?;
@@ -1168,15 +1191,15 @@ impl Encode for SidxBox {
 
         for reference in &self.references {
             // reference_type (1 bit) | referenced_size (31 bits)
-            let first_word = ((reference.reference_type as u32) << 31)
-                | (reference.referenced_size & 0x7FFFFFFF);
+            let first_word = ((reference.reference_type as u32) << 31) | reference.referenced_size;
             offset += first_word.encode(&mut buf[offset..])?;
 
             offset += reference.subsegment_duration.encode(&mut buf[offset..])?;
 
             // starts_with_sap (1 bit) | sap_type (3 bits) | sap_delta_time (28 bits)
+            // sap_delta_time は 28 ビットにマスクする。値の検査は行わない。
             let third_word = ((reference.starts_with_sap as u32) << 31)
-                | ((reference.sap_type as u32 & 0x7) << 28)
+                | ((reference.sap_type as u32) << 28)
                 | (reference.sap_delta_time & 0x0FFFFFFF);
             offset += third_word.encode(&mut buf[offset..])?;
         }
@@ -1290,12 +1313,21 @@ pub struct SidxReference {
     /// true の場合は sidx への参照、false の場合はメディアセグメントへの参照
     pub reference_type: bool,
     /// 参照先のサイズ（バイト）
+    ///
+    /// ISO/IEC 14496-12:2022 の 8.16.3.2 では `unsigned int(31)` である。
+    /// 31 ビットを超える値を設定すると [`SidxBox`] の [`Encode::encode`] は
+    /// [`crate::ErrorKind::InvalidInput`] を返す。
     pub referenced_size: u32,
     /// サブセグメントの継続時間（[`SidxBox::timescale`] 単位）
     pub subsegment_duration: u32,
     /// SAP で始まるかどうか
     pub starts_with_sap: bool,
     /// SAP の種類 (0-7)
+    ///
+    /// ISO/IEC 14496-12:2022 の 8.16.3.2 では `unsigned int(3)` であり、
+    /// 8.16.3.3 では 7 が予約値とされている。7 は 3 ビットに収まるため受理し、
+    /// 8 以上を設定すると [`SidxBox`] の [`Encode::encode`] は
+    /// [`crate::ErrorKind::InvalidInput`] を返す。
     pub sap_type: u8,
     /// SAP までのデルタ時間（[`SidxBox::timescale`] 単位）
     pub sap_delta_time: u32,

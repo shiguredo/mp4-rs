@@ -365,6 +365,10 @@
   - `duration-is-empty` の空き時間も累積 DTS に含める
   - `Fmp4SegmentDemuxer::handle_media_segment` がエラーを返した場合は累積 DTS を更新しない
   - @voluntas
+- [FIX] `SidxBox` が 31 ビットを超える `referenced_size` と 3 ビットを超える `sap_type` をマスクして書いていたのを修正する
+  - `SidxBox` の encode は、範囲外の参照があると `ErrorKind::InvalidInput` を返す
+  - `Fmp4SegmentMuxer::create_media_segment_metadata_with_sidx` は、`referenced_size` が 31 ビットを超える場合に `MuxError::EncodeError` を返す
+  - @voluntas
 
 ### misc
 

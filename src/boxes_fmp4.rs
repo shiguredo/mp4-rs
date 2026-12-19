@@ -1298,6 +1298,307 @@ pub struct SidxReference {
     pub sap_delta_time: u32,
 }
 
+/// [ISO/IEC 14496-12] ProducerReferenceTimeBox class
+///
+/// プロデューサーの参照時刻を保持するボックス。
+/// 直後に続く `moof` の生成時刻と、対応するメディア時刻を関連付ける。
+///
+/// version 0 では `media_time` が 32 bit、version 1 では 64 bit になる。
+/// flags は仕様で定義されたビットフラグをそのまま保持する。
+///
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.16.5 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PrftBox {
+    /// このボックスの FullBox version (0 または 1)
+    pub version: u8,
+
+    /// このボックスの FullBox flags
+    pub flags: FullBoxFlags,
+
+    /// 参照対象のトラック ID
+    pub reference_track_id: u32,
+
+    /// NTP 形式の UTC 時刻
+    pub ntp_timestamp: u64,
+
+    /// `ntp_timestamp` に対応するメディア時刻
+    ///
+    /// version 0 では 32 bit に収まる必要がある。
+    pub media_time: u64,
+}
+
+impl PrftBox {
+    /// ボックス種別
+    pub const TYPE: BoxType = BoxType::Normal(*b"prft");
+}
+
+impl Encode for PrftBox {
+    fn encode(&self, buf: &mut [u8]) -> Result<usize> {
+        if self.version > 1 {
+            return Err(Error::invalid_input(format!(
+                "PrftBox version must be 0 or 1, got {}",
+                self.version
+            )));
+        }
+        if self.flags.get() > 0x00FF_FFFF {
+            return Err(Error::invalid_input(
+                "PrftBox flags exceeds the 24-bit FullBox flags field",
+            ));
+        }
+        if self.version == 0 && self.media_time > u32::MAX as u64 {
+            return Err(Error::invalid_input(
+                "PrftBox media_time exceeds u32::MAX for version 0",
+            ));
+        }
+
+        let header = BoxHeader::new_variable_size(Self::TYPE);
+        let mut offset = header.encode(buf)?;
+        offset += FullBoxHeader::from_box(self).encode(&mut buf[offset..])?;
+        offset += self.reference_track_id.encode(&mut buf[offset..])?;
+        offset += self.ntp_timestamp.encode(&mut buf[offset..])?;
+        if self.version == 0 {
+            offset += (self.media_time as u32).encode(&mut buf[offset..])?;
+        } else {
+            offset += self.media_time.encode(&mut buf[offset..])?;
+        }
+        header.finalize_box_size(&mut buf[..offset])?;
+        Ok(offset)
+    }
+}
+
+impl Decode for PrftBox {
+    fn decode(buf: &[u8]) -> Result<(Self, usize)> {
+        with_box_type(Self::TYPE, || {
+            let (header, payload) = BoxHeader::decode_header_and_payload(buf)?;
+            header.box_type.expect(Self::TYPE)?;
+
+            let mut offset = 0;
+            let full_header = FullBoxHeader::decode_at(payload, &mut offset)?;
+            if full_header.version > 1 {
+                return Err(Error::invalid_data(format!(
+                    "Unsupported PrftBox version: {}",
+                    full_header.version
+                )));
+            }
+
+            let reference_track_id = u32::decode_at(payload, &mut offset)?;
+            let ntp_timestamp = u64::decode_at(payload, &mut offset)?;
+            let media_time = if full_header.version == 0 {
+                u64::from(u32::decode_at(payload, &mut offset)?)
+            } else {
+                u64::decode_at(payload, &mut offset)?
+            };
+            if offset != payload.len() {
+                return Err(Error::invalid_data("PrftBox has trailing bytes"));
+            }
+
+            Ok((
+                Self {
+                    version: full_header.version,
+                    flags: full_header.flags,
+                    reference_track_id,
+                    ntp_timestamp,
+                    media_time,
+                },
+                header.external_size() + payload.len(),
+            ))
+        })
+    }
+}
+
+impl BaseBox for PrftBox {
+    fn box_type(&self) -> BoxType {
+        Self::TYPE
+    }
+
+    fn children<'a>(&'a self) -> Box<dyn 'a + Iterator<Item = &'a dyn BaseBox>> {
+        Box::new(core::iter::empty())
+    }
+}
+
+impl FullBox for PrftBox {
+    fn full_box_version(&self) -> u8 {
+        self.version
+    }
+
+    fn full_box_flags(&self) -> FullBoxFlags {
+        self.flags
+    }
+}
+
+/// [ISO/IEC 14496-12] SubsegmentIndexBox class
+///
+/// サブセグメントのレベルごとのバイト範囲を保持するボックス。
+/// 直前の `sidx` が指すサブセグメントの構造を記述する。
+///
+/// `subsegment_count` と直前の `sidx` の `reference_count` の一致は、
+/// このボックス単体では検証しない。
+///
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.16.4 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SsixBox {
+    /// サブセグメントごとのレベル範囲
+    pub subsegments: Vec<SsixSubsegment>,
+}
+
+impl SsixBox {
+    /// ボックス種別
+    pub const TYPE: BoxType = BoxType::Normal(*b"ssix");
+}
+
+impl Encode for SsixBox {
+    fn encode(&self, buf: &mut [u8]) -> Result<usize> {
+        if self.subsegments.is_empty() {
+            return Err(Error::invalid_input(
+                "SsixBox must contain at least one subsegment",
+            ));
+        }
+        let subsegment_count = u32::try_from(self.subsegments.len())
+            .map_err(|_| Error::invalid_input("SsixBox subsegment count exceeds u32::MAX"))?;
+        // 書き込みを始める前に範囲と件数をすべて確認し、途中まで書き込んだ状態でエラーにしない
+        for subsegment in &self.subsegments {
+            if subsegment.ranges.len() < 2 {
+                return Err(Error::invalid_input(
+                    "SsixBox range_count must be 2 or greater",
+                ));
+            }
+            if u32::try_from(subsegment.ranges.len()).is_err() {
+                return Err(Error::invalid_input("SsixBox range count exceeds u32::MAX"));
+            }
+            for range in &subsegment.ranges {
+                if range.range_size > 0x00FF_FFFF {
+                    return Err(Error::invalid_input("SsixBox range_size exceeds 24 bits"));
+                }
+            }
+        }
+
+        let header = BoxHeader::new_variable_size(Self::TYPE);
+        let mut offset = header.encode(buf)?;
+        offset += FullBoxHeader::from_box(self).encode(&mut buf[offset..])?;
+        offset += subsegment_count.encode(&mut buf[offset..])?;
+        for subsegment in &self.subsegments {
+            let range_count = u32::try_from(subsegment.ranges.len())
+                .expect("bug: SsixBox range count was validated before writing");
+            offset += range_count.encode(&mut buf[offset..])?;
+            for range in &subsegment.ranges {
+                offset += range.level.encode(&mut buf[offset..])?;
+                let bytes = range.range_size.to_be_bytes();
+                offset += bytes[1..].encode(&mut buf[offset..])?;
+            }
+        }
+        header.finalize_box_size(&mut buf[..offset])?;
+        Ok(offset)
+    }
+}
+
+impl Decode for SsixBox {
+    fn decode(buf: &[u8]) -> Result<(Self, usize)> {
+        with_box_type(Self::TYPE, || {
+            let (header, payload) = BoxHeader::decode_header_and_payload(buf)?;
+            header.box_type.expect(Self::TYPE)?;
+
+            let mut offset = 0;
+            let full_header = FullBoxHeader::decode_at(payload, &mut offset)?;
+            if full_header.version != 0 {
+                return Err(Error::invalid_data(format!(
+                    "Unsupported SsixBox version: {}",
+                    full_header.version
+                )));
+            }
+            if full_header.flags.get() != 0 {
+                return Err(Error::invalid_data("SsixBox flags must be 0"));
+            }
+
+            let subsegment_count = u32::decode_at(payload, &mut offset)?;
+            let subsegment_count = usize::try_from(subsegment_count)
+                .map_err(|_| Error::invalid_data("SsixBox subsegment count exceeds usize::MAX"))?;
+            if subsegment_count == 0 {
+                return Err(Error::invalid_data(
+                    "SsixBox must contain at least one subsegment",
+                ));
+            }
+            // 各サブセグメントは少なくとも range_count の 4 バイトを持つ。
+            if subsegment_count > (payload.len() - offset) / 4 {
+                return Err(Error::invalid_data(
+                    "SsixBox subsegment count exceeds available payload",
+                ));
+            }
+
+            let mut subsegments = Vec::new();
+            for _ in 0..subsegment_count {
+                let range_count = u32::decode_at(payload, &mut offset)?;
+                let range_count = usize::try_from(range_count)
+                    .map_err(|_| Error::invalid_data("SsixBox range count exceeds usize::MAX"))?;
+                if range_count < 2 {
+                    return Err(Error::invalid_data(
+                        "SsixBox range_count must be 2 or greater",
+                    ));
+                }
+                // 各 range は level (1 バイト) + range_size (3 バイト) の 4 バイト。
+                if range_count > (payload.len() - offset) / 4 {
+                    return Err(Error::invalid_data(
+                        "SsixBox range count exceeds available payload",
+                    ));
+                }
+
+                let mut ranges = Vec::new();
+                for _ in 0..range_count {
+                    let level = u8::decode_at(payload, &mut offset)?;
+                    let range_size = decode_variable_uint(payload, &mut offset, 3)?;
+                    ranges.push(SsixRange { level, range_size });
+                }
+                subsegments.push(SsixSubsegment { ranges });
+            }
+            if offset != payload.len() {
+                return Err(Error::invalid_data("SsixBox has trailing bytes"));
+            }
+
+            Ok((Self { subsegments }, header.external_size() + payload.len()))
+        })
+    }
+}
+
+impl BaseBox for SsixBox {
+    fn box_type(&self) -> BoxType {
+        Self::TYPE
+    }
+
+    fn children<'a>(&'a self) -> Box<dyn 'a + Iterator<Item = &'a dyn BaseBox>> {
+        Box::new(core::iter::empty())
+    }
+}
+
+impl FullBox for SsixBox {
+    fn full_box_version(&self) -> u8 {
+        0
+    }
+
+    fn full_box_flags(&self) -> FullBoxFlags {
+        FullBoxFlags::new(0)
+    }
+}
+
+/// [`SsixBox`] のサブセグメント 1 個分のレベル範囲
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SsixSubsegment {
+    /// このサブセグメントを構成するレベル範囲
+    pub ranges: Vec<SsixRange>,
+}
+
+/// [`SsixBox`] のレベル範囲
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SsixRange {
+    /// レベル番号
+    pub level: u8,
+
+    /// このレベルのバイト範囲の大きさ
+    ///
+    /// 3 バイトのフィールドに格納するため、`0x00FF_FFFF` 以下でなければならない。
+    pub range_size: u32,
+}
+
 /// [ISO/IEC 14496-12] MovieFragmentRandomAccessBox class
 ///
 /// ムービーフラグメントのランダムアクセス情報を格納するボックス。

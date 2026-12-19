@@ -1506,3 +1506,287 @@ mod fmp4_boxes_boundary_tests {
         assert_eq!(decoded, tfra);
     }
 }
+
+/// `PrftBox` の既知バイト列と意図的なエラーパスに関するテスト
+mod prft_box {
+    use shiguredo_mp4::{Decode, Encode, ErrorKind, FullBoxFlags, boxes::PrftBox};
+
+    /// `PrftBox` version 0 のエンコード結果が既知のバイト列になり、デコードで元に戻ること
+    #[test]
+    fn prft_box_v0_known_bytes() {
+        let prft = PrftBox {
+            version: 0,
+            flags: FullBoxFlags::new(0x000018),
+            reference_track_id: 0x0102_0304,
+            ntp_timestamp: 0x1122_3344_5566_7788,
+            media_time: 0x89AB_CDEF,
+        };
+        let encoded = prft.encode_to_vec().expect("Vec への書き込みは失敗しない");
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&28u32.to_be_bytes());
+        expected.extend_from_slice(b"prft");
+        expected.extend_from_slice(&[0, 0x00, 0x00, 0x18]);
+        expected.extend_from_slice(&0x0102_0304u32.to_be_bytes());
+        expected.extend_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+        expected.extend_from_slice(&0x89AB_CDEFu32.to_be_bytes());
+        assert_eq!(
+            encoded, expected,
+            "PrftBox version 0 のエンコード結果が既知のバイト列と一致しない"
+        );
+
+        let (decoded, size) = PrftBox::decode(&encoded)
+            .expect("直前にエンコードした有効な PrftBox は必ずデコードできる");
+        assert_eq!(
+            size,
+            encoded.len(),
+            "decode の消費バイト数が入力長と一致しない"
+        );
+        assert_eq!(
+            decoded, prft,
+            "デコードした PrftBox がエンコード前の値と一致しない"
+        );
+    }
+
+    /// `PrftBox` version 1 のエンコード結果が既知のバイト列になり、デコードで元に戻ること
+    #[test]
+    fn prft_box_v1_known_bytes() {
+        let prft = PrftBox {
+            version: 1,
+            flags: FullBoxFlags::new(0),
+            reference_track_id: 1,
+            ntp_timestamp: 2,
+            media_time: 0x0000_0001_0000_0002,
+        };
+        let encoded = prft.encode_to_vec().expect("Vec への書き込みは失敗しない");
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&32u32.to_be_bytes());
+        expected.extend_from_slice(b"prft");
+        expected.extend_from_slice(&[1, 0, 0, 0]);
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        expected.extend_from_slice(&2u64.to_be_bytes());
+        expected.extend_from_slice(&0x0000_0001_0000_0002u64.to_be_bytes());
+        assert_eq!(
+            encoded, expected,
+            "PrftBox version 1 のエンコード結果が既知のバイト列と一致しない"
+        );
+
+        let (decoded, size) = PrftBox::decode(&encoded)
+            .expect("直前にエンコードした有効な PrftBox は必ずデコードできる");
+        assert_eq!(
+            size,
+            encoded.len(),
+            "decode の消費バイト数が入力長と一致しない"
+        );
+        assert_eq!(
+            decoded, prft,
+            "デコードした PrftBox がエンコード前の値と一致しない"
+        );
+    }
+
+    /// `PrftBox` version 0 で 32 bit に収まらない media_time をエンコードできないこと
+    #[test]
+    fn prft_box_v0_large_media_time_is_invalid_input() {
+        let prft = PrftBox {
+            version: 0,
+            flags: FullBoxFlags::new(0),
+            reference_track_id: 1,
+            ntp_timestamp: 2,
+            media_time: u64::from(u32::MAX) + 1,
+        };
+        let err = prft
+            .encode_to_vec()
+            .expect_err("version 0 で 32 bit を超える media_time はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+    }
+
+    /// `PrftBox` の flags が 24 bit を超える場合はエンコードできないこと
+    #[test]
+    fn prft_box_flags_exceed_24_bits_is_invalid_input() {
+        let prft = PrftBox {
+            version: 1,
+            flags: FullBoxFlags::new(0x0100_0000),
+            reference_track_id: 1,
+            ntp_timestamp: 2,
+            media_time: 3,
+        };
+        let err = prft
+            .encode_to_vec()
+            .expect_err("24 bit を超える flags を持つ PrftBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+    }
+
+    /// 未対応 version の `PrftBox` と末尾に余分なバイトがある入力を拒否すること
+    #[test]
+    fn prft_box_invalid_version_and_trailing_bytes() {
+        let mut invalid_version = Vec::new();
+        invalid_version.extend_from_slice(&28u32.to_be_bytes());
+        invalid_version.extend_from_slice(b"prft");
+        invalid_version.extend_from_slice(&[2, 0, 0, 0]);
+        invalid_version.extend_from_slice(&[0; 16]);
+        let err = PrftBox::decode(&invalid_version)
+            .expect_err("未対応 version の PrftBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidData);
+
+        let prft = PrftBox {
+            version: 1,
+            flags: FullBoxFlags::new(0),
+            reference_track_id: 1,
+            ntp_timestamp: 2,
+            media_time: 3,
+        };
+        let mut trailing = prft.encode_to_vec().expect("Vec への書き込みは失敗しない");
+        let size = u32::from_be_bytes(
+            trailing[..4]
+                .try_into()
+                .expect("box ヘッダーの size フィールドは 4 バイト"),
+        );
+        trailing[..4].copy_from_slice(&(size + 1).to_be_bytes());
+        trailing.push(0);
+        let err = PrftBox::decode(&trailing)
+            .expect_err("末尾に余分なバイトがある PrftBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidData);
+    }
+}
+
+/// `SsixBox` の既知バイト列と意図的なエラーパスに関するテスト
+mod ssix_box {
+    use shiguredo_mp4::{
+        Decode, Encode, ErrorKind,
+        boxes::{SsixBox, SsixRange, SsixSubsegment},
+    };
+
+    /// `SsixBox` のエンコード結果が既知のバイト列になり、デコードで元に戻ること
+    #[test]
+    fn ssix_box_known_bytes() {
+        let ssix = SsixBox {
+            subsegments: vec![SsixSubsegment {
+                ranges: vec![
+                    SsixRange {
+                        level: 1,
+                        range_size: 0x0000_0102,
+                    },
+                    SsixRange {
+                        level: 2,
+                        range_size: 0x0000_FFFE,
+                    },
+                ],
+            }],
+        };
+        let encoded = ssix.encode_to_vec().expect("Vec への書き込みは失敗しない");
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&28u32.to_be_bytes());
+        expected.extend_from_slice(b"ssix");
+        expected.extend_from_slice(&[0, 0, 0, 0]);
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        expected.extend_from_slice(&2u32.to_be_bytes());
+        expected.extend_from_slice(&[1, 0, 1, 2, 2, 0, 0xFF, 0xFE]);
+        assert_eq!(
+            encoded, expected,
+            "SsixBox のエンコード結果が既知のバイト列と一致しない"
+        );
+
+        let (decoded, size) = SsixBox::decode(&encoded)
+            .expect("直前にエンコードした有効な SsixBox は必ずデコードできる");
+        assert_eq!(
+            size,
+            encoded.len(),
+            "decode の消費バイト数が入力長と一致しない"
+        );
+        assert_eq!(
+            decoded, ssix,
+            "デコードした SsixBox がエンコード前の値と一致しない"
+        );
+    }
+
+    /// `SsixBox` の range_count が 2 未満だとエンコードできないこと
+    #[test]
+    fn ssix_box_range_count_less_than_two_is_invalid_input() {
+        let ssix = SsixBox {
+            subsegments: vec![SsixSubsegment {
+                ranges: vec![SsixRange {
+                    level: 1,
+                    range_size: 1,
+                }],
+            }],
+        };
+        let err = ssix
+            .encode_to_vec()
+            .expect_err("range_count が 2 未満の SsixBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+    }
+
+    /// `SsixBox` のサブセグメントが空だとエンコードできないこと
+    #[test]
+    fn ssix_box_empty_subsegments_is_invalid_input() {
+        let ssix = SsixBox {
+            subsegments: vec![],
+        };
+        let err = ssix
+            .encode_to_vec()
+            .expect_err("サブセグメントが空の SsixBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+    }
+
+    /// `SsixBox` の range_size が 24 bit を超えるとエンコードできないこと
+    #[test]
+    fn ssix_box_large_range_size_is_invalid_input() {
+        let ssix = SsixBox {
+            subsegments: vec![SsixSubsegment {
+                ranges: vec![
+                    SsixRange {
+                        level: 1,
+                        range_size: 0x0100_0000,
+                    },
+                    SsixRange {
+                        level: 2,
+                        range_size: 1,
+                    },
+                ],
+            }],
+        };
+        let err = ssix
+            .encode_to_vec()
+            .expect_err("24 bit を超える range_size を持つ SsixBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+    }
+
+    /// `SsixBox` の flags、未対応 version、末尾の余分なバイトを拒否すること
+    #[test]
+    fn ssix_box_invalid_flags_version_and_trailing_bytes() {
+        let mut base = Vec::new();
+        base.extend_from_slice(&28u32.to_be_bytes());
+        base.extend_from_slice(b"ssix");
+        base.extend_from_slice(&[0, 0, 0, 0]);
+        base.extend_from_slice(&1u32.to_be_bytes());
+        base.extend_from_slice(&2u32.to_be_bytes());
+        base.extend_from_slice(&[1, 0, 1, 2, 2, 0, 0, 3]);
+
+        let mut invalid_flags = base.clone();
+        invalid_flags[8] = 0;
+        invalid_flags[11] = 1;
+        let err =
+            SsixBox::decode(&invalid_flags).expect_err("flags が 0 でない SsixBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidData);
+
+        let mut invalid_version = base.clone();
+        invalid_version[8] = 1;
+        let err = SsixBox::decode(&invalid_version)
+            .expect_err("未対応 version の SsixBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidData);
+
+        let mut trailing = base;
+        let size = u32::from_be_bytes(
+            trailing[..4]
+                .try_into()
+                .expect("box ヘッダーの size フィールドは 4 バイト"),
+        );
+        trailing[..4].copy_from_slice(&(size + 1).to_be_bytes());
+        trailing.push(0);
+        let err = SsixBox::decode(&trailing)
+            .expect_err("末尾に余分なバイトがある SsixBox はエラーになる");
+        assert_eq!(err.kind, ErrorKind::InvalidData);
+    }
+}

@@ -134,6 +134,11 @@
   - fMP4 の初期化セグメントにも `edts` を書き出せる
   - wasm の `tracks()` に `movie_timescale` と `edit_list` を追加し、`Mp4FileMuxer.withOptions()` / `Fmp4SegmentMuxer.withOptions()` で編集リストを指定できるようにする
   - @voluntas
+- [ADD] ISO BMFF の box 構造検証 API と `PrftBox` / `SsixBox` を追加する
+  - `boxes::validate_box()` と `boxes::validate_top_level_boxes()` を追加する。既知の box を型付きで検証し、`moof` / `traf` の子 box も検証する。未知の box type と未対応の FullBox version は読み飛ばす
+  - `PrftBox` と `SsixBox` / `SsixSubsegment` / `SsixRange` を追加する
+  - `Fmp4SegmentDemuxer` の既定動作は変えない。`senc` は `tenc` の文脈が必要なため、単体の検証 API の対象外とする
+  - @voluntas
 - [FIX] `Fmp4FileDemuxer` が `tfhd` の `base_data_offset` にファイル先頭からの絶対値を持つファイルを読めなかったのを修正する
   - これまでは絶対値の `base_data_offset` をエラーにしていた
   - メディアセグメントの先頭位置を基準に相対値へ変換して扱うようにする

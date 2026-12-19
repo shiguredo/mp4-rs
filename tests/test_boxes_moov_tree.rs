@@ -1035,6 +1035,34 @@ mod prop_boxes_boundary_tests {
         assert_eq!(decoded.balance.fraction, 0);
     }
 
+    /// SmhdBox: 符号付き 8.8 の balance
+    ///
+    /// `0xFF00`（-1.0）、`0x0100`（1.0）、`0x0000`（0.0）、`0xFF80`（-0.5）を固定バイト列で確認する
+    #[test]
+    fn smhd_box_signed_balance() {
+        // size=16, type="smhd", version=0, flags=0, balance=0xFF00, reserved=0
+        let template = [
+            0x00, 0x00, 0x00, 0x10, b's', b'm', b'h', b'd', 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00,
+            0x00, 0x00,
+        ];
+        // balance フィールド（オフセット 12 の 2 バイト）と、期待する整数部・小数部
+        for (balance_bytes, integer, fraction) in [
+            ([0xFF, 0x00], -1i8, 0u8),
+            ([0x01, 0x00], 1i8, 0u8),
+            ([0x00, 0x00], 0i8, 0u8),
+            ([0xFF, 0x80], -1i8, 128u8),
+        ] {
+            let mut bytes = template;
+            bytes[12..14].copy_from_slice(&balance_bytes);
+            let (smhd, size) =
+                SmhdBox::decode(&bytes).expect("16 バイトの有効な smhd ボックスをデコードできる");
+            assert_eq!(size, 16);
+            assert_eq!(smhd.balance, FixedPointNumber::new(integer, fraction));
+            let encoded = smhd.encode_to_vec().expect("Vec への書き込みは失敗しない");
+            assert_eq!(encoded, bytes);
+        }
+    }
+
     /// VmhdBox: デフォルト値
     #[test]
     fn vmhd_box_default() {

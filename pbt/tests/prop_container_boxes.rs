@@ -336,7 +336,7 @@ fn stbl_box_co64_roundtrip() -> noprop::TestResult {
 fn minf_box_audio_roundtrip() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
     noprop::Runner::new(seed).run(CASES, |ctx| {
-        let balance_int = noprop::sample_u8(ctx);
+        let balance_int = noprop::sample_i8(ctx);
         let balance_frac = noprop::sample_u8(ctx);
         let minf = MinfBox {
             media_header: Some(MediaHeader::Smhd(SmhdBox {
@@ -352,7 +352,13 @@ fn minf_box_audio_roundtrip() -> noprop::TestResult {
 
         assert_eq!(size, encoded.len());
         match &decoded.media_header {
-            Some(MediaHeader::Smhd(_smhd)) => {}
+            Some(MediaHeader::Smhd(smhd)) => {
+                assert_eq!(
+                    smhd.balance,
+                    FixedPointNumber::new(balance_int, balance_frac),
+                    "SmhdBox の balance がエンコード前と一致すること"
+                );
+            }
             _ => panic!("SmhdBox を期待した"),
         }
         Ok(())

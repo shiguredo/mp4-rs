@@ -11,6 +11,10 @@
 
 ## develop
 
+- [CHANGE] `SmhdBox::balance` と `SmhdBox::DEFAULT_BALANCE` の型を `FixedPointNumber<u8, u8>` から `FixedPointNumber<i8, u8>` に変更する
+  - ISO/IEC 14496-12:2022 の 12.2.2.2 の `template int(16) balance` と 12.2.2.3 の固定小数 8.8 に合わせ、`0xFF00` をこれまで 255.0 として読んでいたのを -1.0 に、全左 -1.0 をエンコードできるようにする
+  - `SmhdBox::balance` の doc に ISO/IEC 14496-12:2022 の 12.2.2.2 と 12.2.2.3、符号付きの固定小数 8.8 の説明、将来の改訂で変わる可能性があることを追記する
+  - @voluntas
 - [CHANGE] `SegmentMuxerOptions` に `cmaf` フィールドを追加する
   - `..Default::default()` を使わずに構造体リテラルを構築している箇所は、`cmaf: None` の追加が必要になる
   - @voluntas

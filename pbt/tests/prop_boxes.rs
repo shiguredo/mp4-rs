@@ -818,7 +818,7 @@ fn hdlr_box_roundtrip() -> noprop::TestResult {
 fn smhd_box_roundtrip() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
     noprop::Runner::new(seed).run(CASES, |ctx| {
-        let balance_int = noprop::sample_u8(ctx);
+        let balance_int = noprop::sample_i8(ctx);
         let balance_frac = noprop::sample_u8(ctx);
         let smhd = SmhdBox {
             balance: FixedPointNumber::new(balance_int, balance_frac),

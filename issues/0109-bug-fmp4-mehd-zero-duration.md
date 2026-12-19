@@ -3,7 +3,7 @@
 - Created: 2026-09-29
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-fmp4-mehd-zero-duration
-- Polished: 2026-10-05
+- Polished: 2026-12-19
 - Refreshed: 2026-11-14
 
 ## 目的
@@ -20,16 +20,17 @@ ISO/IEC 14496-12:2022 の 8.8.2.3 では、`fragment_duration` はフラグメ�
 
 ## 設計方針
 
-- `build_init_moov` は `mehd_box: None` にする
+- `build_init_moov` は `mehd_box: None` にする。ISO/IEC 14496-12:2022 の 8.8.2.1 / 8.8.2.3 に従い、全体長が決まらないリアルタイムの init セグメントでは `mehd` を省略し、将来の改訂で仕様が変わる可能性があることもコメントに残す
 - 全体長を後から書き戻す API は足さない。この muxer はセグメントを 1 つずつ受け取るため最終フラグメントまで全体長が確定せず、init は最初のセグメント直後に出力されうる
 - `mvhd` / `tkhd` の duration 0 は、フラグメントがあるときのトラック duration としてこのまま残す。変えるのは `mehd` の有無だけである
-- `CHANGES.md` の develop に `[FIX]` を追記する。init セグメントの `mvex` から `mehd` が消えてバイト列が変わるが、公開 API のシグネチャは変わらず、仕様に適合しない出力を直す修正であるため
+- `tests/test_mux_fmp4_segment.rs` に、init セグメントをデコードして `mvex_box.mehd_box` が `None`、`mvhd.duration` と `tkhd.duration` が 0 であることを確認するテストを追加する
+- `CHANGES.md` の develop に `[FIX]` を追記する。init セグメントの `mvex` から `mehd` が消えてバイト列が変わることも記し、公開 API のシグネチャは変わらず、仕様に適合しない出力を直す修正であるため
 
 ## 完了条件
 
-- `Fmp4SegmentMuxer` の init セグメントの `mvex` に `mehd` が無い
-- `mvhd.duration` と `tkhd.duration` は 0 のままである（回帰確認）
+- `Fmp4SegmentMuxer` の init セグメントの `mvex` に `mehd` が無い。init セグメントをデコードして `mvex_box.mehd_box` が `None` であることを確認するテストを追加する
+- `mvhd.duration` と `tkhd.duration` は 0 のままである（回帰確認。上のテストで `mvhd.duration` と各 `tkhd.duration` も 0 であることを確認する）
 - `MoovBox::decode` と `MvexBox::decode` が `mehd` の無い `mvex` を読み、`Fmp4SegmentDemuxer::handle_init_segment` が `mehd` の無い init セグメントを処理し、`tracks()` でトラック情報を取得できる（回帰確認。既存の手組みテストと `pbt/tests/prop_fmp4_segment_mux_demux.rs` の mux→demux 往復で確認できる）
 - `Fmp4SegmentMuxer` の公開 API に `fragment_duration` や `mehd` を設定・更新するメソッドを追加していない
 - `CHANGES.md` の develop に `[FIX]` エントリがある
-- `cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz -- -D warnings` と `cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz` が通る
+- `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する

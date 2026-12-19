@@ -1644,7 +1644,12 @@ pub struct SsixRange {
 /// ただし、そうした `tfra` のサイズが 0 の場合は [`crate::ErrorKind::InvalidData`] を返す。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MfraBox {
-    /// トラックごとに 1 個の `tfra` ボックス（ランダムアクセスエントリー列）
+    /// トラックごとに 0 個または 1 個の `tfra` ボックス（ランダムアクセスエントリー列）
+    ///
+    /// このライブラリの `Fmp4SegmentMuxer::mfra_bytes` は、同期サンプルが 1 件も無い
+    /// トラックの `tfra` を書き出さない。`tfra` が無いことは
+    /// 全サンプルが同期サンプルであることを意味しない
+    /// (ISO/IEC 14496-12:2022 の 8.8.10.1)。なお、この扱いは将来の改訂で変わる可能性がある。
     pub tfra_boxes: Vec<TfraBox>,
 
     /// 末尾に配置される必須の `mfro` ボックス（仕様上は親の `mfra` 全体のバイト数を持つ）
@@ -1795,7 +1800,12 @@ pub struct TfraBox {
     /// 範囲外の値を設定すると [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
     pub length_size_of_sample_num: u8,
 
-    /// ランダムアクセスエントリー列（各エントリーが 1 個の同期サンプルの位置を指す）
+    /// ランダムアクセスエントリー列
+    ///
+    /// 各エントリーは 1 個の同期サンプルの位置と presentation time を持つ。
+    /// 空の場合は、そのトラックの全サンプルが同期サンプルであることを示す
+    /// (ISO/IEC 14496-12:2022 の 8.8.10.3)。
+    /// なお、ここでの扱いは将来の改訂で変わる可能性がある。
     pub entries: Vec<TfraEntry>,
 }
 
@@ -2002,8 +2012,11 @@ impl FullBox for TfraBox {
 /// [`TfraBox`] のエントリー
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TfraEntry {
-    /// このエントリーが指すサンプルの presentation time
+    /// このエントリーが指す同期サンプルの presentation time
     /// （そのトラックの media timescale 単位）
+    ///
+    /// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.8.10.3 に基づくものであり、
+    /// 将来の改訂で変わる可能性がある。
     pub time: u64,
 
     /// 該当サンプルを含む `moof` ボックスのファイル先頭からの絶対バイトオフセット

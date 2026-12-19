@@ -373,6 +373,11 @@
   - 参照トラックの直後の DTS から `earliest_presentation_time` を引いた値にし、次セグメントの EPT が直後の DTS と異なる場合は仕様値と一致しない近似であることを doc に記載する
   - 差が負、または `u32` に収まらない場合は `MuxError::EncodeError` を返し、内部状態を変更しない
   - @voluntas
+- [FIX] `Fmp4SegmentMuxer` の `tfra` が最初の同期サンプルの presentation time ではなく、セグメント先頭の decode time を書いていたのを修正する
+  - 各セグメントの最初の同期サンプルの PTS と `trun` 内のサンプル番号を書き、同期サンプルが無いセグメントはエントリーにしない
+  - `length_size_of_sample_num` を `sample_number` の最大値に応じて選ぶ
+  - 同期サンプルの PTS が負、または `u64` に収まらない場合は `mfra_bytes` が `MuxError::Overflow` を返す
+  - @voluntas
 
 ### misc
 

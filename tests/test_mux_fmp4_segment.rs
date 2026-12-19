@@ -20,6 +20,7 @@
 //!   エラー契約と、`u32` 超過エラーの維持
 //! - `create_media_segment_metadata_with_sidx` の `subsegment_duration` が
 //!   直後の DTS と EPT の差になり、負の差と `u32` 超過を拒否すること
+//! - `create_media_segment_metadata_with_sidx` がエラーを返したときに内部状態が進まないこと
 //! - `mfra` の `tfra` が各セグメントの最初の同期サンプルの PTS と `sample_number` を指し、
 //!   同期サンプルが無いセグメントを除外し、`sample_number` の幅と PTS エラーを確認すること
 //!
@@ -334,7 +335,7 @@ fn assert_subsegment_duration_error_does_not_change_state(invalid_samples: &[Sam
     let error = muxer
         .create_media_segment_metadata_with_sidx(invalid_samples)
         .expect_err("subsegment_duration のエラーを期待した");
-    match error {
+    let (first_kind, first_reason) = match error {
         MuxError::EncodeError(error) => {
             assert_eq!(
                 error.kind,
@@ -347,13 +348,31 @@ fn assert_subsegment_duration_error_does_not_change_state(invalid_samples: &[Sam
                 "エラー理由に subsegment_duration が含まれない (reason={})",
                 error.reason
             );
+            (error.kind, error.reason)
         }
         other => panic!("EncodeError を期待したが {other:?} だった"),
+    };
+
+    // 同じ入力をもう一度呼んでも同じエラーになり、状態はさらに進まない
+    let retry = muxer
+        .create_media_segment_metadata_with_sidx(invalid_samples)
+        .expect_err("subsegment_duration の再試行でもエラーを期待した");
+    match retry {
+        MuxError::EncodeError(error) => {
+            assert_eq!(error.kind, first_kind, "再試行のエラー種別が変わった");
+            assert_eq!(error.reason, first_reason, "再試行のエラー理由が変わった");
+        }
+        other => panic!("再試行で EncodeError を期待したが {other:?} だった"),
     }
     let init_after_error = muxer.init_segment_bytes();
     assert!(
         matches!(&init_after_error, Err(MuxError::EmptyTracks)),
         "エラーを返した呼び出しで track が登録された: {init_after_error:?}"
+    );
+    let mfra_after_error = muxer.mfra_bytes();
+    assert!(
+        matches!(&mfra_after_error, Err(MuxError::EmptyTracks)),
+        "エラーを返した呼び出しで mfra が生成可能になった: {mfra_after_error:?}"
     );
 
     // 失敗した呼び出しの sample entry と異なる寸法を使い、sample entry の登録が
@@ -392,6 +411,147 @@ fn assert_subsegment_duration_error_does_not_change_state(invalid_samples: &[Sam
     assert_eq!(
         after_mfra, expected_mfra,
         "エラーを返した呼び出しで mfra が変わった"
+    );
+}
+
+/// `referenced_size` のエラー後に muxer の状態が進んでいないことを確認する
+///
+/// 先行セグメントを作った状態でエラーを起こし、失敗前後で init セグメントと mfra が
+/// 変わらないこと、同じ入力の再試行で同じエラーになること、失敗後の有効なセグメントが
+/// 失敗を経験していない muxer と一致することを確認する。
+fn assert_referenced_size_error_does_not_change_state(
+    invalid_data_size: usize,
+    expected_reason_part: &str,
+) {
+    let entry = create_avc1_sample_entry(320, 240);
+    let first_samples = [video_sample_with_timing(entry.clone(), 3000, None, 0, 16)];
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    muxer
+        .create_media_segment_metadata_with_sidx(&first_samples)
+        .expect("先行セグメントの生成に失敗した");
+    let init_before = muxer
+        .init_segment_bytes()
+        .expect("エラー前の init セグメントの生成に失敗した");
+    let mfra_before = muxer
+        .mfra_bytes()
+        .expect("エラー前の mfra の生成に失敗した");
+
+    // 先行セグメントと異なる sample entry を使い、失敗時に sample entry が登録された場合も検出する
+    let invalid_samples = [video_sample_with_timing(
+        create_avc1_sample_entry(640, 480),
+        3000,
+        None,
+        0,
+        invalid_data_size,
+    )];
+    let error = muxer
+        .create_media_segment_metadata_with_sidx(&invalid_samples)
+        .expect_err("referenced_size のエラーを期待した");
+    let (first_kind, first_reason) = match error {
+        MuxError::EncodeError(error) => {
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidData,
+                "referenced_size のエラー種別が InvalidData ではない (reason={})",
+                error.reason
+            );
+            assert!(
+                error.reason.contains("referenced_size"),
+                "エラー理由に referenced_size が含まれない (reason={})",
+                error.reason
+            );
+            assert!(
+                error.reason.contains(expected_reason_part),
+                "エラー理由に {expected_reason_part} が含まれない (reason={})",
+                error.reason
+            );
+            (error.kind, error.reason)
+        }
+        other => panic!("EncodeError を期待したが {other:?} だった"),
+    };
+
+    assert_eq!(
+        muxer
+            .init_segment_bytes()
+            .expect("エラー直後の init セグメントの生成に失敗した"),
+        init_before,
+        "referenced_size のエラー直後で init セグメントが変わった"
+    );
+    assert_eq!(
+        muxer
+            .mfra_bytes()
+            .expect("エラー直後の mfra の生成に失敗した"),
+        mfra_before,
+        "referenced_size のエラー直後で mfra が変わった"
+    );
+
+    let retry = muxer
+        .create_media_segment_metadata_with_sidx(&invalid_samples)
+        .expect_err("referenced_size の再試行でもエラーを期待した");
+    match retry {
+        MuxError::EncodeError(error) => {
+            assert_eq!(error.kind, first_kind, "再試行のエラー種別が変わった");
+            assert_eq!(error.reason, first_reason, "再試行のエラー理由が変わった");
+        }
+        other => panic!("再試行で EncodeError を期待したが {other:?} だった"),
+    }
+    assert_eq!(
+        muxer
+            .init_segment_bytes()
+            .expect("エラー後の init セグメントの生成に失敗した"),
+        init_before,
+        "referenced_size のエラーを返した呼び出しで init セグメントが変わった"
+    );
+    assert_eq!(
+        muxer
+            .mfra_bytes()
+            .expect("エラー後の mfra の生成に失敗した"),
+        mfra_before,
+        "referenced_size のエラーを返した呼び出しで mfra が変わった"
+    );
+
+    let valid_samples = [video_sample_with_timing(
+        create_avc1_sample_entry(640, 480),
+        3000,
+        None,
+        0,
+        16,
+    )];
+    let after_segment = muxer
+        .create_media_segment_metadata_with_sidx(&valid_samples)
+        .expect("エラー後の有効なセグメントの生成に失敗した");
+    let after_init = muxer
+        .init_segment_bytes()
+        .expect("エラー後の init セグメントの生成に失敗した");
+    let after_mfra = muxer
+        .mfra_bytes()
+        .expect("エラー後の mfra の生成に失敗した");
+
+    let mut control = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    control
+        .create_media_segment_metadata_with_sidx(&first_samples)
+        .expect("比較用の先行セグメントの生成に失敗した");
+    let expected_segment = control
+        .create_media_segment_metadata_with_sidx(&valid_samples)
+        .expect("比較用の有効なセグメントの生成に失敗した");
+    let expected_init = control
+        .init_segment_bytes()
+        .expect("比較用の init セグメントの生成に失敗した");
+    let expected_mfra = control
+        .mfra_bytes()
+        .expect("比較用の mfra の生成に失敗した");
+
+    assert_eq!(
+        after_segment, expected_segment,
+        "referenced_size のエラーを返した呼び出しでセグメントの出力が変わった"
+    );
+    assert_eq!(
+        after_init, expected_init,
+        "referenced_size のエラーを返した呼び出しで init セグメントが変わった"
+    );
+    assert_eq!(
+        after_mfra, expected_mfra,
+        "referenced_size のエラーを返した呼び出しで mfra が変わった"
     );
 }
 
@@ -704,21 +864,74 @@ fn sidx_ept_reflects_negative_cto_below_decode_time() {
 /// いずれかのサンプルの PTS が負になると `MuxError::Overflow` になること
 ///
 /// `decode_time=0` で `CTO=-1` のサンプルは PTS=-1 となり、`u64` の EPT に収まらない。
+/// エラー後に内部状態が変わらないこと、同じ入力の再試行、エラー後の有効なセグメントが
+/// 失敗を経験していない muxer と一致することも確認する。
 #[test]
 fn sidx_ept_rejects_negative_pts() {
     let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
     let entry = create_avc1_sample_entry(320, 240);
-    let result = muxer.create_media_segment_metadata_with_sidx(&[video_sample_with_timing(
-        entry,
-        100,
-        Some(-1),
-        0,
-        16,
-    )]);
+    let invalid_samples = [video_sample_with_timing(entry, 100, Some(-1), 0, 16)];
+    let result = muxer.create_media_segment_metadata_with_sidx(&invalid_samples);
     assert!(
         matches!(result, Err(MuxError::Overflow)),
         "負 PTS では Overflow を期待したが {:?} だった",
         result
+    );
+    assert!(
+        matches!(muxer.init_segment_bytes(), Err(MuxError::EmptyTracks)),
+        "負 PTS のエラー後に track が登録された"
+    );
+    assert!(
+        matches!(muxer.mfra_bytes(), Err(MuxError::EmptyTracks)),
+        "負 PTS のエラー後に mfra が生成可能になった"
+    );
+
+    // 同じ入力をもう一度呼んでも同じエラーになり、状態は進まない
+    let retry = muxer.create_media_segment_metadata_with_sidx(&invalid_samples);
+    assert!(
+        matches!(retry, Err(MuxError::Overflow)),
+        "負 PTS の再試行でも Overflow を期待したが {:?} だった",
+        retry
+    );
+
+    // エラー後の有効なセグメントが、失敗を経験していない muxer と一致する
+    let valid_samples = [video_sample_with_timing(
+        create_avc1_sample_entry(640, 480),
+        3000,
+        None,
+        0,
+        16,
+    )];
+    let after_segment = muxer
+        .create_media_segment_metadata_with_sidx(&valid_samples)
+        .expect("エラー後の有効なセグメントの生成に失敗した");
+    let mut fresh_muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let expected_segment = fresh_muxer
+        .create_media_segment_metadata_with_sidx(&valid_samples)
+        .expect("比較用のセグメントの生成に失敗した");
+    let after_init = muxer
+        .init_segment_bytes()
+        .expect("エラー後の init セグメントの生成に失敗した");
+    let after_mfra = muxer
+        .mfra_bytes()
+        .expect("エラー後の mfra の生成に失敗した");
+    let expected_init = fresh_muxer
+        .init_segment_bytes()
+        .expect("比較用の init セグメントの生成に失敗した");
+    let expected_mfra = fresh_muxer
+        .mfra_bytes()
+        .expect("比較用の mfra の生成に失敗した");
+    assert_eq!(
+        after_segment, expected_segment,
+        "負 PTS のエラーを返した呼び出しでセグメントの出力が変わった"
+    );
+    assert_eq!(
+        after_init, expected_init,
+        "負 PTS のエラーを返した呼び出しで init セグメントが変わった"
+    );
+    assert_eq!(
+        after_mfra, expected_mfra,
+        "負 PTS のエラーを返した呼び出しで mfra が変わった"
     );
 }
 
@@ -791,6 +1004,12 @@ fn sidx_subsegment_duration_rejects_u32_overflow_when_duration_sum_fits() {
     muxer
         .create_media_segment_metadata_with_sidx(&first_samples)
         .expect("第 1 セグメントの生成に失敗した");
+    let init_before = muxer
+        .init_segment_bytes()
+        .expect("エラー前の init セグメントの生成に失敗した");
+    let mfra_before = muxer
+        .mfra_bytes()
+        .expect("エラー前の mfra の生成に失敗した");
 
     let second_samples = [video_sample_with_timing(
         entry,
@@ -802,7 +1021,7 @@ fn sidx_subsegment_duration_rejects_u32_overflow_when_duration_sum_fits() {
     let error = muxer
         .create_media_segment_metadata_with_sidx(&second_samples)
         .expect_err("和は u32 に収まるが差が u32 を超える入力がエラーにならなかった");
-    match error {
+    let (first_kind, first_reason) = match error {
         MuxError::EncodeError(error) => {
             assert_eq!(
                 error.kind,
@@ -815,9 +1034,35 @@ fn sidx_subsegment_duration_rejects_u32_overflow_when_duration_sum_fits() {
                 "エラー理由に subsegment_duration が含まれない (reason={})",
                 error.reason
             );
+            (error.kind, error.reason)
         }
         other => panic!("EncodeError を期待したが {other:?} だった"),
+    };
+
+    let retry = muxer
+        .create_media_segment_metadata_with_sidx(&second_samples)
+        .expect_err("subsegment_duration の再試行でもエラーを期待した");
+    match retry {
+        MuxError::EncodeError(error) => {
+            assert_eq!(error.kind, first_kind, "再試行のエラー種別が変わった");
+            assert_eq!(error.reason, first_reason, "再試行のエラー理由が変わった");
+        }
+        other => panic!("再試行で EncodeError を期待したが {other:?} だった"),
     }
+    assert_eq!(
+        muxer
+            .init_segment_bytes()
+            .expect("エラー後の init セグメントの生成に失敗した"),
+        init_before,
+        "subsegment_duration のエラーで init セグメントが変わった"
+    );
+    assert_eq!(
+        muxer
+            .mfra_bytes()
+            .expect("エラー後の mfra の生成に失敗した"),
+        mfra_before,
+        "subsegment_duration のエラーで mfra が変わった"
+    );
 
     // 失敗した呼び出しで状態が進んでいないことを、失敗を経験していない muxer と比較する
     let valid_entry = create_avc1_sample_entry(640, 480);
@@ -938,6 +1183,7 @@ fn sidx_ept_ignores_non_reference_track_samples() {
 ///
 /// `data_size` が `0x8000_0000` のサンプル 1 つで、2 GiB のメモリを確保せずに
 /// 31 ビット超過の参照サイズを再現できる。
+/// エラー後に内部状態が変わらないことと、同じ入力の再試行も確認する。
 #[test]
 fn sidx_rejects_referenced_size_over_31_bits() {
     let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
@@ -969,6 +1215,25 @@ fn sidx_rejects_referenced_size_over_31_bits() {
         "31 ビット超過の理由に 31 が含まれない (reason={})",
         error.reason
     );
+    assert!(
+        matches!(muxer.init_segment_bytes(), Err(MuxError::EmptyTracks)),
+        "31 ビット超過のエラー後に track が登録された"
+    );
+    assert!(
+        matches!(muxer.mfra_bytes(), Err(MuxError::EmptyTracks)),
+        "31 ビット超過のエラー後に mfra が生成可能になった"
+    );
+    let retry = muxer.create_media_segment_metadata_with_sidx(&[video_sample_with_timing(
+        create_avc1_sample_entry(320, 240),
+        3_000,
+        None,
+        0,
+        0x8000_0000,
+    )]);
+    assert!(
+        matches!(retry, Err(MuxError::EncodeError(ref error)) if error.kind == ErrorKind::InvalidData && error.reason.contains("referenced_size")),
+        "31 ビット超過の再試行でも referenced_size の InvalidData を期待したが {retry:?} だった"
+    );
 }
 
 /// `referenced_size` が `u32` を超えるときの既存エラー種別と理由が変わらないこと
@@ -977,6 +1242,7 @@ fn sidx_rejects_referenced_size_over_31_bits() {
 /// 既存の `u32` 超過検査が 31 ビット検査より先に評価されることを固定する。
 /// 32 ビット環境では `media_segment_size` の `usize` 加算がオーバーフローして
 /// `MuxError::Overflow` になり、`u32` 超過検査の文言を検証できないため 64 ビット専用とする。
+/// エラー後に内部状態が変わらないことと、同じ入力の再試行も確認する。
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn sidx_preserves_referenced_size_u32_overflow_error() {
@@ -1003,6 +1269,43 @@ fn sidx_preserves_referenced_size_u32_overflow_error() {
         error.reason.as_str(),
         "referenced_size overflow: media segment size exceeds u32 max",
         "既存の u32 超過の理由文言が変わった"
+    );
+    assert!(
+        matches!(muxer.init_segment_bytes(), Err(MuxError::EmptyTracks)),
+        "u32 超過のエラー後に track が登録された"
+    );
+    assert!(
+        matches!(muxer.mfra_bytes(), Err(MuxError::EmptyTracks)),
+        "u32 超過のエラー後に mfra が生成可能になった"
+    );
+    let retry = muxer.create_media_segment_metadata_with_sidx(&[video_sample_with_timing(
+        create_avc1_sample_entry(320, 240),
+        3_000,
+        None,
+        0,
+        u32::MAX as usize,
+    )]);
+    assert!(
+        matches!(retry, Err(MuxError::EncodeError(ref error)) if error.kind == ErrorKind::InvalidData && error.reason.contains("referenced_size")),
+        "u32 超過の再試行でも referenced_size の InvalidData を期待したが {retry:?} だった"
+    );
+}
+
+/// `referenced_size` が 31 ビットを超えるエラーで状態が進まないこと
+#[test]
+fn sidx_referenced_size_error_does_not_change_state() {
+    assert_referenced_size_error_does_not_change_state(0x8000_0000, "31 bits");
+}
+
+/// `referenced_size` が `u32` を超えるエラーで状態が進まないこと
+///
+/// `data_size` が `u32::MAX` のサンプルを使うため 64 ビット専用にする。
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn sidx_u32_referenced_size_overflow_does_not_change_state() {
+    assert_referenced_size_error_does_not_change_state(
+        u32::MAX as usize,
+        "media segment size exceeds u32 max",
     );
 }
 

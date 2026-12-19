@@ -3,7 +3,7 @@
 - Created: 2026-09-29
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-sample-table-stsc-saturating-add
-- Polished: 2026-10-05
+- Polished: 2026-12-19
 
 ## 目的
 
@@ -18,10 +18,10 @@
 - `stts`: エントリ 1 個。`sample_count = u32::MAX - 1`、`sample_delta = 1`
 - `stsz`: `StszBox::Fixed`。`sample_count = u32::MAX - 1`、`sample_size = 1`
 - `stsd`: サンプルエントリ 1 個
-- `stco`: チャンクオフセット 2 個
+- `stco`: チャンクオフセット 2 個（どちらも 0）
 - `stsc`（フィールド名は `sample_per_chunk`。仕様の語は `samples_per_chunk`）:
-  - `first_chunk = 1`、`sample_per_chunk = u32::MAX - 1`
-  - `first_chunk = 2`、`sample_per_chunk = 1`
+  - `first_chunk = 1`、`sample_per_chunk = u32::MAX - 1`、`sample_description_index = 1`
+  - `first_chunk = 2`、`sample_per_chunk = 1`、`sample_description_index = 1`
 
 `sample_per_chunk` の本当の合計は `u32::MAX` であり、`stts` の `u32::MAX - 1` と一致しない。1 個目のチャンクのあと開始位置はちょうど `u32::MAX` になり、2 個目で `saturating_add(1)` が `u32::MAX` のまま止まる。検査は `u32::MAX - 1` と比較するので成功し、`SampleTableAccessor::new` は `Ok` を返す。
 
@@ -34,7 +34,7 @@
 - `stsc` の開始位置の加算を `checked_add` にし、溢れたら `SampleTableAccessorError::SampleCountOverflow` を返す。`box_type` は `StscBox::TYPE` とする
 - 加算が成功したときの `stts` との本数検査は今のまま残す
 - `ChunkAccessor::samples` の `expect` は、構築時に同じ条件を潰したあとの不変条件として残す
-- `SampleCountOverflow` の doc は、溢れるボックスを `stts` ないし `ctts` と書いている。`stsc` でもこの variant を返すので、次の 3 箇所を直す
+- `SampleCountOverflow` の `box_type` フィールドの doc は、溢れるボックスを `stts` ないし `ctts` と書いている。variant の doc は「サンプル数の累計が `u32` の範囲を超えた」、`accumulated_sample_count` フィールドの doc は「オーバーフロー直前までの累計サンプル数」と書いており、`stsc` の次サンプルインデックス超過を表せない。`stsc` でもこの variant を返すので、次の 3 箇所を直す
   - variant の冒頭 doc: `stsc` では累計サンプル数が `u32` に収まっていても 1 始まりの次サンプルインデックスが `u32` を超えることを書く
   - `box_type` フィールドの doc: `stts` / `ctts` / `stsc` を挙げる
   - `accumulated_sample_count` フィールドの doc: `stts` / `ctts` では累計サンプル数、`stsc` では累計サンプル数に 1 を足した 1 始まりの次サンプルインデックスだと書く
@@ -44,9 +44,9 @@
 ## 完了条件
 
 - 上記の `StblBox` で `SampleTableAccessor::new` が `Ok` を返さず、`SampleCountOverflow` を返す。`box_type` が `StscBox::TYPE`、`accumulated_sample_count` が `u32::MAX`、`entry_sample_count` が 1 である
-- `sample_per_chunk` の合計が `u32::MAX - 1` 以下で `stts` と一致し、`stsz` のサンプル数も `stts` と一致する入力は、今どおり `Ok` になる
-- `sample_per_chunk` の合計が `u32::MAX` で `stts` と一致し、`stsz` のサンプル数も `stts` と一致する入力（例: `stts` の `sample_count` が `u32::MAX`）は、現行の `InconsistentSampleCount` から `SampleCountOverflow` に変わる。1 始まりの次サンプルインデックスが `u32::MAX` を超えるためであり、いずれにせよ `Ok` にはならない
-- `sample_per_chunk` の合計が `u32::MAX` 未満で `stts` と一致しない入力は、今どおり `InconsistentSampleCount` になる
+- `stsc` から数えたサンプル数が `u32::MAX - 1` 以下で `stts` と一致し、`stsz` のサンプル数も `stts` と一致し、ほかの整合性検証も通る入力は、今どおり `Ok` になる
+- `stsc` から数えたサンプル数が `u32::MAX` で `stts` と一致し、`stsz` のサンプル数も `stts` と一致し、ほかの整合性検証も通る入力（例: `stts` の `sample_count` が `u32::MAX`）は、現行の `InconsistentSampleCount` から `SampleCountOverflow` に変わる。1 始まりの次サンプルインデックスが `u32::MAX` を超えるためであり、いずれにせよ `Ok` にはならない
+- `stsc` から数えたサンプル数が `u32::MAX` 未満で `stts` と一致せず、ほかの整合性検証も通る入力は、今どおり `InconsistentSampleCount` になる
 - `SampleCountOverflow` の variant の doc が `stsc` を含み、`stsc` では 1 始まりの次サンプルインデックスが `u32` を超えることを説明している
 - `SampleCountOverflow` の `box_type` フィールドの doc が `stts` / `ctts` / `stsc` を挙げている
 - `SampleCountOverflow` の `accumulated_sample_count` フィールドの doc が、`stsc` では 1 始まりの次サンプルインデックスが入ることを説明している

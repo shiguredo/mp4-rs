@@ -13,9 +13,9 @@ pub struct SampleTableAccessor<T> {
     stbl_box: T,
     chunk_count: u32,
     sample_count: u32,
-    sample_durations: Vec<(u32, u32, u64)>, // (累計サンプル数、尺、累計尺）
-    sample_composition_offsets: Option<Vec<(u32, i64)>>, // (累計サンプル数、オフセット)
-    sample_index_offsets: Vec<NonZeroU32>,  // チャンク先頭のサンプルインデックス
+    sample_durations: Vec<(u32, u32, u64)>, // (累計サンプル数、尺、累計尺。sample_count == 0 の run は含まない)
+    sample_composition_offsets: Option<Vec<(u32, i64)>>, // (累計サンプル数、オフセット。sample_count == 0 の run は含まない)
+    sample_index_offsets: Vec<NonZeroU32>,               // チャンク先頭のサンプルインデックス
     sample_data_offsets: Vec<u64>,
 }
 
@@ -27,7 +27,14 @@ impl<T: AsRef<StblBox>> SampleTableAccessor<T> {
         let mut sample_durations = Vec::new();
         let mut acc_duration = 0;
         for entry in &stbl_box_ref.stts_box.entries {
-            sample_durations.push((sample_count, entry.sample_delta, acc_duration));
+            // stts の sample_count は ISO/IEC 14496-12:2022 の 8.6.1.2 で unsigned int(32) と
+            // 定義されており、0 も表せる（将来の改訂で仕様が変わる可能性がある）。
+            // sample_count == 0 の run は累計サンプル数を進めないため、後続の run と同じ
+            // 累計サンプル数になる（末尾ならサンプル数と同じ値になり、どのサンプルからも
+            // 参照されない）。同値キーの選択に依存しないよう、表に載せない。
+            if entry.sample_count != 0 {
+                sample_durations.push((sample_count, entry.sample_delta, acc_duration));
+            }
             // sample_count の checked_add により Σ sample_count <= u32::MAX が保証され、
             // acc_duration <= (2^32 - 1) * (2^32 - 1) = 18446744065119617025 < u64::MAX
             // が成り立つため、acc_duration の加算はオーバーフローしない。
@@ -74,7 +81,12 @@ impl<T: AsRef<StblBox>> SampleTableAccessor<T> {
             let mut ctts_sample_count: u32 = 0;
             let mut sample_composition_offsets = Vec::new();
             for entry in &ctts_box.entries {
-                sample_composition_offsets.push((ctts_sample_count, entry.sample_offset));
+                // ctts の sample_count も ISO/IEC 14496-12:2022 の 8.6.1.3 で unsigned int(32) と
+                // 定義されており、0 も表せる（将来の改訂で仕様が変わる可能性がある）。
+                // stts と同じ理由で表に載せない。
+                if entry.sample_count != 0 {
+                    sample_composition_offsets.push((ctts_sample_count, entry.sample_offset));
+                }
                 ctts_sample_count = ctts_sample_count.checked_add(entry.sample_count).ok_or(
                     SampleTableAccessorError::SampleCountOverflow {
                         box_type: CttsBox::TYPE,
@@ -698,7 +710,10 @@ mod tests {
 
     use crate::{
         BaseBox, BoxSize, BoxType,
-        boxes::{StcoBox, StscBox, StscEntry, StsdBox, StssBox, SttsBox, UnknownBox},
+        boxes::{
+            CttsEntry, StcoBox, StscBox, StscEntry, StsdBox, StssBox, SttsBox, SttsEntry,
+            UnknownBox,
+        },
     };
 
     use super::*;
@@ -791,6 +806,188 @@ mod tests {
                 .get_sample_by_timestamp(file_duraiton + 1)
                 .is_none()
         );
+    }
+
+    /// `sample_count == 0` の `stts` / `ctts` エントリーを run の表に載せないことを確認する
+    ///
+    /// `binary_search_by_key` は同値キーのどれを返すかを保証しないため、公開 API の値だけでは
+    /// この修正の回帰を検出できない。private な `sample_durations` / `sample_composition_offsets` を
+    /// 直接確認する。
+    #[test]
+    fn sample_table_accessor_skips_zero_sample_count_runs() {
+        // 先頭に sample_count == 0 の run がある例
+        let stbl_box = StblBox {
+            stsd_box: StsdBox {
+                entries: vec![SampleEntry::Unknown(UnknownBox {
+                    box_type: BoxType::Normal(*b"test"),
+                    box_size: BoxSize::U32(8),
+                    payload: Vec::new(),
+                })],
+            },
+            stts_box: SttsBox {
+                entries: vec![
+                    SttsEntry {
+                        sample_count: 0,
+                        sample_delta: 999,
+                    },
+                    SttsEntry {
+                        sample_count: 1,
+                        sample_delta: 10,
+                    },
+                ],
+            },
+            stsc_box: StscBox {
+                entries: vec![StscEntry {
+                    first_chunk: index(1),
+                    sample_per_chunk: 1,
+                    sample_description_index: index(1),
+                }],
+            },
+            stsz_box: StszBox::Variable {
+                entry_sizes: vec![1],
+            },
+            stco_or_co64_box: Either::A(StcoBox {
+                chunk_offsets: vec![0],
+            }),
+            stss_box: None,
+            ctts_box: Some(CttsBox {
+                version: 0,
+                entries: vec![
+                    CttsEntry {
+                        sample_count: 0,
+                        sample_offset: 999,
+                    },
+                    CttsEntry {
+                        sample_count: 1,
+                        sample_offset: 7,
+                    },
+                ],
+            }),
+            cslg_box: None,
+            sdtp_box: None,
+            unknown_boxes: Vec::new(),
+        };
+
+        let accessor = SampleTableAccessor::new(&stbl_box)
+            .expect("先頭が 0 件の run を含む入力でも new が成功する");
+        assert_eq!(accessor.sample_count(), 1);
+        assert_eq!(accessor.sample_durations, vec![(0, 10, 0)]);
+        assert_eq!(accessor.sample_composition_offsets, Some(vec![(0, 7)]));
+
+        let sample = accessor.get_sample(index(1)).expect("sample が見つかる");
+        assert_eq!(sample.duration(), 10);
+        assert_eq!(sample.composition_time_offset(), Some(7));
+
+        // 途中に sample_count == 0 の run がある例
+        let stbl_box = StblBox {
+            stsd_box: StsdBox {
+                entries: vec![SampleEntry::Unknown(UnknownBox {
+                    box_type: BoxType::Normal(*b"test"),
+                    box_size: BoxSize::U32(8),
+                    payload: Vec::new(),
+                })],
+            },
+            stts_box: SttsBox {
+                entries: vec![
+                    SttsEntry {
+                        sample_count: 1,
+                        sample_delta: 10,
+                    },
+                    SttsEntry {
+                        sample_count: 0,
+                        sample_delta: 999,
+                    },
+                    SttsEntry {
+                        sample_count: 1,
+                        sample_delta: 20,
+                    },
+                ],
+            },
+            stsc_box: StscBox {
+                entries: vec![StscEntry {
+                    first_chunk: index(1),
+                    sample_per_chunk: 2,
+                    sample_description_index: index(1),
+                }],
+            },
+            stsz_box: StszBox::Variable {
+                entry_sizes: vec![1, 1],
+            },
+            stco_or_co64_box: Either::A(StcoBox {
+                chunk_offsets: vec![0],
+            }),
+            stss_box: None,
+            ctts_box: Some(CttsBox {
+                version: 0,
+                entries: vec![
+                    CttsEntry {
+                        sample_count: 1,
+                        sample_offset: 3,
+                    },
+                    CttsEntry {
+                        sample_count: 0,
+                        sample_offset: 999,
+                    },
+                    CttsEntry {
+                        sample_count: 1,
+                        sample_offset: 4,
+                    },
+                ],
+            }),
+            cslg_box: None,
+            sdtp_box: None,
+            unknown_boxes: Vec::new(),
+        };
+
+        let accessor = SampleTableAccessor::new(&stbl_box)
+            .expect("途中が 0 件の run を含む入力でも new が成功する");
+        assert_eq!(accessor.sample_count(), 2);
+        assert_eq!(accessor.sample_durations, vec![(0, 10, 0), (1, 20, 10)]);
+        assert_eq!(
+            accessor.sample_composition_offsets,
+            Some(vec![(0, 3), (1, 4)])
+        );
+
+        let sample = accessor.get_sample(index(2)).expect("sample が見つかる");
+        assert_eq!(sample.duration(), 20);
+        assert_eq!(sample.composition_time_offset(), Some(4));
+    }
+
+    /// `sample_count == 0` の run しかない入力でも `new` が成功し、`sample_durations` が空になること
+    #[test]
+    fn sample_table_accessor_zero_sample_count_only() {
+        let stbl_box = StblBox {
+            stsd_box: StsdBox {
+                entries: vec![SampleEntry::Unknown(UnknownBox {
+                    box_type: BoxType::Normal(*b"test"),
+                    box_size: BoxSize::U32(8),
+                    payload: Vec::new(),
+                })],
+            },
+            stts_box: SttsBox {
+                entries: vec![SttsEntry {
+                    sample_count: 0,
+                    sample_delta: 1,
+                }],
+            },
+            stsc_box: StscBox { entries: vec![] },
+            stsz_box: StszBox::Variable {
+                entry_sizes: vec![],
+            },
+            stco_or_co64_box: Either::A(StcoBox {
+                chunk_offsets: vec![],
+            }),
+            stss_box: None,
+            ctts_box: None,
+            cslg_box: None,
+            sdtp_box: None,
+            unknown_boxes: Vec::new(),
+        };
+
+        let accessor = SampleTableAccessor::new(&stbl_box)
+            .expect("sample_count == 0 の入力でも new が成功する");
+        assert_eq!(accessor.sample_count(), 0);
+        assert!(accessor.sample_durations.is_empty());
     }
 
     #[test]

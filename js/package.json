@@ -1,6 +1,6 @@
 {
   "name": "@shiguredo/mp4",
-  "version": "2026.6.0-canary.3",
+  "version": "2026.6.0-canary.4",
   "description": "MP4 library for JavaScript and TypeScript",
   "homepage": "https://github.com/shiguredo/mp4-rs",
   "bugs": "https://github.com/shiguredo/mp4-rs/issues",

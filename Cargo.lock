@@ -168,7 +168,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "shiguredo_mp4"
-version = "2026.6.0-canary.3"
+version = "2026.6.0-canary.4"
 
 [[package]]
 name = "slab"

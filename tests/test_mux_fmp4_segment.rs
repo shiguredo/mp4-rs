@@ -2,6 +2,7 @@
 //!
 //! 対象:
 //! - 主要エラーパス（`EmptyTracks` / `EmptySamples` / `MixedSampleEntries`）
+//! - init セグメントの `mvex` に `mehd` が無く、`mvhd.duration` と `tkhd.duration` が 0 であること
 //! - `mdat` ボックスサイズ計算の `Overflow` 契約（通常ヘッダー経路と拡張サイズ経路）
 //! - `create_media_segment_metadata_with_sidx` の `earliest_presentation_time` の
 //!   値・境界・`Overflow` 契約
@@ -317,6 +318,50 @@ fn empty_tracks_on_init_segment_bytes() {
         "EmptyTracks を期待したが {:?} だった",
         result
     );
+}
+
+/// init セグメントの `mvex` に `mehd` が無く、`mvhd.duration` と `tkhd.duration` が 0 であること
+///
+/// 全体長が不明な init セグメントに `mehd.fragment_duration = 0` を書くと、全体長 0 の宣言になる。
+/// ISO/IEC 14496-12:2022 の 8.8.2.1 / 8.8.2.3 に従い `mehd` を省略することを固定する。
+#[test]
+fn init_segment_has_no_mehd_and_zero_durations() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let sample_entry = create_avc1_sample_entry(320, 240);
+    let sample = video_sample_with_timing(sample_entry, 3000, None, 0, 16);
+    muxer
+        .create_media_segment_metadata(&[sample])
+        .expect("メディアセグメントの生成に失敗した");
+
+    let init_segment = muxer
+        .init_segment_bytes()
+        .expect("init セグメントの作成に失敗した");
+    let moov_box = decode_init_moov(&init_segment);
+    let mvex_box = moov_box.mvex_box.expect("init セグメントは mvex を含む");
+    assert!(
+        mvex_box.mehd_box.is_none(),
+        "init セグメントの mvex に mehd が含まれている"
+    );
+    assert_eq!(
+        mvex_box.trex_boxes.len(),
+        1,
+        "init セグメントの mvex の trex が 1 件でない"
+    );
+    assert_eq!(
+        moov_box.mvhd_box.duration, 0,
+        "mvhd.duration は 0 であるべき"
+    );
+    assert_eq!(
+        moov_box.trak_boxes.len(),
+        1,
+        "init セグメントの trak が 1 件でない"
+    );
+    for trak_box in &moov_box.trak_boxes {
+        assert_eq!(
+            trak_box.tkhd_box.duration, 0,
+            "tkhd.duration は 0 であるべき"
+        );
+    }
 }
 
 /// 空のサンプル列で `create_media_segment_metadata` すると `EmptySamples` になること

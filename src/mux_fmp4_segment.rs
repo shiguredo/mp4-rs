@@ -61,13 +61,12 @@ use crate::{
     BoxHeader, BoxSize, BoxType, Decode, Either, Encode, Error, FixedPointNumber, Mp4FileTime,
     SampleFlags, TrackKind, Uint,
     boxes::{
-        Brand, DinfBox, FtypBox, HdlrBox, MdatBox, MdhdBox, MdiaBox, MediaHeader, MehdBox, MfhdBox,
-        MfraBox, MfroBox, MinfBox, MoofBox, MoovBox, MvexBox, MvhdBox, NmhdBox, PsshBox, SaioBox,
-        SaizBox, SampleEncryptionInfo, SampleEntry, SbgpBox, SbgpEntry, SeigEntry, SencBox,
-        SencSample, SgpdBox, SgpdEntry, SidxBox, SidxReference, SmhdBox, StblBox, StcoBox, SthdBox,
-        StscBox, StsdBox, StssBox, StszBox, SttsBox, StypBox, TencBox, TfdtBox, TfhdBox, TfraBox,
-        TfraEntry, TkhdBox, TrafBox, TrakBox, TrexBox, TrunBox, TrunSample, TrunSamples,
-        UnknownBox, VmhdBox,
+        Brand, DinfBox, FtypBox, HdlrBox, MdatBox, MdhdBox, MdiaBox, MediaHeader, MfhdBox, MfraBox,
+        MfroBox, MinfBox, MoofBox, MoovBox, MvexBox, MvhdBox, NmhdBox, PsshBox, SaioBox, SaizBox,
+        SampleEncryptionInfo, SampleEntry, SbgpBox, SbgpEntry, SeigEntry, SencBox, SencSample,
+        SgpdBox, SgpdEntry, SidxBox, SidxReference, SmhdBox, StblBox, StcoBox, SthdBox, StscBox,
+        StsdBox, StssBox, StszBox, SttsBox, StypBox, TencBox, TfdtBox, TfhdBox, TfraBox, TfraEntry,
+        TkhdBox, TrafBox, TrakBox, TrexBox, TrunBox, TrunSample, TrunSamples, UnknownBox, VmhdBox,
     },
     boxes_cenc::SEIG_GROUPING_TYPE,
     boxes_moov_tree::EdtsBox,
@@ -482,6 +481,9 @@ impl Fmp4SegmentMuxer {
     /// [`create_media_segment_metadata()`](Self::create_media_segment_metadata) ないし
     /// [`create_media_segment_metadata_with_sidx()`](Self::create_media_segment_metadata_with_sidx) で
     /// 観測したトラック情報と sample entry が反映される。
+    ///
+    /// 全体長が不明なため、返される `moov` の `mvex` には `mehd` を含めない。
+    /// `mvhd.duration` と各 `tkhd.duration` は 0 になる。
     ///
     /// まだどのトラックも観測されていない状態では `EmptyTracks` を返す。
     /// また、後から新しい sample entry を観測した場合は、
@@ -1346,10 +1348,15 @@ impl Fmp4SegmentMuxer {
             })
             .collect();
 
+        // ISO/IEC 14496-12:2022 の 8.8.2.1 / 8.8.2.3 では、movie fragments があり
+        // movie duration が 0 で mehd が無い場合、全体長は不定として扱われる。
+        // リアルタイム生成では全体長が事前に分からないため mehd を省略できる。
+        // この muxer は最初のメディアセグメントを観測した直後から
+        // init_segment_bytes() で初期化セグメントを取得できるため、全体長が確定しない。
+        // mvhd.duration は 0 のままで、8.8.2.1 の不定扱いの条件を満たす。
+        // 将来の改訂で仕様が変わる可能性がある。
         let mvex_box = MvexBox {
-            mehd_box: Some(MehdBox {
-                fragment_duration: 0,
-            }),
+            mehd_box: None,
             trex_boxes,
             unknown_boxes: Vec::new(),
         };

@@ -258,9 +258,197 @@ mod encode_variable_uint_insufficient_buffer {
     }
 }
 
+/// `TfraBox` の番号フィールドが、宣言した幅に収まらない場合に切り詰めずにエラーになること
+///
+/// ISO/IEC 14496-12:2022 の 8.8.10.2 では、`traf_number` / `trun_number` /
+/// `sample_number`（仕様上の `sample_delta`）の幅は `(length_size_of_* + 1)` バイトである。
+/// 1〜4 バイト幅の上限値成功とラウンドトリップ、1〜3 バイト幅の上限超過を固定する。
+mod tfra_variable_uint_width {
+    use shiguredo_mp4::{
+        Decode, Encode, ErrorKind,
+        boxes::{TfraBox, TfraEntry},
+    };
+
+    /// 幅を検証する対象の番号フィールド
+    #[derive(Debug, Clone, Copy)]
+    enum Field {
+        Traf,
+        Trun,
+        Sample,
+    }
+
+    /// 検証する 3 フィールド
+    const FIELDS: [Field; 3] = [Field::Traf, Field::Trun, Field::Sample];
+
+    /// エラー理由に含まれるフィールド名を返す
+    fn field_name(field: Field) -> &'static str {
+        match field {
+            Field::Traf => "traf_number",
+            Field::Trun => "trun_number",
+            Field::Sample => "sample_number",
+        }
+    }
+
+    /// `length_size_of_*` に対応する上限値を返す（本体の実装とは独立に固定する）
+    fn max_for_length_size(length_size: u8) -> u32 {
+        match length_size {
+            0 => 0xFF,
+            1 => 0xFFFF,
+            2 => 0x00FF_FFFF,
+            3 => u32::MAX,
+            _ => panic!("length_size は 0..=3 の範囲"),
+        }
+    }
+
+    /// 指定したフィールドと幅を持つ 1 エントリーの `TfraBox` を組み立てる
+    fn make_tfra(field: Field, length_size: u8, value: u32) -> TfraBox {
+        let (length_size_of_traf_num, length_size_of_trun_num, length_size_of_sample_num) =
+            match field {
+                Field::Traf => (length_size, 0, 0),
+                Field::Trun => (0, length_size, 0),
+                Field::Sample => (0, 0, length_size),
+            };
+        let (traf_number, trun_number, sample_number) = match field {
+            Field::Traf => (value, 1, 1),
+            Field::Trun => (1, value, 1),
+            Field::Sample => (1, 1, value),
+        };
+        TfraBox {
+            version: 0,
+            track_id: 1,
+            length_size_of_traf_num,
+            length_size_of_trun_num,
+            length_size_of_sample_num,
+            entries: vec![TfraEntry {
+                time: 0,
+                moof_offset: 0,
+                traf_number,
+                trun_number,
+                sample_number,
+            }],
+        }
+    }
+
+    /// 指定したフィールドの値を返す
+    fn field_value(tfra: &TfraBox, field: Field) -> u32 {
+        let entry = &tfra.entries[0];
+        match field {
+            Field::Traf => entry.traf_number,
+            Field::Trun => entry.trun_number,
+            Field::Sample => entry.sample_number,
+        }
+    }
+
+    /// 1〜4 バイト幅の上限値が成功し、1〜3 バイト幅の上限超過が `InvalidInput` になること
+    #[test]
+    fn tfra_numbers_must_fit_the_declared_width() {
+        for field in FIELDS {
+            for length_size in 0u8..=3 {
+                let max = max_for_length_size(length_size);
+                let tfra = make_tfra(field, length_size, max);
+                let encoded = tfra
+                    .encode_to_vec()
+                    .expect("上限値は宣言した幅に収まるため encode できる");
+                let (decoded, size) =
+                    TfraBox::decode(&encoded).expect("直前に encode した TfraBox を decode できる");
+                assert_eq!(size, encoded.len(), "decode の消費バイト数が一致しない");
+                assert_eq!(
+                    field_value(&decoded, field),
+                    max,
+                    "{} の上限値がラウンドトリップしない",
+                    field_name(field)
+                );
+
+                if length_size == 3 {
+                    continue;
+                }
+                let too_big = max + 1;
+                let tfra = make_tfra(field, length_size, too_big);
+                let error = tfra
+                    .encode_to_vec()
+                    .expect_err("幅を超える番号を切り詰めて encode してしまった");
+                assert_eq!(
+                    error.kind,
+                    ErrorKind::InvalidInput,
+                    "{} の幅超過のエラー種別が InvalidInput ではない (reason={})",
+                    field_name(field),
+                    error.reason
+                );
+                assert!(
+                    error.reason.contains(field_name(field))
+                        && error.reason.contains("entry 0")
+                        && error.reason.contains(&format!("={too_big}"))
+                        && error
+                            .reason
+                            .contains(&format!("{}-byte width", length_size + 1)),
+                    "幅超過の理由にフィールド名、index、値、幅が含まれない (reason={})",
+                    error.reason
+                );
+
+                // 検証はヘッダを書く前に行うため、空のバッファでも InsufficientBuffer にならない
+                let mut empty = [];
+                let error = tfra
+                    .encode(&mut empty)
+                    .expect_err("空バッファへの encode が成功してしまった");
+                assert_eq!(
+                    error.kind,
+                    ErrorKind::InvalidInput,
+                    "空バッファでの幅超過のエラー種別が InvalidInput ではない (reason={})",
+                    error.reason
+                );
+            }
+        }
+    }
+
+    /// 2 件目のエントリーが幅を超える場合も、その index を含む `InvalidInput` になること
+    #[test]
+    fn tfra_number_error_reports_entry_index() {
+        let tfra = TfraBox {
+            version: 0,
+            track_id: 1,
+            length_size_of_traf_num: 0,
+            length_size_of_trun_num: 0,
+            length_size_of_sample_num: 0,
+            entries: vec![
+                TfraEntry {
+                    time: 0,
+                    moof_offset: 0,
+                    traf_number: 1,
+                    trun_number: 1,
+                    sample_number: 1,
+                },
+                TfraEntry {
+                    time: 0,
+                    moof_offset: 0,
+                    traf_number: 256,
+                    trun_number: 1,
+                    sample_number: 1,
+                },
+            ],
+        };
+        let error = tfra
+            .encode_to_vec()
+            .expect_err("2 件目の traf_number が 1 バイト幅を超えるのに成功した");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "2 件目の幅超過のエラー種別が InvalidInput ではない (reason={})",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("entry 1")
+                && error.reason.contains("traf_number")
+                && error.reason.contains("=256")
+                && error.reason.contains("1-byte width"),
+            "2 件目の幅超過の理由に index、フィールド名、値、幅が含まれない (reason={})",
+            error.reason
+        );
+    }
+}
+
 /// `TfraBox::encode` が 0..=3 の範囲外の長さフィールドを拒否することの回帰テスト
 ///
-/// ISO/IEC 14496-12:2015 の 8.8.10.2 と 8.8.10.3 では、3 つの長さフィールドはそれぞれ 2 ビットで 0..=3 を取る。
+/// ISO/IEC 14496-12:2022 の 8.8.10.2 と 8.8.10.3 では、3 つの長さフィールドはそれぞれ 2 ビットで 0..=3 を取る。
 /// 以前は、バッファの長さが足りる場合、範囲外の値を渡すと次のように振る舞っていた。
 ///
 /// - エントリーがある場合は `InvalidData` を返していた。ただし、オーバーフロー検査が有効なビルドでの 255 では、

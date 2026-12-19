@@ -386,6 +386,10 @@
   - ISO/IEC 14496-12:2022 8.8.8.1 に従い、同時指定の encode は `ErrorKind::InvalidInput` を返す
   - `Fmp4SegmentMuxer` が書く `trun` のバイト列は変わらない
   - @voluntas
+- [FIX] `TfraBox` の `traf_number`、`trun_number`、`sample_number` が宣言した幅に収まらないとき、切り詰めてエンコードしていたのを修正する
+  - `TfraBox::encode` は値を切り詰めずに `ErrorKind::InvalidInput` を返す
+  - `Fmp4SegmentMuxer::mfra_bytes` は最大値に応じて幅を選ぶため、出力は変わらない
+  - @voluntas
 
 ### misc
 

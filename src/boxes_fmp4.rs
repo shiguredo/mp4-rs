@@ -1813,6 +1813,16 @@ impl BaseBox for MfraBox {
 /// [ISO/IEC 14496-12] TrackFragmentRandomAccessBox class
 ///
 /// トラックフラグメントのランダムアクセス情報を格納するボックス。
+///
+/// # 事前条件
+///
+/// 各エントリーの `traf_number`、`trun_number`、`sample_number`（仕様上の `sample_delta`）は、それぞれ
+/// [`TfraBox::length_size_of_traf_num`]、[`TfraBox::length_size_of_trun_num`]、
+/// [`TfraBox::length_size_of_sample_num`] に 1 を足したバイト幅に収まっていなければならない。
+/// 収まらない場合、[`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
+///
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.8.10.2 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TfraBox {
     /// FullBox バージョン (0 または 1)
@@ -1856,6 +1866,49 @@ pub struct TfraBox {
 impl TfraBox {
     /// ボックス種別
     pub const TYPE: BoxType = BoxType::Normal(*b"tfra");
+
+    /// 各エントリーの番号が対応する `length_size_of_*` の幅に収まることを検証する
+    ///
+    /// ISO/IEC 14496-12:2022 の 8.8.10.2 では、`traf_number`、`trun_number`、
+    /// `sample_number`（仕様上の `sample_delta`）の幅はそれぞれ `(length_size_of_* + 1)` バイトである。
+    /// 値の幅超過を書き込み時に検出するとバッファの長さによってエラー種別が変わるため、
+    /// ヘッダーを書き込む前に拒否する。
+    /// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.8.10.2 に基づくものであり、
+    /// 将来の改訂で変わる可能性がある。
+    fn validate_entry_numbers(&self) -> Result<()> {
+        for (index, entry) in self.entries.iter().enumerate() {
+            for (field, value, length_size) in [
+                (
+                    "traf_number",
+                    entry.traf_number,
+                    self.length_size_of_traf_num,
+                ),
+                (
+                    "trun_number",
+                    entry.trun_number,
+                    self.length_size_of_trun_num,
+                ),
+                (
+                    "sample_number",
+                    entry.sample_number,
+                    self.length_size_of_sample_num,
+                ),
+            ] {
+                let byte_count = length_size.saturating_add(1);
+                let max = variable_uint_max(byte_count).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "TfraBox {field} length size must be 0..=3, got {length_size}"
+                    ))
+                })?;
+                if value > max {
+                    return Err(Error::invalid_input(format!(
+                        "TfraBox entry {index} {field}={value} exceeds {byte_count}-byte width"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Encode for TfraBox {
@@ -1865,12 +1918,12 @@ impl Encode for TfraBox {
         // 下の長さフィールドと同じく、バッファの長さによってエラー種別が変わらないよう、ヘッダーを書き込む前に検査する。
         check_encode_version("TfraBox", self.version)?;
 
-        // ISO/IEC 14496-12:2015 の 8.8.10.2 と 8.8.10.3 では、3 つの長さフィールドはそれぞれ 2 ビットで、
+        // ISO/IEC 14496-12:2022 の 8.8.10.2 と 8.8.10.3 では、3 つの長さフィールドはそれぞれ 2 ビットで、
         // 対応する番号のバイト数から 1 を引いた値（0..=3）を持つ。
         // 範囲外の値は 2 ビットで表せず、バイト数を求める `+ 1` も `u8` で溢れうるため、
         // エントリーの有無にかかわらず拒否する。
         // バッファの長さによってエラー種別が変わらないよう、ヘッダーを書き込む前に検査する。
-        // なお、ここでの扱いは ISO/IEC 14496-12:2015 に基づくものであり、将来の改訂で変わる可能性がある。
+        // なお、ここでの扱いは ISO/IEC 14496-12:2022 に基づくものであり、将来の改訂で変わる可能性がある。
         for (name, length_size) in [
             ("length_size_of_traf_num", self.length_size_of_traf_num),
             ("length_size_of_trun_num", self.length_size_of_trun_num),
@@ -1882,6 +1935,10 @@ impl Encode for TfraBox {
                 )));
             }
         }
+
+        // 番号の値が宣言された幅に収まらない場合も、バッファの長さによってエラー種別が変わらないよう、
+        // ヘッダーを書き込む前に拒否する。
+        self.validate_entry_numbers()?;
 
         let header = BoxHeader::new_variable_size(Self::TYPE);
         let mut offset = header.encode(buf)?;
@@ -2067,12 +2124,22 @@ pub struct TfraEntry {
     pub moof_offset: u64,
 
     /// 該当 `moof` 配下で数えたときの `traf` の番号（1 始まり）
+    ///
+    /// [`TfraBox::length_size_of_traf_num`] に 1 を足したバイト幅に収まらなければならない。
+    /// 収まらない場合、[`TfraBox`] の [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
     pub traf_number: u32,
 
     /// 該当 `traf` 配下で数えたときの `trun` の番号（1 始まり）
+    ///
+    /// [`TfraBox::length_size_of_trun_num`] に 1 を足したバイト幅に収まらなければならない。
+    /// 収まらない場合、[`TfraBox`] の [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
     pub trun_number: u32,
 
     /// 該当 `trun` 配下で数えたときのサンプル番号（1 始まり）
+    ///
+    /// ISO/IEC 14496-12:2022 の 8.8.10.2 では `sample_delta` に対応する。
+    /// [`TfraBox::length_size_of_sample_num`] に 1 を足したバイト幅に収まらなければならない。
+    /// 収まらない場合、[`TfraBox`] の [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
     pub sample_number: u32,
 }
 
@@ -2206,8 +2273,37 @@ fn unsupported_version_child_size(buf: &[u8]) -> Result<Option<usize>> {
     Ok(Some(header.external_size() + payload.len()))
 }
 
+/// 可変長の符号なし整数が `byte_count` バイトに収まる最大値を返す
+///
+/// ISO/IEC 14496-12:2022 の 8.8.10.2 では、`tfra` の番号フィールドの幅は
+/// `(length_size_of_* + 1)` バイトである。1 から 4 バイトの幅に対応し、それ以外は `None` を返す。
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.8.10.2 に基づくものであり、
+/// 将来の改訂で仕様が変わる可能性がある。
+fn variable_uint_max(byte_count: u8) -> Option<u32> {
+    match byte_count {
+        1 => Some(0xFF),
+        2 => Some(0xFFFF),
+        3 => Some(0x00FF_FFFF),
+        4 => Some(u32::MAX),
+        _ => None,
+    }
+}
+
 /// 可変長の符号なし整数をエンコード
+///
+/// `value` が `byte_count` バイトに収まらない場合は、値を切り詰めずに
+/// [`crate::ErrorKind::InvalidInput`] を返す。値の幅検査はバッファ長の検査より先に行う。
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.8.10.2 に基づくものであり、
+/// 将来の改訂で仕様が変わる可能性がある。
 fn encode_variable_uint(value: u32, byte_count: u8, buf: &mut [u8]) -> Result<usize> {
+    let max = variable_uint_max(byte_count)
+        .ok_or_else(|| crate::Error::invalid_data("Invalid byte count for variable uint"))?;
+    if value > max {
+        return Err(crate::Error::invalid_input(format!(
+            "variable uint value {value} exceeds {byte_count}-byte width"
+        )));
+    }
+
     // 1〜3 バイトのアームは buf[i] への直接代入で書き込むため、
     // バッファ長不足時に InsufficientBuffer を返せるよう match の直前で長さを検査する
     Error::check_buffer_size(byte_count as usize, buf)?;
@@ -2228,10 +2324,8 @@ fn encode_variable_uint(value: u32, byte_count: u8, buf: &mut [u8]) -> Result<us
             buf[2] = value as u8;
             Ok(3)
         }
-        4 => value.encode(buf),
-        _ => Err(crate::Error::invalid_data(
-            "Invalid byte count for variable uint",
-        )),
+        // 冒頭の variable_uint_max で 1..=4 を確認済みなので、ここに来るのは 4 だけである
+        _ => value.encode(buf),
     }
 }
 

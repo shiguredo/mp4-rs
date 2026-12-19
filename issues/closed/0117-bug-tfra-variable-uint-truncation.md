@@ -1,7 +1,7 @@
 # `TfraBox` の可変長整数が、宣言した幅に収まらない値を切り詰めて書く
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-tfra-variable-uint-truncation
 - Polished: 2026-12-19
 
@@ -47,3 +47,18 @@ ISO/IEC 14496-12:2022 の 8.8.10.2 では、これらのフィールドの幅は
 - `Fmp4SegmentMuxer::mfra_bytes` が `traf_number` と `sample_number` の最大値に応じて今どおり幅を選び、`trun_number` は 1 バイトで、出力バイト列が変わらず成功する。`tfra_sample_number_width_matches_maximum` と `mfra_bytes` 系の PBT が成功する
 - `TfraBox` の「事前条件」、`TfraEntry` の番号フィールドの doc、`encode_variable_uint` と `TfraBox::encode` のコメントが新しい契約と仕様の根拠を記載している
 - `CHANGES.md` の develop に `[FIX]` エントリがある
+
+## 解決方法
+
+- `src/boxes_fmp4.rs`
+  - `TfraBox::validate_entry_numbers` を追加し、全エントリーの `traf_number`、`trun_number`、`sample_number` が対応する `length_size_of_* + 1` バイトの幅に収まることをヘッダ書き込み前に検査するようにした
+  - 収まらない場合は `ErrorKind::InvalidInput` を返し、理由にエントリーの index、フィールド名、値、幅を含める。単体の `TfraBox::encode` では空のバッファでも `InvalidInput` になる
+  - `variable_uint_max` を追加し、1〜4 バイト幅の上限を `validate_entry_numbers` と `encode_variable_uint` で共有した
+  - `encode_variable_uint` は値の幅検査をバッファ長の検査より前に置き、切り詰めずに `ErrorKind::InvalidInput` を返すようにした。`byte_count` が 1..=4 の範囲外のときの既存の `InvalidData` は変えていない
+  - `TfraBox` の「事前条件」、`TfraEntry` の各番号フィールド、`TfraBox::encode` と `encode_variable_uint` のコメントを更新し、ISO/IEC 14496-12:2022 8.8.10.2 の幅の根拠と将来改訂の可能性を記載した
+- `tests/test_boxes_fmp4.rs`
+  - 3 フィールドそれぞれについて、1 バイト幅の 0xFF 成功と 0x100 失敗、2 バイト幅の 0xFFFF 成功と 0x10000 失敗、3 バイト幅の 0xFF_FFFF 成功と 0x100_0000 失敗、4 バイト幅の `u32::MAX` 成功とラウンドトリップを確認するテストを追加した
+  - 複数エントリーの 2 件目が幅を超える場合の index・フィールド名・値・幅の理由、空バッファでの `InvalidInput` を確認するテストを追加した
+  - 既存の `encode_variable_uint_insufficient_buffer`、`tfra_length_size_out_of_range`、`tfra_box_roundtrip`、`arb_tfra_box` は変更せず、成功を確認した
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、`TfraBox::encode` が幅に収まらない番号を切り詰めずに `ErrorKind::InvalidInput` を返すこと、`Fmp4SegmentMuxer::mfra_bytes` の出力が変わらないことを記載した

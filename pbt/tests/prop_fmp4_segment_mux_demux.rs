@@ -1921,22 +1921,19 @@ fn arb_leading_box(ctx: &mut TestCaseContext) -> (Vec<u8>, bool) {
 /// `moof` より前、`moof` と `mdat` の間、`mdat` の後ろに置くトップレベルボックスを 1 個生成し、
 /// エンコード済みのバイト列と、largesize 形式を使ったかどうかを返す
 ///
-/// 種別は [`SKIPPABLE_BOX_TYPES`] と、`moof` / `uuid` 以外の任意の 4CC から引く。
+/// 種別は [`SKIPPABLE_BOX_TYPES`]、`uuid`、`moof` / `uuid` 以外の任意の 4CC から引く。
 /// demuxer はこれらのボックスの中身を解釈しないため、ペイロードは任意のバイト列でよい。
 /// ただし、先頭の `styp` だけは型付きで読む。デコードに成功した `styp` は `styp()` に保持され、
 /// 失敗した場合は読み飛ばされる（どちらでもサンプルの抽出結果は変わらない）。
 /// ヘッダーは 32 ビットの size と、size=1 + 種別に続く 64 ビットの largesize の両方の形式を使う。
+/// `uuid` では 16 バイトの usertype を生成し、ISO/IEC 14496-12:2022 の 4.2.2 の順序に従って
+/// largesize の後ろに置く。32 ビット size では種別の後ろに置く。
 ///
 /// `excluded_types` の種別は候補から外す。`mdat` を置けない位置で使う。
 ///
 /// `moof` は常に候補から外す。`moof` は `mdat` を探す読み飛ばしの終了条件であり、
 /// `mdat` より先や後ろに置くと、1 回の呼び出しで扱える `moof` + `mdat` 1 組という制限に反するためである。
-/// `uuid` も常に候補から外す。
-/// ISO/IEC 14496-12:2022 の 4.2.2 では largesize の後ろに 16 バイトの usertype が続くが、
-/// `BoxHeader` は usertype を largesize より前にあるものとして読み書きするため、
-/// largesize 形式の `uuid` を正しく読み飛ばせない。
-/// 32 ビット size の `uuid` は usertype を含めて size が 24 以上なら読み飛ばせるが、
-/// 形式を分けて生成する複雑さに見合わないため、こちらも候補から外す
+/// 任意の 4CC を引く枝は usertype を書かないため、`uuid` はそちらでは候補から外す
 fn arb_skippable_box(ctx: &mut TestCaseContext, excluded_types: &[[u8; 4]]) -> (Vec<u8>, bool) {
     let candidates: Vec<[u8; 4]> = SKIPPABLE_BOX_TYPES
         .iter()
@@ -1948,36 +1945,55 @@ fn arb_skippable_box(ctx: &mut TestCaseContext, excluded_types: &[[u8; 4]]) -> (
         "除外した結果、選べる既知の種別が 1 つもない"
     );
 
-    // 既知の種別それぞれと任意の 4CC を同じ重みで選ぶ。
-    // 既知の種別の枝には種別の数だけ重みを与え、その中から一様に選ぶ
-    let box_type = match noprop::sample_weighted_index(ctx, &[candidates.len() as u32, 1]) {
-        0 => noprop::sample_choice(ctx, &candidates),
+    // 既知の種別、uuid、任意の 4CC をそれぞれ同じ重みで選ぶ。
+    // 既知の種別の枝には種別の数だけ重みを与え、その中から一様に選ぶ。
+    // uuid を除外した場合は uuid の重みを 0 にする
+    let uuid_allowed = !excluded_types.contains(b"uuid");
+    let (box_type, is_uuid) = match noprop::sample_weighted_index(
+        ctx,
+        &[candidates.len() as u32, u32::from(uuid_allowed), 1],
+    ) {
+        0 => (noprop::sample_choice(ctx, &candidates), false),
+        1 => (*b"uuid", true),
         _ => {
-            // `moof` / `uuid` / 除外した種別を引く確率は 1 回あたり 2 / 2^32 以下なので、
-            // 最大 4 回の局所リトライで実質確実に別の値を得られる
-            noprop::sample_with_rejection(ctx, 4, |ctx| {
+            // `moof` / `uuid` / 除外した種別を引く確率は 1 回あたり (2 + excluded_types.len()) / 2^32 以下なので、
+            // 最大 4 回の局所試行で実質確実に別の値を得られる
+            let box_type = noprop::sample_with_rejection(ctx, 4, |ctx| {
                 let box_type = noprop::sample_bytes::<4>(ctx);
                 (box_type != *b"moof"
                     && box_type != *b"uuid"
                     && !excluded_types.contains(&box_type))
                 .then_some(box_type)
-            })
+            });
+            (box_type, false)
         }
     };
     let payload_len = noprop::sample_usize_in(ctx, 0..64);
     let payload = noprop::sample_bytes_vec(ctx, payload_len);
     let large_size = noprop::sample_bool(ctx);
+    let usertype = if is_uuid {
+        Some(noprop::sample_bytes::<16>(ctx))
+    } else {
+        None
+    };
 
     let mut box_bytes = Vec::new();
     if large_size {
-        // size=1 (4 バイト) + 種別 (4 バイト) + largesize (8 バイト) の 16 バイトがヘッダーになる
+        // size=1 (4 バイト) + 種別 (4 バイト) + largesize (8 バイト) の 16 バイトがヘッダーになる。
+        // uuid はさらに 16 バイトの usertype が続く
+        let header_size = if is_uuid { 32 } else { 16 };
         box_bytes.extend_from_slice(&1u32.to_be_bytes());
         box_bytes.extend_from_slice(&box_type);
-        box_bytes.extend_from_slice(&(16 + payload_len as u64).to_be_bytes());
+        box_bytes.extend_from_slice(&(header_size + payload_len as u64).to_be_bytes());
     } else {
-        // size (4 バイト) + 種別 (4 バイト) の 8 バイトがヘッダーになる
-        box_bytes.extend_from_slice(&(8 + payload_len as u32).to_be_bytes());
+        // size (4 バイト) + 種別 (4 バイト) の 8 バイトがヘッダーになる。
+        // uuid はさらに 16 バイトの usertype が続く
+        let header_size = if is_uuid { 24 } else { 8 };
+        box_bytes.extend_from_slice(&(header_size + payload_len as u32).to_be_bytes());
         box_bytes.extend_from_slice(&box_type);
+    }
+    if let Some(usertype) = usertype {
+        box_bytes.extend_from_slice(&usertype);
     }
     box_bytes.extend_from_slice(&payload);
     (box_bytes, large_size)
@@ -2071,6 +2087,10 @@ fn leading_boxes_before_moof_are_skipped() -> noprop::TestResult {
     // largesize 形式のボックスを読み飛ばせたケース数。
     // 各ボックスで 1/2 の確率で選ぶので、`CASES`（256）ケースで一度も通らない確率は 2^-256 以下
     let large_size_cases = std::cell::Cell::new(0usize);
+    // largesize 形式の uuid を前に置くケース数
+    let uuid_large_size_cases = std::cell::Cell::new(0usize);
+    // 32 ビット size の uuid を前に置くケース数
+    let uuid_compact_size_cases = std::cell::Cell::new(0usize);
     // default_base_is_moof = false で traf が 2 個以上あるケース数。
     // false を 1/2、音声サンプルが 1 個以上（traf が 2 個）を 4/5 の確率で選ぶので 1 ケースあたり 2/5 となり、
     // `CASES`（256）ケースで一度も通らない確率は (3/5)^256 程度
@@ -2128,9 +2148,18 @@ fn leading_boxes_before_moof_are_skipped() -> noprop::TestResult {
 
         let mut prefixed_segment_bytes = Vec::new();
         let mut uses_large_size = false;
+        let mut uses_uuid_large_size = false;
+        let mut uses_uuid_compact_size = false;
         for (box_bytes, large_size) in &leading_boxes {
             prefixed_segment_bytes.extend_from_slice(box_bytes);
             uses_large_size |= *large_size;
+            if box_bytes.get(4..8) == Some(b"uuid".as_slice()) {
+                if *large_size {
+                    uses_uuid_large_size = true;
+                } else {
+                    uses_uuid_compact_size = true;
+                }
+            }
         }
         let prefix_size = prefixed_segment_bytes.len() as u64;
 
@@ -2240,6 +2269,12 @@ fn leading_boxes_before_moof_are_skipped() -> noprop::TestResult {
         if uses_large_size {
             large_size_cases.set(large_size_cases.get() + 1);
         }
+        if uses_uuid_large_size {
+            uuid_large_size_cases.set(uuid_large_size_cases.get() + 1);
+        }
+        if uses_uuid_compact_size {
+            uuid_compact_size_cases.set(uuid_compact_size_cases.get() + 1);
+        }
         if rewritten_traf_count.is_some_and(|count| count >= 2) {
             base_is_moof_false_multi_traf_cases
                 .set(base_is_moof_false_multi_traf_cases.get() + 1);
@@ -2258,6 +2293,14 @@ fn leading_boxes_before_moof_are_skipped() -> noprop::TestResult {
     assert!(
         large_size_cases.get() > 0,
         "largesize 形式のボックスを置いたケースが 1 つもなかった\n{runner}"
+    );
+    assert!(
+        uuid_large_size_cases.get() > 0,
+        "largesize 形式の uuid ボックスを置いたケースが 1 つもなかった\n{runner}"
+    );
+    assert!(
+        uuid_compact_size_cases.get() > 0,
+        "32 ビット size の uuid ボックスを置いたケースが 1 つもなかった\n{runner}"
     );
     assert!(
         base_is_moof_false_multi_traf_cases.get() > 0,

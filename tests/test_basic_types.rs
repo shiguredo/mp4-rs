@@ -413,7 +413,7 @@ mod boundary_tests_from_prop_basic_types {
 
     #[test]
     fn box_header_max_size() {
-        // 4 (size) + 8 (extended size) + 4 (type) + 16 (uuid)
+        // 4 (size) + 4 (type) + 8 (largesize) + 16 (usertype)
         assert_eq!(BoxHeader::MAX_SIZE, 32);
     }
 

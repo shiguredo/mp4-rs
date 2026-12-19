@@ -110,8 +110,8 @@ impl BoxHeader {
 
     /// ボックスヘッダーの最大サイズ（バイト数）
     ///
-    /// サイズフィールド（4バイト）+ 拡張サイズ（8バイト）+ ボックス種別（4バイト）+ UUID（16バイト）で構成される
-    pub const MAX_SIZE: usize = 4 + 8 + 4 + 16;
+    /// サイズフィールド（4バイト）+ ボックス種別（4バイト）+ largesize（8バイト）+ usertype（16バイト）で構成される
+    pub const MAX_SIZE: usize = 4 + 4 + 8 + 16;
 
     pub(crate) const fn new(box_type: BoxType, box_size: BoxSize) -> Self {
         Self { box_type, box_size }
@@ -208,6 +208,9 @@ impl Encode for BoxHeader {
             )));
         }
 
+        // ボックスヘッダーのフィールド順は ISO/IEC 14496-12:2022 の 4.2.2 にある
+        // `aligned(8) class BoxHeader` の構文に従い、size、type、size が 1 の場合は largesize、
+        // type が uuid の場合は usertype の順に書く。将来の改訂で変わる可能性がある。
         let mut offset = 0;
 
         let large_size = match self.box_size {
@@ -225,14 +228,18 @@ impl Encode for BoxHeader {
             BoxType::Normal(ty) => {
                 offset += ty.encode(&mut buf[offset..])?;
             }
-            BoxType::Uuid(ty) => {
+            BoxType::Uuid(_) => {
                 offset += b"uuid".encode(&mut buf[offset..])?;
-                offset += ty.encode(&mut buf[offset..])?;
             }
         }
 
         if let Some(large_size) = large_size {
             offset += large_size.encode(&mut buf[offset..])?;
+        }
+
+        // type が uuid の場合は usertype を largesize の後ろに書く
+        if let BoxType::Uuid(ty) = self.box_type {
+            offset += ty.encode(&mut buf[offset..])?;
         }
 
         Ok(offset)
@@ -251,6 +258,16 @@ impl Decode for BoxHeader {
         box_type.copy_from_slice(&buf[offset..offset + 4]);
         offset += 4;
 
+        // ボックスヘッダーのフィールド順は ISO/IEC 14496-12:2022 の 4.2.2 にある
+        // `aligned(8) class BoxHeader` の構文に従い、size、type、size が 1 の場合は largesize、
+        // type が uuid の場合は usertype の順に読む。将来の改訂で変わる可能性がある。
+        let box_size = if box_size == 1 {
+            let size = u64::decode_at(buf, &mut offset)?;
+            BoxSize::U64(size)
+        } else {
+            BoxSize::U32(box_size)
+        };
+
         let box_type = if box_type == *b"uuid" {
             Error::check_buffer_size(offset + 16, buf)?;
 
@@ -260,13 +277,6 @@ impl Decode for BoxHeader {
             BoxType::Uuid(uuid)
         } else {
             BoxType::Normal(box_type)
-        };
-
-        let box_size = if box_size == 1 {
-            let size = u64::decode_at(buf, &mut offset)?;
-            BoxSize::U64(size)
-        } else {
-            BoxSize::U32(box_size)
         };
 
         if box_size.get() != 0
@@ -392,9 +402,12 @@ impl Decode for FullBoxFlags {
 /// が行い、`size==1` + `largesize==0`（[`BoxSize::LARGE_VARIABLE_SIZE`]）は可変長としては扱わない。
 ///
 /// 仕様上、ボックスヘッダーの `size` フィールドが 1 のときは 32-bit サイズを 64-bit の
-/// `largesize` フィールドで拡張表現する（`aligned(8) class Box { unsigned int(32) size;
-/// if (size==1) { unsigned int(64) largesize; } ... }`）。
-/// Rust 側ではこの符号化上の分岐を variant で区別する
+/// `largesize` フィールドで拡張表現する（ISO/IEC 14496-12:2022 の 4.2.2 の
+/// `aligned(8) class BoxHeader` を参照）。仕様の `BoxHeader` クラスのフィールドは `size`、`type`、
+/// `size` が 1 の場合は `largesize`、`type` が `uuid` の場合は `usertype` の順に並ぶ。
+/// 将来の改訂で変わる可能性がある。
+/// Rust 側では size の符号化の分岐を `BoxSize` の variant で、type が `uuid` かどうかを
+/// `BoxType` の variant で区別する
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BoxSize {
     /// 32-bit の `size` フィールドで表される場合

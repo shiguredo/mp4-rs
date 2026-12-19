@@ -1262,8 +1262,12 @@ impl BaseBox for MediaHeader {
 /// [ISO/IEC 14496-12] SoundMediaHeaderBox class (親: [`MinfBox`]）
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub struct SmhdBox {
-    /// ステレオ音声の左右バランス（0.0 が中央、-1.0 が全左、+1.0 が全右）
-    pub balance: FixedPointNumber<u8, u8>,
+    /// モノラル音声トラックをステレオ空間に配置する左右バランス
+    ///
+    /// ISO/IEC 14496-12:2022 の 12.2.2.2 の `template int(16) balance` と 12.2.2.3 で、
+    /// `balance` は符号付きの固定小数 8.8 の値であり、0 が中央、-1.0 が全左、+1.0 が全右と定義されている。
+    /// -0.5 は整数部 -1、小数部 128（`0xFF80`）になる。将来の改訂で変わる可能性がある。
+    pub balance: FixedPointNumber<i8, u8>,
 }
 
 impl SmhdBox {
@@ -1271,7 +1275,7 @@ impl SmhdBox {
     pub const TYPE: BoxType = BoxType::Normal(*b"smhd");
 
     /// [`SmhdBox::balance`] のデフォルト値（中央）
-    pub const DEFAULT_BALANCE: FixedPointNumber<u8, u8> = FixedPointNumber::new(0, 0);
+    pub const DEFAULT_BALANCE: FixedPointNumber<i8, u8> = FixedPointNumber::new(0, 0);
 }
 
 impl Encode for SmhdBox {

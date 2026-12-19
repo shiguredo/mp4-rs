@@ -45,7 +45,7 @@ ISO/IEC 14496-12:2022 の 8.8.8.1 は、`first-sample-flags-present` と `first_
 - `first_sample_flags` とサンプルの `flags` が両方 `Some` の `TrunBox` の encode が `ErrorKind::InvalidInput` になる。理由に `first_sample_flags` とサンプルごとの `flags` の同時指定が含まれる。空のバッファへの encode でも `InsufficientBuffer` ではなく `InvalidInput` になる
 - `first_sample_flags` だけが `Some` の encode と、サンプルの `flags` だけが `Some` の encode は成功する
 - `TrunSamples::CountOnly` と `first_sample_flags` の組み合わせ、および空の `TrunSamples::PerSample` と `first_sample_flags` の組み合わせの encode は成功する
-- 両方のフラグが立った `trun` の固定バイトを `TrunBox::decode` が受理し、`first_sample_flags` とサンプルごとの `flags` の両方を保持する。`Fmp4SegmentDemuxer` は、`MoofBox::encode` を使わずに `trun` の生バイト列から組み立てた固定入力で、`sample_count` が 2 以上のときの先頭サンプルに `first_sample_flags` を使い、後続サンプルにサンプルごとの `flags` を使う。先頭と後続で `Sample::keyframe` が反転するフラグ値を使って確認する
+- 両方のフラグが立った `trun` の固定バイトを `TrunBox::decode` が受理し、`first_sample_flags` とサンプルごとの `flags` の両方を保持する。`Fmp4SegmentDemuxer` は、型付きの `TrunBox` と `TrafBox::trun_boxes` を通る `MoofBox::encode` を使わずに、`trun` の生バイト列から組み立てた固定入力で、`sample_count` が 2 以上のときの先頭サンプルに `first_sample_flags` を使い、後続サンプルにサンプルごとの `flags` を使う。先頭と後続で `Sample::keyframe` が反転するフラグ値を使って確認する
 - `tests/test_boxes_fmp4.rs` の `trun_box_multiple_samples` が新しい規則に合う入力で成功し、`pbt/tests/prop_fmp4_boxes.rs` の `arb_trun_box` が両方 `Some` を生成しない。新しい拒否テストと成功ケースのテストが追加されている
 - `Fmp4SegmentMuxer` が書く `trun` のバイト列が変わらず、既存の mux / demux テストと PBT が成功する
 - `TrunBox` の「事前条件」、`first_sample_flags` の doc、`compute_flags` のコメントが新しい契約を記載している

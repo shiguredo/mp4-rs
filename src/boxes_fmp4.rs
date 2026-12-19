@@ -589,6 +589,20 @@ impl FullBox for TfdtBox {
 /// `composition_time_offset`) の [`Option`] 有無は run 全体で一致していなければならない
 /// （ISO/IEC 14496-12 8.8.8 の `tr_flags` は run 全体共通のため）。
 /// 不整合な入力に対して [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
+///
+/// また、`first_sample_flags` が `Some` のときは、[`TrunSamples::PerSample`] の各 [`TrunSample`] の
+/// `flags` を `Some` にしてはならない（ISO/IEC 14496-12:2022 8.8.8.1 が
+/// `first-sample-flags-present` と `sample-flags-present` の同時指定を禁じている）。
+/// [`TrunSamples::CountOnly`] と空の [`TrunSamples::PerSample`] はサンプルごとの `flags` を
+/// 持たないため対象外である。この同時指定の [`Encode::encode`] も
+/// [`crate::ErrorKind::InvalidInput`] を返す。
+///
+/// デコードは既存ファイルを読むため、両方のフラグを持つ `trun` を受理し、
+/// サンプルごとの `flags` があればそれを保持する。
+/// サンプルごとの `flags` を保持したまま再 encode すると
+/// [`crate::ErrorKind::InvalidInput`] になる。
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 8.8.8.1 に基づくものであり、将来の改訂で
+/// 変わる可能性がある。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TrunBox {
     /// この run 内サンプルの基準オフセット（[`TfhdBox`] で決まる基準位置からの相対バイト数）
@@ -596,8 +610,13 @@ pub struct TrunBox {
 
     /// 最初のサンプルにだけ適用する [`SampleFlags`]
     ///
-    /// 残りのサンプルは [`TrunSample::flags`] を使い、それがない場合（[`TrunSamples::CountOnly`] を含む）は
-    /// [`TfhdBox::default_sample_flags`]、次いで [`crate::boxes::TrexBox::default_sample_flags`] を使う
+    /// このフィールドが `Some` のときは、サンプルごとの [`TrunSample::flags`] を同時に指定できない。
+    /// このとき、残りのサンプルのフラグは [`TfhdBox::default_sample_flags`]、次いで
+    /// [`crate::boxes::TrexBox::default_sample_flags`] を使う。
+    /// `None` のときは、各サンプルの [`TrunSample::flags`] を使い、それがない場合は
+    /// [`TfhdBox::default_sample_flags`]、次いで
+    /// [`crate::boxes::TrexBox::default_sample_flags`] を使う。
+    /// `duration` / `size` / `composition_time_offset` は引き続きサンプルごとの値を使う。
     pub first_sample_flags: Option<SampleFlags>,
 
     /// この run に含まれるサンプル情報
@@ -641,7 +660,7 @@ impl TrunBox {
         // per-sample フラグは run 全体共通（ISO/IEC 14496-12 8.8.8）。
         // どのサンプルかに Some があればフラグを立てる（uses_version_1 と流儀を揃える）。
         // これで FullBox::full_box_flags 経由で直接呼ばれても決定論的な値を返せる
-        // （不整合入力は Encode::encode 冒頭の validate_sample_option_consistency() が拒否する）。
+        // （不整合入力と first_sample_flags の同時指定は Encode::encode が検証して拒否する）。
         if samples.iter().any(|s| s.duration.is_some()) {
             flags |= Self::FLAG_SAMPLE_DURATION_PRESENT;
         }
@@ -706,6 +725,27 @@ impl TrunBox {
         Ok(())
     }
 
+    /// `first_sample_flags` とサンプルごとの `flags` が同時に指定されていないことを検証する
+    ///
+    /// ISO/IEC 14496-12:2022 8.8.8.1 は `first-sample-flags-present` と
+    /// `sample-flags-present` の同時指定を禁じている。`first_sample_flags` が `Some` で、
+    /// [`TrunSamples::PerSample`] のいずれかのサンプルの `flags` が `Some` なら
+    /// [`crate::ErrorKind::InvalidInput`] を返す。
+    fn validate_first_sample_flags(&self) -> Result<()> {
+        if self.first_sample_flags.is_none() {
+            return Ok(());
+        }
+        let TrunSamples::PerSample(samples) = &self.samples else {
+            return Ok(());
+        };
+        if samples.iter().any(|sample| sample.flags.is_some()) {
+            return Err(Error::invalid_input(
+                "TrunBox cannot specify both first_sample_flags and per-sample flags",
+            ));
+        }
+        Ok(())
+    }
+
     /// version 1 が必要かどうかを判定する
     ///
     /// version 0 の `composition_time_offset` は `0..=u32::MAX`、
@@ -727,8 +767,9 @@ impl TrunBox {
 impl Encode for TrunBox {
     fn encode(&self, buf: &mut [u8]) -> Result<usize> {
         // FullBoxHeader 書き込み時に compute_flags() が呼ばれるため、
-        // 不整合入力ではヘッダへ不正フラグを書く前に検証して拒否する。
+        // 不整合入力と first_sample_flags の同時指定ではヘッダへ不正フラグを書く前に検証して拒否する。
         self.validate_sample_option_consistency()?;
+        self.validate_first_sample_flags()?;
 
         let header = BoxHeader::new_variable_size(Self::TYPE);
         let mut offset = header.encode(buf)?;
@@ -1001,6 +1042,9 @@ pub struct TrunSample {
     pub size: Option<u32>,
 
     /// このサンプルの [`SampleFlags`]。省略時は既定値（[`TfhdBox::default_sample_flags`] 等）を使う
+    ///
+    /// [`TrunBox::first_sample_flags`] が `Some` のときは `Some` にできない
+    /// （[`TrunBox`] の「事前条件」を参照）。
     pub flags: Option<SampleFlags>,
 
     /// このサンプルの CTS - DTS（media timescale 単位）

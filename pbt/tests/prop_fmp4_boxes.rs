@@ -150,15 +150,17 @@ fn arb_trun_box(ctx: &mut TestCaseContext) -> TrunBox {
     } else {
         None
     };
-    let first_sample_flags = if noprop::sample_bool(ctx) {
-        Some(arb_sample_flags(ctx))
-    } else {
-        None
-    };
     let has_duration = noprop::sample_bool(ctx);
     let has_size = noprop::sample_bool(ctx);
     let has_flags = noprop::sample_bool(ctx);
     let has_cto = noprop::sample_bool(ctx);
+    // ISO/IEC 14496-12 8.8.8.1 は first-sample-flags-present と
+    // sample-flags-present の同時指定を禁じているため、両方を Some にしない
+    let first_sample_flags = if !has_flags && noprop::sample_bool(ctx) {
+        Some(arb_sample_flags(ctx))
+    } else {
+        None
+    };
     // cto の符号側: true = signed (version 1)、false = unsigned (version 0)
     let signed_side = noprop::sample_bool(ctx);
     let count = noprop::sample_usize_in(ctx, 0..10);

@@ -382,6 +382,10 @@
   - セグメントの組み立てと状態のコミットを分離し、`referenced_size` の検査と `sidx` サイズの加算がすべて成功してから状態を更新する
   - エラー後の同じ入力の再試行や後続セグメントのシーケンス番号、デコード時刻、`tfra.moof_offset` が正しくなる
   - @voluntas
+- [FIX] `TrunBox` が `first_sample_flags` とサンプルごとの `flags` を同時に指定してエンコードできていたのを修正する
+  - ISO/IEC 14496-12:2022 8.8.8.1 に従い、同時指定の encode は `ErrorKind::InvalidInput` を返す
+  - `Fmp4SegmentMuxer` が書く `trun` のバイト列は変わらない
+  - @voluntas
 
 ### misc
 

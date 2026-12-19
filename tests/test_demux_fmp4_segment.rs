@@ -138,6 +138,47 @@ fn build_init_and_media_segments() -> (Vec<u8>, Vec<u8>) {
     (init_segment, segments.remove(0))
 }
 
+/// `first_sample_flags` とサンプルごとの `flags` が両方ある `trun` で、先頭サンプルが
+/// `first_sample_flags` を優先することを確認する
+#[test]
+fn demux_prefers_first_sample_flags_when_both_flags_present() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let mut first = create_video_sample(16);
+    first.keyframe = false;
+    first.data_offset = 0;
+    let mut second = create_video_sample(16);
+    second.keyframe = false;
+    second.data_offset = 16;
+    let mut media_segment = muxer
+        .create_media_segment_metadata(&[first, second])
+        .expect("メディアセグメントの作成に失敗した");
+    media_segment.extend_from_slice(&[0u8; 32]);
+    let init_segment = muxer
+        .init_segment_bytes()
+        .expect("init セグメントの作成に失敗した");
+
+    // サンプルごとの flags は両サンプルとも non-sync なので、first_sample_flags を
+    // 0（sync）にすると、先頭だけが keyframe になる
+    let media_segment =
+        rewrite_media_segment_moof_with_raw_trun_first_sample_flags(&media_segment, 0);
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let samples = demuxer
+        .handle_media_segment(&media_segment)
+        .expect("メディアセグメントの処理に失敗した");
+    assert_eq!(samples.len(), 2, "2 サンプルが返る");
+    assert!(
+        samples[0].keyframe,
+        "先頭サンプルは first_sample_flags の sync に従う"
+    );
+    assert!(
+        !samples[1].keyframe,
+        "後続サンプルはサンプルごとの flags の non-sync に従う"
+    );
+}
+
 /// メディアセグメントを `moof` と、それに続くバイト列（`mdat` 以降）に分ける
 fn split_moof(media_segment: &[u8]) -> (&[u8], &[u8]) {
     let (_moof_box, moof_size) =
@@ -218,6 +259,99 @@ fn rewrite_media_segment_moof(media_segment: &[u8], f: impl FnOnce(&mut MoofBox)
         rewritten.len(),
         rewritten_moof_size,
         "data_offset の補正で moof のサイズが変わった"
+    );
+    rewritten.extend_from_slice(&media_segment[moof_box_size..]);
+    rewritten
+}
+
+/// メディアセグメントの `trun` に `first_sample_flags` を追加して両方のフラグを立てる
+///
+/// `TrunBox::encode` は `first_sample_flags` とサンプルごとの `flags` の同時指定を拒否するため、
+/// 両方のフラグを持つ `trun` は型付きの `TrunBox` で encode せず、`TrafBox::unknown_boxes` に
+/// 生の `trun` を入れて `moof` を組み立てる。
+/// `trun` のサイズが 4 バイト増える分だけ `data_offset` を進め、サンプルデータを指す位置を保つ。
+fn rewrite_media_segment_moof_with_raw_trun_first_sample_flags(
+    media_segment: &[u8],
+    first_sample_flags: u32,
+) -> Vec<u8> {
+    let (mut moof_box, moof_box_size) =
+        MoofBox::decode(media_segment).expect("media セグメントからの moof デコードに失敗した");
+    assert_eq!(
+        moof_box.traf_boxes.len(),
+        1,
+        "1 トラック 1 traf のメディアセグメントを期待した"
+    );
+    let traf_box = &mut moof_box.traf_boxes[0];
+    assert!(
+        traf_box.tfhd_box.default_base_is_moof,
+        "書き換える traf は default_base_is_moof = true である"
+    );
+    assert_eq!(
+        traf_box.tfhd_box.base_data_offset, None,
+        "書き換える traf は base_data_offset を明示しない"
+    );
+    assert!(
+        traf_box.unknown_boxes.is_empty(),
+        "書き換える traf に未知の子ボックスがあってはならない"
+    );
+    assert_eq!(
+        traf_box.trun_boxes.len(),
+        1,
+        "1 トラック 1 trun のメディアセグメントを期待した"
+    );
+    let trun_box = traf_box.trun_boxes.remove(0);
+    assert!(
+        trun_box.first_sample_flags.is_none(),
+        "書き換える trun には first_sample_flags がない"
+    );
+    let TrunSamples::PerSample(samples) = &trun_box.samples else {
+        panic!("書き換える trun はサンプルごとの値を持つ");
+    };
+    assert!(
+        samples.iter().all(|sample| sample.flags.is_some()),
+        "書き換える trun の全サンプルに flags がある"
+    );
+    assert!(
+        trun_box.data_offset.is_some(),
+        "muxer は trun に data_offset を書く"
+    );
+    let trun_bytes = trun_box
+        .encode_to_vec()
+        .expect("first_sample_flags のない trun のエンコードに失敗した");
+
+    // 通常ヘッダー 8 バイトを除いた FullBox のペイロードを扱う
+    let mut payload = trun_bytes[8..].to_vec();
+    // FullBox ヘッダーは version 1 バイト + flags 3 バイト
+    let flags = u32::from_be_bytes([0, payload[1], payload[2], payload[3]])
+        | TrunBox::FLAG_FIRST_SAMPLE_FLAGS_PRESENT;
+    payload[1] = u8::try_from((flags >> 16) & 0xFF).expect("flags の上位バイトは u8 に収まる");
+    payload[2] = u8::try_from((flags >> 8) & 0xFF).expect("flags の中央バイトは u8 に収まる");
+    payload[3] = u8::try_from(flags & 0xFF).expect("flags の下位バイトは u8 に収まる");
+
+    // sample_count の後ろにある data_offset を 4 バイト増えた trun の分だけ進める
+    let data_offset =
+        i32::from_be_bytes(payload[8..12].try_into().expect("data_offset は 4 バイト"));
+    let data_offset = data_offset
+        .checked_add(4)
+        .expect("data_offset に 4 を足しても i32 に収まる");
+    payload[8..12].copy_from_slice(&data_offset.to_be_bytes());
+    // sample_count と data_offset の後ろに first_sample_flags を挿入する
+    payload.splice(12..12, first_sample_flags.to_be_bytes());
+
+    let trun_size = u32::try_from(8 + payload.len()).expect("trun のサイズは u32 に収まる");
+    traf_box.unknown_boxes.push(UnknownBox {
+        box_type: TrunBox::TYPE,
+        box_size: BoxSize::U32(trun_size),
+        payload,
+    });
+
+    let mut rewritten = moof_box
+        .encode_to_vec()
+        .expect("生の trun を含む moof のエンコードに失敗した");
+    assert_eq!(
+        rewritten.len(),
+        moof_box_size + 4,
+        "trun に first_sample_flags を追加した分だけ moof が伸びる"
     );
     rewritten.extend_from_slice(&media_segment[moof_box_size..]);
     rewritten

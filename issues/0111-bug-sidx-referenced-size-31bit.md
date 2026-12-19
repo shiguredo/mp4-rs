@@ -1,7 +1,7 @@
 # `SidxBox` が 31 ビットを超える `referenced_size` や 3 ビットを超える `sap_type` をマスクして書き、エラーにしない
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-sidx-referenced-size-31bit
 - Polished: 2026-12-19
 
@@ -35,3 +35,22 @@ ISO/IEC 14496-12:2022 の 8.16.3.2 では、`referenced_size` は `unsigned int(
 - `referenced_size` が `u32` を超える入力（64 ビット環境で `data_size` が `u32::MAX` のサンプル 1 つ）でエラーを返すとき、既存の `MuxError::EncodeError(Error::invalid_data(...))` と既存の理由文言が変わらない
 - `SidxBox` と `SidxReference` の doc に、`referenced_size` の 31 ビットと `sap_type` の 3 ビットの幅、および範囲外の encode が `InvalidInput` になることを記載する。`create_media_segment_metadata_with_sidx` の doc に、`referenced_size` が 31 ビットを超える場合のエラーと、既存の「エラー時は muxer の内部状態を変更しない」が PTS / 累積 DTS の `Overflow` の検査に限られることを記載する
 - `CHANGES.md` の develop に `[FIX]` エントリがある
+
+## 解決方法
+
+- `src/boxes_fmp4.rs`
+  - `SidxBox` の encode の冒頭で全参照を検査し、`referenced_size` が 31 ビットを超える場合と `sap_type` が 3 ビットを超える場合に `ErrorKind::InvalidInput` を返すようにした。ヘッダーを書き込む前に検査するため、空のバッファでも `InsufficientBuffer` ではなく `InvalidInput` になる
+  - 検査で範囲内であることを保証したため、`referenced_size` と `sap_type` を書くときのマスクを外した。`sap_delta_time` の 28 ビットマスクは変更していない
+  - `sap_type == 7` は予約値だが 3 ビットに収まるため受理する
+  - `SidxBox` と `SidxReference`、および `sap_type` の doc に、ISO/IEC 14496-12:2022 の 8.16.3.2 / 8.16.3.3 と範囲外の encode が `InvalidInput` になることを記載した
+- `src/mux_fmp4_segment.rs`
+  - 既存の `u32` 超過検査の後に、`referenced_size` が 31 ビットを超える場合の検査を追加し、`MuxError::EncodeError(Error::invalid_data(...))` と 31 ビット超過を示す理由を返すようにした。既存の `u32` 超過の種別と理由文言は変えていない
+  - `create_media_segment_metadata_with_sidx` の doc に、31 ビット超過と `u32` 超過のエラー条件を追記した。31 ビット超過エラーの内部状態は issue 0115 の範囲とし、現状の挙動も doc に記載した
+- `tests/test_boxes_fmp4.rs`
+  - `referenced_size` の最大値と `sap_type == 7` の受理、`0x8000_0000` / `sap_type == 8` / `u8::MAX` の拒否、空のバッファでの `InvalidInput`、2 番目の参照だけが範囲外の場合の検査を追加した
+- `tests/test_mux_fmp4_segment.rs`
+  - `data_size` が `0x8000_0000` のサンプルで 31 ビット超過の `MuxError::EncodeError` になることと、64 ビット環境の `u32` 超過で既存の種別・理由文言が変わらないことを確認するテストを追加した
+- `pbt/tests/prop_fmp4_boxes.rs`
+  - `SidxBox` の往復で参照列を含む構造体全体を比較するようにした。`referenced_size` の生成範囲に最大値 `0x7FFF_FFFF` を含めた
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、`SidxBox` の encode と muxer の 31 ビット超過の挙動を記載した

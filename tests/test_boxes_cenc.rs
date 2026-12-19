@@ -2126,7 +2126,7 @@ mod sample_group_known_bytes_tests {
         //      + 29 (先頭エントリー: 20 + 1 + 8) + 20 (2 番目のエントリー)
         expected.extend_from_slice(&69u32.to_be_bytes());
         expected.extend_from_slice(b"sgpd");
-        // version 0, flags 0
+        // version 0、flags 0 を表す FullBox ヘッダー
         expected.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
         expected.extend_from_slice(b"seig");
         expected.extend_from_slice(&2u32.to_be_bytes());
@@ -2208,7 +2208,7 @@ mod sample_group_known_bytes_tests {
         //      + 4 (entry_count) + 37 (先頭エントリー: 20 + 1 + 16)
         expected.extend_from_slice(&61u32.to_be_bytes());
         expected.extend_from_slice(b"sgpd");
-        // version 1, flags 0
+        // version 1、flags 0 を表す FullBox ヘッダー
         expected.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
         expected.extend_from_slice(b"seig");
         expected.extend_from_slice(&37u32.to_be_bytes());

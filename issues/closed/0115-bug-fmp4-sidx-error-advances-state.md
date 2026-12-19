@@ -1,7 +1,7 @@
 # `create_media_segment_metadata_with_sidx` が失敗したあとにシーケンス番号と DTS が進んでいる
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-fmp4-sidx-error-advances-state
 - Polished: 2026-12-19
 - Deps-Closed: 0111, 0112, 0114
@@ -58,3 +58,21 @@
 - `create_media_segment_metadata_with_sidx` の doc で、`referenced_size` の `u32` 超過、31 ビット超過、32 ビット環境でのメディアセグメント長の `Overflow`、`sidx` サイズの加算の `Overflow` が状態を更新する前に検査され、内部状態を変更しないことを記載する。既存の「build 成功後に行うため内部状態を変更する」という記述を置き換える
 - `create_media_segment_metadata` の doc の「エラー時は muxer の内部状態を変更しない」は維持される
 - `CHANGES.md` の develop に `[FIX]` エントリがある
+
+## 解決方法
+
+- `src/mux_fmp4_segment.rs`
+  - `build_media_segment_bytes` を `&self` にし、`self` の状態を更新せず、組み立てたバイト列とコミット候補の `sequence_number`、`media_bytes_written`、`tracks`、`tfra_entries` を返すようにした
+  - `commit_media_segment_state` を追加し、コミット候補をまとめて `self` に反映するようにした
+  - `create_media_segment_metadata` は build 成功直後にコミットするようにした
+  - `create_media_segment_metadata_with_sidx` は、build 成功後に `media_segment_size` の計算、`referenced_size` の `u32` 超過と 31 ビット超過の検査、参照トラックの探索、`SidxBox` のエンコード、`sidx` サイズの `media_bytes_written` への加算とオーバーフロー検査、新規 `tfra` エントリーの `moof_relative_offset` への加算をすべて成功させてからコミットするようにした
+  - 参照トラックはコミット候補の `tracks` から探し、新規トラックの `tfra` エントリー数は build 前に長さが無いため 0 件として扱う
+  - `create_media_segment_metadata_with_sidx` の doc を更新し、`referenced_size` の `u32` 超過、31 ビット超過、32 ビット環境でのメディアセグメント長の `Overflow`、`sidx` サイズ加算の `Overflow` が状態を更新する前に検査され、エラー時に内部状態を変更しないことを記載した
+- `tests/test_mux_fmp4_segment.rs`
+  - `assert_referenced_size_error_does_not_change_state` を追加し、先行セグメントがある状態で `referenced_size` の 31 ビット超過と `u32` 超過を起こし、エラー直後と再試行後の `init_segment_bytes()` / `mfra_bytes()`、失敗後の有効セグメント、その後の init セグメントと mfra が、失敗を経験していない muxer と一致することを確認した
+  - `sidx_subsegment_duration_rejects_u32_overflow_when_duration_sum_fits` に、エラー直後の init セグメントと mfra の比較、同じ入力の再試行を追加した
+  - `sidx_ept_rejects_negative_pts` に、エラー直後の init セグメントと mfra の比較、同じ入力の再試行、有効なセグメントとその後の init セグメント・mfra の比較を追加した
+  - 既存の `sidx_rejects_referenced_size_over_31_bits` と `sidx_preserves_referenced_size_u32_overflow_error` に、エラー後の `EmptyTracks` と同じ入力の再試行を追加した
+  - 既存の `assert_subsegment_duration_error_does_not_change_state` に、同じ入力の再試行と `mfra_bytes()` の状態確認を追加した
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、セグメントの組み立てと状態のコミットの分離、`referenced_size` 検査と `sidx` サイズ加算の成功後に状態を更新すること、再試行や後続セグメントのシーケンス番号・デコード時刻・`tfra.moof_offset` が正しくなることを記載した

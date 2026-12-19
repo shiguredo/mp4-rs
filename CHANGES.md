@@ -378,6 +378,10 @@
   - `length_size_of_sample_num` を `sample_number` の最大値に応じて選ぶ
   - 同期サンプルの PTS が負、または `u64` に収まらない場合は `mfra_bytes` が `MuxError::Overflow` を返す
   - @voluntas
+- [FIX] `Fmp4SegmentMuxer::create_media_segment_metadata_with_sidx` がエラーを返したときにシーケンス番号と DTS が進んでいたのを修正する
+  - セグメントの組み立てと状態のコミットを分離し、`referenced_size` の検査と `sidx` サイズの加算がすべて成功してから状態を更新する
+  - エラー後の同じ入力の再試行や後続セグメントのシーケンス番号、デコード時刻、`tfra.moof_offset` が正しくなる
+  - @voluntas
 
 ### misc
 

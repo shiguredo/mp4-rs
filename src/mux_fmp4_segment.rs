@@ -267,6 +267,20 @@ struct BuiltMediaSegment {
 
     /// `mdat` payload のバイト数
     mdat_payload_size: u64,
+
+    /// コミット候補のシーケンス番号
+    sequence_number: u32,
+
+    /// コミット候補の `media_bytes_written`
+    ///
+    /// `sidx` のサイズは含まない。`sidx` を付ける呼び出し側が加算してコミットする。
+    media_bytes_written: u64,
+
+    /// コミット候補のトラック情報
+    tracks: Vec<TrackEntry>,
+
+    /// コミット候補の `tfra` エントリー
+    tfra_entries: Vec<Vec<TfraSegmentEntry>>,
 }
 
 #[derive(Debug)]
@@ -593,6 +607,12 @@ impl Fmp4SegmentMuxer {
         samples: &[Sample],
     ) -> Result<Vec<u8>, MuxError> {
         let media_segment = self.build_media_segment_bytes(samples)?;
+        self.commit_media_segment_state(
+            media_segment.sequence_number,
+            media_segment.media_bytes_written,
+            media_segment.tracks,
+            media_segment.tfra_entries,
+        );
         // セグメントの先頭に `styp` を置く。`styp` を指定しない場合は空なので、
         // 既存の出力バイト列は変わらない
         let mut result = media_segment.styp;
@@ -644,8 +664,10 @@ impl Fmp4SegmentMuxer {
     /// `sidx` の `referenced_size` が 31 ビットに収まらない場合は [`MuxError::EncodeError`] を返す。
     /// 64 ビット環境で `referenced_size` が `u32` を超える場合も [`MuxError::EncodeError`] を返す。
     /// 32 ビット環境では、メディアセグメント長の計算が `usize` を超えると [`MuxError::Overflow`] になる。
-    /// これらの検査は `build_media_segment_bytes` の成功後に行うため、内部状態を変更する
-    /// （呼び出し前の状態に戻らない）。
+    /// `sidx` のサイズをこれまでに生成したメディアセグメントの累積バイト数に加算できない場合も
+    /// [`MuxError::Overflow`] を返す。
+    /// これらの検査と `sidx` のサイズの加算は、状態を更新する前に行う。
+    /// エラー時は内部状態を変更しない。
     ///
     /// `sidx` の `starts_with_sap` / `sap_type` は、EPT を採ったサンプル（参照トラックで
     /// PTS が最小のサンプル。同値時は samples[] 内で先に出現したもの）の `keyframe` を基準にする。
@@ -679,8 +701,7 @@ impl Fmp4SegmentMuxer {
         // SAP から始まる」の意味であり、EPT に対応するアクセスユニットが SAP かどうかが問われる。
         let (earliest_presentation_time, sap_at_ept, next_decode_time) =
             compute_earliest_presentation_time(samples, first_track_kind, decode_time)?;
-        // 差の計算と範囲検査は、セグメントを構築して状態を進める前に済ませる。
-        // 構築後に失敗すると decode_time などが進んだままになり、次のセグメントの時刻がずれる。
+        // 差の計算と範囲検査は、セグメントを構築する前に済ませる。
         let subsegment_duration = next_decode_time
             .checked_sub(earliest_presentation_time)
             .ok_or_else(|| {
@@ -703,7 +724,7 @@ impl Fmp4SegmentMuxer {
             .map(|entries| entries.len())
             .collect();
 
-        let media_segment = self.build_media_segment_bytes(samples)?;
+        let mut media_segment = self.build_media_segment_bytes(samples)?;
         // `sidx` の参照範囲は `sidx` の直後から始まる。`styp` は `sidx` より前にあるため、
         // `referenced_size` には `moof` と `mdat` の合計だけを含める。
         let media_segment_size = media_segment
@@ -713,7 +734,7 @@ impl Fmp4SegmentMuxer {
                 usize::try_from(media_segment.mdat_payload_size).map_err(|_| MuxError::Overflow)?,
             )
             .ok_or(MuxError::Overflow)?;
-        let reference_track = self
+        let reference_track = media_segment
             .tracks
             .iter()
             .find(|track| track.track_kind == first_track_kind)
@@ -752,9 +773,9 @@ impl Fmp4SegmentMuxer {
 
         // 後続セグメントが moof_relative_offset の起点とする media_bytes_written に対して、
         // 先にオーバーフロー検査を済ませる。ここで検査が通れば、当該セグメントの
-        // tfra エントリー（moof_relative_offset は加算前の media_bytes_written 以下）への
+        // tfra エントリー（moof_relative_offset はコミット候補の media_bytes_written 以下）への
         // 加算はオーバーフローしない。
-        let new_media_bytes_written = self
+        let new_media_bytes_written = media_segment
             .media_bytes_written
             .checked_add(sidx_size)
             .ok_or(MuxError::Overflow)?;
@@ -763,8 +784,8 @@ impl Fmp4SegmentMuxer {
         // build_media_segment_bytes は各 track_kind につき、同期サンプルがある場合だけ
         // 最大 1 件 push するため、
         // pre_tfra_lens よりも長くなったトラックは末尾 1 件が今回の新規エントリーである。
-        for (track_index, entries) in self.tfra_entries.iter_mut().enumerate() {
-            // build_media_segment_bytes が新規トラックを追加した場合、self.tfra_entries は
+        for (track_index, entries) in media_segment.tfra_entries.iter_mut().enumerate() {
+            // build_media_segment_bytes が新規トラックを追加した場合、media_segment.tfra_entries は
             // pre_tfra_lens より長くなり、末尾の新規トラックについては pre_tfra_lens に対応する
             // 要素が存在しない。この場合の pre_len は「以前は存在しなかった = 0 件」を表す。
             let pre_len = pre_tfra_lens.get(track_index).copied().unwrap_or(0);
@@ -776,18 +797,42 @@ impl Fmp4SegmentMuxer {
                     .moof_relative_offset
                     .checked_add(sidx_size)
                     .expect(
-                        "bug: moof_relative_offset <= media_bytes_written, so sidx_size fits after the media_bytes_written check",
+                        "bug: moof_relative_offset <= media_segment.media_bytes_written, so sidx_size fits after the media_bytes_written check",
                     );
             }
         }
 
-        self.media_bytes_written = new_media_bytes_written;
+        self.commit_media_segment_state(
+            media_segment.sequence_number,
+            new_media_bytes_written,
+            media_segment.tracks,
+            media_segment.tfra_entries,
+        );
 
         // 出力順は `styp`（指定時のみ）+ `sidx` + `moof` + `mdat` ヘッダーになる
         let mut result = media_segment.styp;
         result.extend_from_slice(&sidx_bytes);
         result.extend_from_slice(&media_segment.metadata);
         Ok(result)
+    }
+
+    /// メディアセグメントの組み立て結果をまとめてコミットする
+    ///
+    /// [`build_media_segment_bytes()`](Self::build_media_segment_bytes) が返した
+    /// コミット候補を `self` に反映する。呼び出し側は、この呼び出しより前に
+    /// 失敗し得る値の検査と必要なエンコードをすべて成功させること。
+    /// コミット後の出力バイト列の連結は失敗しない。
+    fn commit_media_segment_state(
+        &mut self,
+        sequence_number: u32,
+        media_bytes_written: u64,
+        tracks: Vec<TrackEntry>,
+        tfra_entries: Vec<Vec<TfraSegmentEntry>>,
+    ) {
+        self.sequence_number = sequence_number;
+        self.media_bytes_written = media_bytes_written;
+        self.tracks = tracks;
+        self.tfra_entries = tfra_entries;
     }
 
     /// CMAF の構造ブランドを宣言できるメディアセグメントかを検査する
@@ -1000,18 +1045,14 @@ impl Fmp4SegmentMuxer {
         Ok(())
     }
 
-    fn build_media_segment_bytes(
-        &mut self,
-        samples: &[Sample],
-    ) -> Result<BuiltMediaSegment, MuxError> {
+    fn build_media_segment_bytes(&self, samples: &[Sample]) -> Result<BuiltMediaSegment, MuxError> {
         if samples.is_empty() {
             return Err(MuxError::EmptySamples);
         }
         // CMAF の構造ブランドを宣言できる出力かを検査する。
-        // ここから先でトラック情報を書き換えるため、検査はその前に行う
+        // ここから先でコミット候補のトラック情報を組み立てるため、検査はその前に行う
         self.validate_cmaf_track_structure(samples)?;
-        // `styp` はセグメントの先頭に置く。エンコードに失敗した場合は
-        // 以降で内部状態を変更しないよう、先に済ませておく。
+        // `styp` のサイズは `moof_relative_offset` の計算に使うため、先にエンコードする。
         // CMAF 指定時は、この時点で観測済みのトラックから `StypBox` を組み立てる。
         // 組み立てた `StypBox` は `SegmentMuxerOptions::styp` と同じ書き出し経路に渡し、
         // `styp` の書き出し処理を二重実装しない
@@ -1046,8 +1087,8 @@ impl Fmp4SegmentMuxer {
         })?;
         let mut next_tracks = self.tracks.clone();
         let resolved_tracks = resolve_segment_tracks(&mut next_tracks, samples)?;
-        // CMAF の初期化セグメントに書き出すサンプルエントリーを、内部状態へ
-        // 取り込む前に検査する。初期化セグメント生成時まで遅らせると、
+        // CMAF の初期化セグメントに書き出すサンプルエントリーを、コミット候補の
+        // `next_tracks` に取り込む前に検査する。初期化セグメント生成時まで遅らせると、
         // 制約違反のエントリーが `tracks` に残り、後から取り除けなくなる。
         if self.options.cmaf.is_some() {
             for track in &next_tracks {
@@ -1192,19 +1233,20 @@ impl Fmp4SegmentMuxer {
                 .ok_or(MuxError::Overflow)?;
         }
 
-        self.media_bytes_written = self
+        let media_bytes_written = self
             .media_bytes_written
             .checked_add(styp_size)
             .and_then(|written| written.checked_add(segment.len() as u64))
             .and_then(|written| written.checked_add(mdat_payload_size))
             .ok_or(MuxError::Overflow)?;
-        self.sequence_number = sequence_number;
-        self.tracks = next_tracks;
-        self.tfra_entries = next_tfra_entries;
         Ok(BuiltMediaSegment {
             metadata: segment,
             styp,
             mdat_payload_size,
+            sequence_number,
+            media_bytes_written,
+            tracks: next_tracks,
+            tfra_entries: next_tfra_entries,
         })
     }
 

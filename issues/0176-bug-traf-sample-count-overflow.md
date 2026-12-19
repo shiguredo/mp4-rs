@@ -1,7 +1,7 @@
 # fMP4 の `traf` サンプル数合計が 32-bit 環境でオーバーフローする
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-sbgp-sample-count-total
 - Polished: {YYYY-MM-DD}
 
@@ -31,3 +31,10 @@
 - 32-bit 環境で 256 個の `trun` を持つ `traf` のテストが成功する。
 - 既存の `sbgp` 合計一致のテストが成功する。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
+
+## 解決方法
+
+- `handle_media_segment_inner` で `traf` のサンプル数を計算するときに、`trun_sample_count` の合計を `checked_add` で計算する `checked_traf_sample_count` / `checked_sum_sample_counts` を使うようにした。合計が `usize` の上限を超える場合は `DemuxError::DecodeError(Error::invalid_data("traf sample count total overflow"))` を返す。
+- `src/demux_fmp4_segment.rs` の単体テストに、`sample_count` の合計が `usize` の上限を超える場合に `InvalidData` になるテストを追加した。
+- `tests/test_demux_fmp4_segment.rs` に、32-bit 環境で 256 個の `trun` (各 16,777,216 サンプル) を持つ `traf` が `InvalidData` になるテストを追加した。
+- `CHANGES.md` の `## develop` に `[FIX]` を追加した。`cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功することを確認した。

@@ -1,7 +1,7 @@
 # `build_av01_box` で 4:2:0 以外と monochrome の構成の 0 でない `chroma_sample_position` を拒否する
 
 - Created: 2026-11-24
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-av1-build-chroma-sample-position
 - Polished: 2026-12-20
 - Deps-Closed: 0134
@@ -70,3 +70,16 @@
 - 4:2:0 で 1 と 2 を構築できることを確かめている既存のテストが成功する（`out_of_range_chroma_sample_position_rejected` の対照は csp=2、`build_av01_box_matches_sequence_header` PBT は csp=1 と 2）
 - `CHANGES.md` の `## develop` に `[FIX]` を追加する
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する
+
+## 解決方法
+
+- `src/bitstream/av1.rs`
+  - `build_av01_box` で、`seq.chroma_subsampling_x == 1 && seq.chroma_subsampling_y == 1 && !seq.monochrome` が成り立たないのに `seq.chroma_sample_position != 0` である入力を `ErrorKind::InvalidInput` で拒否するようにした
+  - 検査は既存の 0..=2 の範囲検査と `twelve_bit` 検査の後、`initial_presentation_delay_minus_one` 検査の前、`Av1cBox` の構築前に置いた
+  - 根拠（AV1 spec §5.5.2 と §6.4.2、Binding v1.3.0 の §2.3.4）と将来の改訂の注記をコメントに書いた
+  - `build_av01_box` の doc のエラー条件と `Av1SequenceHeader::chroma_sample_position` のフィールド doc に検査を追記した
+- `tests/test_bitstream_av1.rs`
+  - `mod build` に 4 件のテストを追加した。monochrome、4:4:4、4:2:2 の 3 構成と `config_obus_without_sequence_header` の 2 通りで csp=0 の成功と csp=1/2 の拒否を確認する。4:2:0 の csp=1 の成功を確認する。範囲検査・`twelve_bit` 検査・`initial_presentation_delay_minus_one` 検査との順序を確認する。Sequence Header OBU がある場合に既存の照合不一致・位置の検査が先に返ることを確認する
+  - 新しい理由定数 `CHROMA_SAMPLE_POSITION_MUST_BE_ZERO_REASON` を追加した
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加した

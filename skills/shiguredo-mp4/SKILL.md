@@ -251,6 +251,7 @@ while let Some(required) = detector.required_input() {
 - 映像トラックの全サンプルが `keyframe = false` だと `finalize()` が `NoSyncSamples` を返す
 - `composition_time_offset` は `ctts` ボックスに書き出される
 - `encryption_info: Some` を渡すと `MuxError::EncodeError` (`ErrorKind::InvalidInput`) になる。非 fragmented MP4 の暗号化には対応しない
+- 新しいチャンクで `sample_entry` を指定した場合、そのサンプルエントリーをエンコードできないと `append_sample()` が `MuxError::EncodeError` を返す
 - 詳細な制御が必要な場合は muxer を使わずボックスを直接構築する
 
 ```rust

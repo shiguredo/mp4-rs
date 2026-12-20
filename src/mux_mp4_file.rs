@@ -750,6 +750,9 @@ impl Mp4FileMuxer {
     /// このメソッド目的は、その追記結果などを伝えることで、
     /// [`Mp4FileMuxer`] が適切に、MP4ファイルの再生に必要なメタデータを構築できるようにすることである。
     ///
+    /// 新しいチャンクのサンプルエントリーをエンコードできない場合は
+    /// [`MuxError::EncodeError`] を返す。
+    ///
     /// # エラー返却時の内部状態
     ///
     /// エラーを返した場合も内部状態は変わらない。
@@ -827,6 +830,14 @@ impl Mp4FileMuxer {
             .next_position
             .checked_add(sample.data_size as u64)
             .ok_or(MuxError::Overflow)?;
+
+        // 新しいチャンクでサンプルエントリーが指定された場合は、投入時点でエンコードできるか確かめる。
+        // finalize までエラーが遅れると、利用側はすべてのサンプルデータを書き終えた後に失敗を知ることになり、
+        // 追加済みのサンプルエントリーを取り除く手段もない。
+        // 同じトラックの直前のチャンクから引き継ぐエントリーは追加時に検査済みなので、改めて検査しない。
+        if is_new_chunk_needed && let Some(sample_entry) = &sample.sample_entry {
+            sample_entry.encode_to_vec()?;
+        }
 
         // サンプルエントリーの解決を先に済ませてから ensure_track_entry を呼ぶことで
         // MissingSampleEntry エラー時に self.tracks を完全に不変に保つ。

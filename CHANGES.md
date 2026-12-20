@@ -390,6 +390,9 @@
   - `TfraBox::encode` は値を切り詰めずに `ErrorKind::InvalidInput` を返す
   - `Fmp4SegmentMuxer::mfra_bytes` は最大値に応じて幅を選ぶため、出力は変わらない
   - @voluntas
+- [FIX] `Fmp4SegmentMuxer` が字幕トラックでハンドラー種別とメディアヘッダーの組が異なるサンプルエントリーを同じトラックに入れていたのを修正する
+  - 別セグメントで既存の先頭サンプルエントリーと組が異なるサンプルエントリーを追加しようとすると `MuxError::MixedSampleEntries` を返し、`stsd` とトラック属性が食い違う init セグメントを生成しない
+  - @voluntas
 
 ### misc
 

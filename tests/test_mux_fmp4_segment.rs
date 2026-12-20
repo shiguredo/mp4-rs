@@ -2,6 +2,8 @@
 //!
 //! 対象:
 //! - 主要エラーパス（`EmptyTracks` / `EmptySamples` / `MixedSampleEntries`）
+//! - 字幕トラックで別セグメントの先頭サンプルエントリーとハンドラー種別・メディアヘッダーの組が
+//!   異なるサンプルエントリーを渡すと `MixedSampleEntries` になり、内部状態を変更しない
 //! - init セグメントの `mvex` に `mehd` が無く、`mvhd.duration` と `tkhd.duration` が 0 であること
 //! - `mdat` ボックスサイズ計算の `Overflow` 契約（通常ヘッダー経路と拡張サイズ経路）
 //! - `create_media_segment_metadata_with_sidx` の `earliest_presentation_time` の
@@ -61,11 +63,12 @@ use shiguredo_mp4::{
     BoxHeader, BoxSize, BoxType, Decode, Encode, ErrorKind, FixedPointNumber, TrackKind, Uint,
     Utf8String,
     boxes::{
-        AudioSampleEntryFields, Avc1Box, AvccBox, Brand, DopsBox, ElstBox, ElstEntry, EncaBox,
-        EncvBox, FrmaBox, FtypBox, MfraBox, MoofBox, MoovBox, OpusBox, PsshBox, SaioBox, SaizBox,
-        SampleEncryptionInfo, SampleEntry, SbgpBox, SbgpEntry, SchiBox, SchmBox, SeigEntry,
-        SencBox, SencSample, SgpdBox, SgpdEntry, SidxBox, SinfBox, StppBox, StypBox, Subsample,
-        TencBox, UnknownBox, VisualSampleEntryFields,
+        AudioSampleEntryFields, Avc1Box, AvccBox, BoxRecord, Brand, DopsBox, ElstBox, ElstEntry,
+        EncaBox, EncvBox, FrmaBox, FtabBox, FtypBox, HdlrBox, MediaHeader, MfraBox, MoofBox,
+        MoovBox, NmhdBox, OpusBox, PsshBox, SaioBox, SaizBox, SampleEncryptionInfo, SampleEntry,
+        SbgpBox, SbgpEntry, SchiBox, SchmBox, SeigEntry, SencBox, SencSample, SgpdBox, SgpdEntry,
+        SidxBox, SinfBox, SthdBox, StppBox, StyleRecord, StypBox, Subsample, TencBox, Tx3gBox,
+        UnknownBox, VisualSampleEntryFields, VttCBox, WvttBox,
     },
     demux::Fmp4SegmentDemuxer,
     mux::{
@@ -77,6 +80,9 @@ use shiguredo_mp4::{
 // テストターゲットのルートは tests/ なので、サブモジュールの配置先を明示する
 #[path = "test_mux_fmp4_segment/cmaf_output_constraints.rs"]
 mod cmaf_output_constraints;
+
+#[path = "test_mux_fmp4_segment/subtitle_sample_entries.rs"]
+mod subtitle_sample_entries;
 
 const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = 48_000;
@@ -216,9 +222,14 @@ fn create_avc1_sample_entry_with_pasp(
 
 /// 最小限の `stpp` サンプルエントリーを組み立てる
 fn create_stpp_sample_entry() -> SampleEntry {
+    create_stpp_sample_entry_with_namespace("http://www.w3.org/ns/ttml")
+}
+
+/// 指定した TTML 名前空間の `stpp` サンプルエントリーを組み立てる
+fn create_stpp_sample_entry_with_namespace(namespace: &str) -> SampleEntry {
     SampleEntry::Stpp(StppBox {
         data_reference_index: StppBox::DEFAULT_DATA_REFERENCE_INDEX,
-        namespace: Utf8String::new("http://www.w3.org/ns/ttml").expect("null 文字を含まない"),
+        namespace: Utf8String::new(namespace).expect("null 文字を含まない"),
         schema_location: Utf8String::EMPTY,
         auxiliary_mime_types: Utf8String::EMPTY,
         unknown_boxes: vec![],

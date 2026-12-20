@@ -1,7 +1,7 @@
 # `Fmp4SegmentMuxer::create_media_segment_metadata` でエンコードできないサンプルエントリーを拒否する
 
 - Created: 2026-11-24
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-fmp4-segment-muxer-validate-sample-entry
 - Polished: 2026-12-20
 - Deps-Closed: 0115, 0118, 0131, 0132, 0150, 0152, 0155, 0164, 0174
@@ -62,3 +62,23 @@ CMAF を指定しない場合、または CMAF のサンプルエントリー検
 - 既存の `tests/test_mux_fmp4_segment/cmaf_output_constraints.rs` の `cmaf_video_pasp_values_and_box_size_are_validated` の `pasp` サイズ不一致ケースを、新しいエラー理由に合わせて更新するか削除する。`find_pixel_aspect_ratio` のサイズ不一致検査は到達不能になるため、削除するか、到達しない理由をコメントに書く
 - `skills/shiguredo-mp4/SKILL.md` の `Fmp4SegmentMuxer` の注意点に、新しいサンプルエントリーをエンコードできない場合は `create_media_segment_metadata()` 系が `MuxError::EncodeError` を返すことを追加する
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する
+
+## 解決方法
+
+- `src/mux_fmp4_segment.rs`
+  - `resolve_segment_tracks` で、新しいサンプルエントリーを `sample_entries` に加える前に `sample_entry.encode_to_vec()?` で検査し、失敗したら `MuxError::EncodeError` を返すようにした
+  - 検査は字幕トラックの `MixedSampleEntries` 検査の後、`sample_entries` への追加の前に置いた
+  - 検査は `self.tracks` の複製 `next_tracks` に対して行うため、エラー時に内部状態は変わらない
+  - `create_media_segment_metadata` / `create_media_segment_metadata_with_sidx` の doc に、新しいサンプルエントリーをエンコードできない場合は `MuxError::EncodeError` を返し、内部状態を変更しないことを追記した
+  - `find_pixel_aspect_ratio` の `box_size` のサイズ不一致検査を削除した。投入時のエンコード検査で同じ条件を拒否するため
+- `tests/test_mux_fmp4_segment/sample_entry_validation.rs`（新規）
+  - 7 件のテストを追加した。`UnknownBox` と空の `dfLa` の拒否、既存トラックの途中での拒否、`with_sidx` での拒否、再試行、エラー直後の `EmptyTracks` と `stsd` への非混入、失敗を経験していない muxer とのバイト一致、`with_sidx` の状態不変
+- `tests/test_mux_fmp4_segment/cmaf_output_constraints.rs`
+  - `cmaf_video_pasp_values_and_box_size_are_validated` の `pasp` サイズ不一致ケースの期待理由を `UnknownBox size mismatch` に更新した
+- `tests/test_mux_fmp4_segment.rs`
+  - `//!` の対象一覧に、エンコードできないサンプルエントリーの拒否を追加した
+  - `sample_entry_validation` サブモジュールを追加した
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、既存 2 エントリの Fmp4 側を `Fmp4SegmentMuxer::create_media_segment_metadata` に更新し、`UnknownBox::encode` のエントリの `mfra_bytes` のサブ項目を `create_media_segment_metadata_with_sidx` に置き換えた
+- `skills/shiguredo-mp4/SKILL.md`
+  - `Fmp4SegmentMuxer` の注意点に、新しいサンプルエントリーをエンコードできない場合は `create_media_segment_metadata()` / `create_media_segment_metadata_with_sidx()` が `MuxError::EncodeError` を返し、内部状態を変更しないことを追加した

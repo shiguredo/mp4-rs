@@ -205,6 +205,8 @@ struct TrackEntry {
     timescale: NonZeroU32,
     /// このトラックで観測したサンプルエントリー
     ///
+    /// 追加時に `resolve_segment_tracks` が `encode_to_vec()` で
+    /// エンコードできることを確認する。
     /// 字幕トラックでは、すべてのエントリーが先頭エントリーと同じ
     /// ハンドラー種別とメディアヘッダーの組を持つ。組が異なるエントリーは
     /// `resolve_segment_tracks` が追加前に拒否する。
@@ -590,6 +592,9 @@ impl Fmp4SegmentMuxer {
     /// メディアヘッダーが異なるサンプルエントリーを渡した場合は
     /// [`MuxError::MixedSampleEntries`] を返し、内部状態を変更しない。
     ///
+    /// 新しいサンプルエントリーをエンコードできない場合は
+    /// [`MuxError::EncodeError`] を返し、内部状態を変更しない。
+    ///
     /// 返り値に含まれるのは `styp`（指定時のみ）と `moof` と `mdat` ヘッダーのみであり、
     /// `mdat` payload そのものは含まれない。
     /// 呼び出し側は、返り値の直後に `samples` が参照する payload 群を
@@ -694,6 +699,9 @@ impl Fmp4SegmentMuxer {
     /// 字幕トラックで、既存の先頭サンプルエントリーとハンドラー種別ないし
     /// メディアヘッダーが異なるサンプルエントリーを渡した場合は
     /// [`MuxError::MixedSampleEntries`] を返し、内部状態を変更しない。
+    ///
+    /// 新しいサンプルエントリーをエンコードできない場合は
+    /// [`MuxError::EncodeError`] を返し、内部状態を変更しない。
     pub fn create_media_segment_metadata_with_sidx(
         &mut self,
         samples: &[Sample],
@@ -2150,6 +2158,11 @@ fn resolve_segment_tracks(
                         {
                             return Err(MuxError::MixedSampleEntries { track_kind });
                         }
+                        // サンプルエントリーを投入時点でエンコードできるか確かめる。
+                        // init_segment_bytes / mfra_bytes までエラーが遅れると、利用側は
+                        // メディアセグメントを出力した後に失敗を知ることになり、
+                        // 取り込んだサンプルエントリーを取り除く手段もない
+                        sample_entry.encode_to_vec()?;
                         track.sample_entries.push(sample_entry.clone());
                         track.sample_entries.len() - 1
                     }
@@ -2459,7 +2472,9 @@ fn video_sample_entry_fields(
 /// `pasp` は ISO/IEC 14496-12 の PixelAspectRatioBox であり、
 /// `hSpacing` / `vSpacing` の 2 つの 32 ビット値を持つ。
 /// 形式が壊れている場合や、1 つのサンプルエントリーに複数の `pasp` がある場合は
-/// エラーにする。
+/// エラーにする。`BoxSize::VARIABLE_SIZE` 以外の `box_size` が
+/// ヘッダーと payload の長さに一致していることは、サンプルエントリーの
+/// エンコード時に `UnknownBox::encode` が確認済みである。
 /// なお、ここでの制約は ISO/IEC 14496-12:2022 に基づくものであり、
 /// 将来の改訂で変わる可能性がある。
 fn find_pixel_aspect_ratio(unknown_boxes: &[UnknownBox]) -> Result<Option<(u32, u32)>, MuxError> {
@@ -2468,26 +2483,13 @@ fn find_pixel_aspect_ratio(unknown_boxes: &[UnknownBox]) -> Result<Option<(u32, 
         if unknown_box.box_type != BoxType::Normal(*b"pasp") {
             continue;
         }
-        // `UnknownBox::encode` と同じ基準で、`box_size` がヘッダーと payload の
-        // 長さに一致していることを確認する。`pasp` はサンプルエントリーの子ボックス
-        // なので、ファイル末尾までの可変長サイズ (size=0) は使えない。
+        // `pasp` はサンプルエントリーの子ボックスなので、ファイル末尾までの可変長サイズ (size=0) は使えない。
+        // `BoxSize::VARIABLE_SIZE` 以外の `box_size` がヘッダーと payload の長さに一致していることは、
+        // サンプルエントリーのエンコード時に `UnknownBox::encode` が確認する
         if unknown_box.box_size == BoxSize::VARIABLE_SIZE {
             return Err(MuxError::EncodeError(Error::invalid_input(
                 "pasp box must not use a variable box_size",
             )));
-        }
-        let header = BoxHeader::new(unknown_box.box_type, unknown_box.box_size);
-        let header_size = header.external_size() as u64;
-        let actual_size = u64::try_from(unknown_box.payload.len())
-            .ok()
-            .and_then(|payload_len| payload_len.checked_add(header_size));
-        if actual_size != Some(unknown_box.box_size.get()) {
-            return Err(MuxError::EncodeError(Error::invalid_input(format!(
-                "pasp box size mismatch: box_size={:?}, header_size={}, payload_len={}",
-                unknown_box.box_size,
-                header_size,
-                unknown_box.payload.len()
-            ))));
         }
         if unknown_box.payload.len() != 8 {
             return Err(MuxError::EncodeError(Error::invalid_input(format!(

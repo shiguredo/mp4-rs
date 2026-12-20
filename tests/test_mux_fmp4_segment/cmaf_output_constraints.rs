@@ -909,7 +909,8 @@ fn cmaf_video_pasp_values_and_box_size_are_validated() {
         assert_cmaf_encode_error(result, "pasp box hSpacing and vSpacing must be non-zero");
     }
 
-    // payload は 8 バイトだが box_size がヘッダーと payload の長さに合わない
+    // payload は 8 バイトだが box_size がヘッダーと payload の長さに合わない。
+    // サンプルエントリーのエンコード時に UnknownBox::encode が拒否する
     let mut sample_entry = create_avc1_sample_entry_with_pasp(320, 240, 4, 3);
     if let SampleEntry::Avc1(avc1_box) = &mut sample_entry {
         let pasp = avc1_box
@@ -928,7 +929,7 @@ fn cmaf_video_pasp_values_and_box_size_are_validated() {
         0,
         16,
     )]);
-    assert_cmaf_encode_error(result, "pasp box size mismatch");
+    assert_cmaf_encode_error(result, "UnknownBox size mismatch");
 
     // 可変長サイズ (size=0) はサンプルエントリーの子ボックスでは使えない
     let mut sample_entry = create_avc1_sample_entry_with_pasp(320, 240, 4, 3);

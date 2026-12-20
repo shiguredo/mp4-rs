@@ -123,8 +123,8 @@
     - `payload` を変更した `UnknownBox` を encode する場合は、`BoxSize::with_payload_size` などで `box_size` も設定し直す必要がある
     - decode した `UnknownBox` の `box_size` は、常に `BoxSize::VARIABLE_SIZE` か、ヘッダーのバイト数と `payload` の長さの合計に一致するため、そのまま encode し直す場合の出力は変わらない
     - `unknown_boxes` を持つボックスと `SampleEntry::Unknown` / `RootBox::Unknown`、およびそれらを含むボックスと `Mp4File` の encode にも同じ変更が及ぶ。ただし、その `UnknownBox` より前の部分を書き込めない長さのバッファでは、サイズを検査する前に `ErrorKind::InsufficientBuffer` を返す
-  - `Mp4FileMuxer::append_sample` / `Fmp4SegmentMuxer::init_segment_bytes` は、`UnknownBox::encode` が拒否する `UnknownBox` を含むサンプルエントリーを渡された場合に `MuxError::EncodeError` を返す。これまでは、`Mp4FileMuxer::finalize` が宣言サイズがヘッダーとペイロードの長さの合計と食い違うボックスを含む出力を返していた
-    - `Fmp4SegmentMuxer::mfra_bytes` も内部で初期化セグメントを構築するため、同じ場合に `MuxError::EncodeError` を返す
+  - `Mp4FileMuxer::append_sample` / `Fmp4SegmentMuxer::create_media_segment_metadata` は、`UnknownBox::encode` が拒否する `UnknownBox` を含むサンプルエントリーを渡された場合に `MuxError::EncodeError` を返す。これまでは、`Mp4FileMuxer::finalize` が宣言サイズがヘッダーとペイロードの長さの合計と食い違うボックスを含む出力を返し、`Fmp4SegmentMuxer` では `init_segment_bytes` / `mfra_bytes` までエラーが遅れていた
+    - `Fmp4SegmentMuxer::create_media_segment_metadata_with_sidx` も同じ場合に `MuxError::EncodeError` を返す
   - `FreeBox` / `MdatBox` の encode と、muxer が書き出す `mdat` / `free` のヘッダーは変わらない
   - wasm の `unknownBoxes` は `data` の長さから `box_size` を決めるため、挙動は変わらない
   - @voluntas
@@ -272,7 +272,8 @@
   - いずれの場合も、バッファの長さにかかわらず `ErrorKind::InvalidInput` を返す。これまでは、この 3 条件を検査せず、ほかの理由でエラーにならない場合はそのまま書き出していた
   - 空の場合と先頭が STREAMINFO でない場合の出力は `DflaBox::decode` が `ErrorKind::InvalidData` で拒否する。最終ブロックフラグが末尾以外に立った列の出力も decode が拒否する。どのブロックにもフラグが立っていない列は decode が受理するが、仕様に反する
   - `FlacBox` / `SampleEntry::Flac` と、それらを含むボックスの encode にも同じ変更が及ぶ。ただし、`dfLa` より前の部分を書き込めない長さのバッファでは、`metadata_blocks` を検査する前に `ErrorKind::InsufficientBuffer` を返す
-  - `Mp4FileMuxer::append_sample` / `Fmp4SegmentMuxer::init_segment_bytes` は、空の `dfLa`、先頭が STREAMINFO でない `dfLa`、最終ブロックフラグが末尾のブロックだけに立っていない `dfLa` を持つサンプルエントリーを渡された場合に `MuxError::EncodeError` を返す。これまでは、`Mp4FileMuxer::finalize` は、空・先頭が STREAMINFO でない場合とフラグが末尾以外に立った場合は decode で読めない出力を返し、どのブロックにもフラグが立っていない場合は decode できる出力を返していた
+  - `Mp4FileMuxer::append_sample` / `Fmp4SegmentMuxer::create_media_segment_metadata` は、空の `dfLa`、先頭が STREAMINFO でない `dfLa`、最終ブロックフラグが末尾のブロックだけに立っていない `dfLa` を持つサンプルエントリーを渡された場合に `MuxError::EncodeError` を返す。これまでは、`Mp4FileMuxer::finalize` は、空・先頭が STREAMINFO でない場合とフラグが末尾以外に立った場合は decode で読めない出力を返し、どのブロックにもフラグが立っていない場合は decode できる出力を返していた。`Fmp4SegmentMuxer` では `init_segment_bytes` / `mfra_bytes` までエラーが遅れていた
+    - `Fmp4SegmentMuxer::create_media_segment_metadata_with_sidx` も同じ場合に `MuxError::EncodeError` を返す
   - wasm のマルチプレクサーは、JSON の `metadataBlocks` を受け取る時点で同じ条件を検査し、`metadataBlocks` がない場合は STREAMINFO 1 個の列を組み立てるため、挙動は変わらない
   - @voluntas
 - [FIX] `Mp4FileDemuxer::prev_sample` で、同じ時刻のサンプルが複数のトラックにあるときに、`next_sample` で進んだ順序の逆順にならないことがあったのを修正する
@@ -427,6 +428,12 @@
   - AV1 spec の color_config では、monochrome の場合は `chroma_sample_position` に 0 を代入し、monochrome でない場合は 4:2:0 のときだけ値を読む。Binding は、color_config の条件で定義されない場合の `chroma_sample_position` を 0 とする
   - `parse_sequence_header` はこの条件で 0 を返すため、挙動が変わるのは `config_obus` に Sequence Header OBU がない場合だけである
   - `build_av01_box` の doc と `Av1SequenceHeader::chroma_sample_position` の doc に、この検査を追記する
+  - @voluntas
+- [FIX] `Fmp4SegmentMuxer::create_media_segment_metadata` / `create_media_segment_metadata_with_sidx` が、エンコードできないサンプルエントリーを投入時に `MuxError::EncodeError` で拒否するようになる
+  - これまでは、`Fmp4SegmentMuxer::create_media_segment_metadata` はエンコードできないサンプルエントリーを受け付け、`Fmp4SegmentMuxer::init_segment_bytes` / `mfra_bytes` までエラーが遅れていた
+  - `UnknownBox` や `DflaBox` の検査に限らず、サンプルエントリー全体をエンコードして検査するため、サンプルエントリーのエンコードに由来するエラーは `create_media_segment_metadata()` 系で返る
+  - エラー時は muxer の内部状態を変更しない
+  - 既知のサンプルエントリーと同じものや `sample_entry` を省略したサンプルは、取り込み時に検査済みなので改めて検査しない
   - @voluntas
 
 ### misc

@@ -1,7 +1,7 @@
 # `Mp4FileDemuxer` のエラー状態が、一度エラーを返すと解除される
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-mp4-file-demuxer-error-state
 - Polished: 2026-12-20
 
@@ -65,3 +65,18 @@ doc:
 - `src/demux_mp4_file.rs` の単体テストで、エラー状態の `handle_input` のあとも `phase` が `Phase::ReadFtypBoxHeader` のままである
 - `CHANGES.md` の develop に `[FIX]` エントリがある
 - 既存の PBT（`prop_demux` の `handle_input_validation_tests` を含む）と wasm テストが変更なしで成功する
+
+## 解決方法
+
+- `src/demux_mp4_file.rs`
+  - `ensure_initialized` を `&self` にし、`handle_input_error` を `take` せず clone して返すようにした。これにより `tracks`・`next_sample`・`prev_sample`・`seek` がエラー状態のあいだ呼び出しごとに同じエラーを返す
+  - `handle_input` は先頭で `handle_input_error.is_some()` なら return し、要求範囲の検査も `handle_input_inner` も呼ばないようにした。フェーズを進めず、入力を捨て、保存済みエラーを新しいエラーで上書きしない
+  - `last_error` の doc をエラーが保持される内容に更新し、`required_input` の doc にエラー状態では初期化前でも `None` を返すことを追記した
+  - `handle_input` の doc のエラー状態の段落を書き直し、`required_input` は常に `None`、`tracks`・`next_sample`・`prev_sample`・`seek` は同じエラーを返し、`handle_input` は入力を処理せず保存済みエラーも上書きしないことを記載した。rustdoc リンクも正しい形式にした
+  - `#[cfg(test)] mod tests` に、エラー状態で全体の `handle_input` を呼んでも private な `phase` が `Phase::ReadFtypBoxHeader` のままであることを確認する単体テストを追加した
+- `tests/test_demux_mp4_file.rs`
+  - `error_state_persists_across_calls`: 要求を満たさない入力のあと `required_input` が `None` で、`tracks` を 2 回呼んでも同じエラーになり、`last_error` が最初のエラーを保持し、`next_sample`・`prev_sample`・`seek` も同じエラーを返すことを確認するテストを追加した
+  - `error_state_ignores_handle_input`: エラー状態でファイル全体の入力を渡しても `last_error` とその後の `tracks` 2 回が最初のエラーのままであることを確認するテストを追加した
+  - `error_state_does_not_overwrite_error_with_handle_input`: エラー状態で範囲を満たす `ftyp` 以外のボックスヘッダー入力（32 バイト）を渡しても `last_error` と `tracks` が最初のエラーのままであることを確認するテストを追加した
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、エラー状態のあいだ `required_input` は `None`、`tracks`・`next_sample`・`prev_sample`・`seek` は同じエラーを返し、`handle_input` は入力を処理しないことを記載した

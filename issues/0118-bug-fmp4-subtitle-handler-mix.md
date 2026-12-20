@@ -1,7 +1,7 @@
 # `Fmp4SegmentMuxer` がハンドラー種別とメディアヘッダーの組が違う字幕サンプルエントリーを同じトラックに入れる
 
 - Created: 2026-09-29
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-fmp4-subtitle-handler-mix
 - Polished: 2026-12-20
 
@@ -62,3 +62,22 @@
 - CMAF 指定時も同じ `MixedSampleEntries` になる
 - `MuxError::MixedSampleEntries` の doc、`create_media_segment_metadata` と `create_media_segment_metadata_with_sidx` の doc、`resolve_segment_tracks`・`TrackEntry::sample_entries`・`subtitle_trak_attributes` のコメントが新しい契約と不変条件を記載している。`docs/subtitle.md` はこの issue では変更しない
 - `CHANGES.md` の develop に `[FIX]` エントリがある
+
+## 解決方法
+
+- `src/mux_fmp4_segment.rs`
+  - `resolve_segment_tracks` で、字幕トラックに既知でないサンプルエントリーを `track.sample_entries` に追加する前に、既存の先頭サンプルエントリーと `subtitle_trak_attributes` の組を比較し、異なる場合は `MuxError::MixedSampleEntries` を返して追加しないようにした
+  - `sample_entries` が空の初回追加と、既知のサンプルエントリーは従来どおり処理する
+  - 検査は `build_media_segment_bytes` の `next_tracks` 上で行うため、エラー時に `self` の状態が変更されず、`create_media_segment_metadata` と `create_media_segment_metadata_with_sidx` の両方で同じ挙動になる
+  - `TrackEntry::sample_entries` の不変条件、`resolve_segment_tracks` の検査理由、`subtitle_trak_attributes` の呼び出し側のコメント、`create_media_segment_metadata` と `create_media_segment_metadata_with_sidx` の doc を更新した
+- `src/mux_mp4_file.rs`
+  - `MuxError::MixedSampleEntries` の doc に、`Fmp4SegmentMuxer` が別セグメントで字幕の組が異なるサンプルエントリーを追加しようとした場合にも返すことを追記した
+- `tests/test_mux_fmp4_segment.rs` と `tests/test_mux_fmp4_segment/subtitle_sample_entries.rs`
+  - `stpp` → `wvtt`、`stpp` → `tx3g`、`wvtt` → `tx3g`、`tx3g` → `wvtt` の別セグメント追加が `MixedSampleEntries(Subtitle)` になることを確認するテストを追加した
+  - エラー前後の `init_segment_bytes()` / `mfra_bytes()` の一致、同じ入力の再試行、エラー後の有効なセグメント・init セグメント・mfra が失敗を経験していない muxer と一致することを確認するテストを追加した
+  - `create_media_segment_metadata_with_sidx` でも同じエラーになり、エラー後の有効なセグメントと init セグメント・mfra が control と一致することを確認した
+  - 別セグメントで同じ組の異なる `stpp` サンプルエントリーを渡すと成功し、`stsd` に 2 件並び `hdlr` が `subt`、メディアヘッダーが `sthd` であることを確認した
+  - 同じ組の異なる `stpp` サンプルエントリーを同一セグメントに並べると `MixedSampleEntries` になること、別セグメントで `stpp` のあとの未知の字幕サンプルエントリーは成功し、未知のあとに `wvtt` または `tx3g` を渡すと `MixedSampleEntries` になることを確認した
+  - CMAF 指定時も同じ `MixedSampleEntries` になることを確認した
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、別セグメントで字幕の組が異なるサンプルエントリーを追加しようとすると `MuxError::MixedSampleEntries` を返し、`stsd` とトラック属性が食い違う init セグメントを生成しないことを記載した

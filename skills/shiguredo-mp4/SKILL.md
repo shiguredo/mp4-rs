@@ -341,6 +341,7 @@ faststart 形式になる (`FinalizedBoxes::is_faststart_enabled()` で判定)�
 - 同一セグメント内の同一トラックのサンプルは `data_offset` 昇順で連続配置する必要がある (1 track = 1 traf = 1 trun 前提)
 - `composition_time_offset` は `trun` に書くため `i32::MIN..=i32::MAX` の範囲に限られる。負値と `> i32::MAX` の値の混在はエラー
 - 映像トラックの全サンプルが `keyframe = false` でも `NoSyncSamples` にはならない (`trun` の `SampleFlags`、`sidx` の SAP 判定、`mfra` の `tfra` エントリー選択、CMAF の空 `stss` を書くかの判定に使われる)
+- 新しいサンプルエントリーをエンコードできない場合は、`create_media_segment_metadata()` / `create_media_segment_metadata_with_sidx()` が `MuxError::EncodeError` を返し、内部状態を変更しない
 - `mfra_bytes()` は、実際にファイル先頭に配置する init segment を確定させた後で呼ぶこと (tfra の `moof_offset` は init segment のサイズ基準で計算される)
 
 ```rust

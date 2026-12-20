@@ -263,27 +263,13 @@ impl DecoderSpecificInfo {
 
 impl Decode for DecoderSpecificInfo {
     fn decode(buf: &[u8]) -> Result<(Self, usize)> {
-        // `DecoderSpecificInfo` は、ほかのディスクリプターと異なり、入力が宣言されたペイロードの終端に達しない場合に
-        // `ErrorKind::InsufficientBuffer` ではなく `ErrorKind::InvalidData` を返す。
-        // この挙動を変えないため、`decode_descriptor_payload` は使わない
-        let (tag, size, mut offset) = decode_tag_and_size(buf)?;
-
-        if tag != Self::TAG {
-            return Err(Error::invalid_data(format!(
-                "Unexpected descriptor tag: expected={}, actual={tag}",
-                Self::TAG
-            )));
-        }
-
-        if size > buf[offset..].len() {
-            return Err(Error::invalid_data(
-                "DecoderSpecificInfo payload exceeds buffer boundary",
-            ));
-        }
-        let payload = buf[offset..][..size].to_vec();
-        offset += size;
-
-        Ok((Self { payload }, offset))
+        let (payload, consumed) = decode_descriptor_payload(buf, Self::TAG)?;
+        Ok((
+            Self {
+                payload: payload.to_vec(),
+            },
+            consumed,
+        ))
     }
 }
 
@@ -503,33 +489,8 @@ mod tests {
         }
     }
 
-    /// 宣言サイズが `usize::MAX` の DecoderSpecificInfo でも、境界検査がオーバーフローせずに `InvalidData` を返すこと
-    ///
-    /// 境界検査が加算（`offset + size`）の形に戻った場合のオーバーフローは、このテストで検出する。
-    /// サイズ欄を `usize` の幅に依存せずに作るため、private の `encode_tag_and_size` を使う
-    #[test]
-    fn decoder_specific_info_payload_exceeds_boundary_with_usize_max_size() {
-        let mut buf = [0; 32];
-        let header_size = encode_tag_and_size(&mut buf, DecoderSpecificInfo::TAG, usize::MAX)
-            .expect("32 バイトのバッファは usize::MAX のサイズ欄を必ず収められる");
-
-        // ペイロードは 2 バイトしかないため、宣言サイズを満たせない
-        let mut input = buf[..header_size].to_vec();
-        input.extend_from_slice(&[0x11, 0x90]);
-
-        let err = DecoderSpecificInfo::decode(&input)
-            .expect_err("宣言サイズが入力の残りより大きい DecoderSpecificInfo はエラーになる");
-        assert_eq!(err.kind, ErrorKind::InvalidData);
-        assert!(
-            err.reason
-                .contains("DecoderSpecificInfo payload exceeds buffer boundary"),
-            "理由文字列が期待と違う: {}",
-            err.reason
-        );
-    }
-
-    /// 宣言サイズが `usize::MAX` の EsDescriptor / DecoderConfigDescriptor / SlConfigDescriptor が、
-    /// パニックせずに `InsufficientBuffer` を返すこと
+    /// 宣言サイズが `usize::MAX` の DecoderSpecificInfo / EsDescriptor /
+    /// DecoderConfigDescriptor / SlConfigDescriptor が、パニックせずに `InsufficientBuffer` を返すこと
     ///
     /// ヘッダー長と宣言サイズの和は `usize` に収まらないが、入力が宣言されたペイロードの終端に
     /// 達していないことに変わりはない。サイズ欄を `usize` の幅に依存せずに作るため、
@@ -538,7 +499,10 @@ mod tests {
     fn descriptor_payload_end_overflow_is_insufficient_buffer() {
         // タグと、そのタグを持つディスクリプターのデコード関数の組
         type DecodeFn = fn(&[u8]) -> Result<()>;
-        let cases: [(u8, DecodeFn); 3] = [
+        let cases: [(u8, DecodeFn); 4] = [
+            (DecoderSpecificInfo::TAG, |b| {
+                DecoderSpecificInfo::decode(b).map(|_| ())
+            }),
             (EsDescriptor::TAG, |b| EsDescriptor::decode(b).map(|_| ())),
             (DecoderConfigDescriptor::TAG, |b| {
                 DecoderConfigDescriptor::decode(b).map(|_| ())
@@ -564,7 +528,7 @@ mod tests {
 
     /// fuzzing で見つかった入力で、パニックせずに `InvalidData` を返すこと
     ///
-    /// DecoderSpecificInfo の境界検査の加算がオーバーフローしてパニックした入力である。
+    /// かつての `DecoderSpecificInfo` の `offset + size` による境界検査がオーバーフローしてパニックした入力である。
     /// DecoderConfigDescriptor の宣言サイズ（10 バイト）が固定フィールドの長さ（13 バイト）より短いため、
     /// DecoderSpecificInfo に達する前に `InvalidData` になる
     #[test]

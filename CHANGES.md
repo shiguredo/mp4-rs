@@ -408,6 +408,11 @@
   - 件数だけの `trun` でサイズ 0 のサンプルを宣言した場合や、複数の `trun` が同じ範囲を指す場合に、入力のバイト数に見合わないサンプルを展開していた
   - 上限を超える場合は `ErrorKind::InvalidData` の `DemuxError::DecodeError` を返し、内部状態を変更しない
   - @voluntas
+- [FIX] `DecoderSpecificInfo::decode` で、入力が宣言されたペイロードの終端に達しない場合に `ErrorKind::InsufficientBuffer` を返すようにする
+  - ほかのディスクリプターと同じく、入力不足のエラー種別にそろえる
+  - 単体の `DecoderSpecificInfo::decode` では、ペイロード不足のエラーの理由がなくなり、ペイロード不足とタグ不一致でエラーの位置が変わる
+  - `DecoderConfigDescriptor` の子の `DecoderSpecificInfo` が親の宣言されたペイロードを超える場合は、引き続き `ErrorKind::InvalidData` を返し、エラーの理由と位置が変わる
+  - @voluntas
 
 ### misc
 

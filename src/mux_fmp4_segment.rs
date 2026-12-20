@@ -1350,6 +1350,7 @@ impl Fmp4SegmentMuxer {
         // ここで入れる値は出力に使われない
         let mfra_box = MfraBox {
             tfra_boxes,
+            unknown_boxes: Vec::new(),
             mfro_box: MfroBox { size: 0 },
         };
         Ok(mfra_box.encode_to_vec()?)

@@ -123,7 +123,7 @@
     - `payload` を変更した `UnknownBox` を encode する場合は、`BoxSize::with_payload_size` などで `box_size` も設定し直す必要がある
     - decode した `UnknownBox` の `box_size` は、常に `BoxSize::VARIABLE_SIZE` か、ヘッダーのバイト数と `payload` の長さの合計に一致するため、そのまま encode し直す場合の出力は変わらない
     - `unknown_boxes` を持つボックスと `SampleEntry::Unknown` / `RootBox::Unknown`、およびそれらを含むボックスと `Mp4File` の encode にも同じ変更が及ぶ。ただし、その `UnknownBox` より前の部分を書き込めない長さのバッファでは、サイズを検査する前に `ErrorKind::InsufficientBuffer` を返す
-  - `Mp4FileMuxer::finalize` / `Fmp4SegmentMuxer::init_segment_bytes` は、`UnknownBox::encode` が拒否する `UnknownBox` を含むサンプルエントリーを渡されていた場合に `MuxError::EncodeError` を返す。これまでは、宣言サイズがヘッダーとペイロードの長さの合計と食い違うボックスを含む出力を返していた
+  - `Mp4FileMuxer::append_sample` / `Fmp4SegmentMuxer::init_segment_bytes` は、`UnknownBox::encode` が拒否する `UnknownBox` を含むサンプルエントリーを渡された場合に `MuxError::EncodeError` を返す。これまでは、`Mp4FileMuxer::finalize` が宣言サイズがヘッダーとペイロードの長さの合計と食い違うボックスを含む出力を返していた
     - `Fmp4SegmentMuxer::mfra_bytes` も内部で初期化セグメントを構築するため、同じ場合に `MuxError::EncodeError` を返す
   - `FreeBox` / `MdatBox` の encode と、muxer が書き出す `mdat` / `free` のヘッダーは変わらない
   - wasm の `unknownBoxes` は `data` の長さから `box_size` を決めるため、挙動は変わらない
@@ -272,7 +272,7 @@
   - いずれの場合も、バッファの長さにかかわらず `ErrorKind::InvalidInput` を返す。これまでは、この 3 条件を検査せず、ほかの理由でエラーにならない場合はそのまま書き出していた
   - 空の場合と先頭が STREAMINFO でない場合の出力は `DflaBox::decode` が `ErrorKind::InvalidData` で拒否する。最終ブロックフラグが末尾以外に立った列の出力も decode が拒否する。どのブロックにもフラグが立っていない列は decode が受理するが、仕様に反する
   - `FlacBox` / `SampleEntry::Flac` と、それらを含むボックスの encode にも同じ変更が及ぶ。ただし、`dfLa` より前の部分を書き込めない長さのバッファでは、`metadata_blocks` を検査する前に `ErrorKind::InsufficientBuffer` を返す
-  - `Mp4FileMuxer::finalize` / `Fmp4SegmentMuxer::init_segment_bytes` は、空の `dfLa`、先頭が STREAMINFO でない `dfLa`、最終ブロックフラグが末尾のブロックだけに立っていない `dfLa` を持つサンプルエントリーを渡されていた場合に `MuxError::EncodeError` を返す。これまでは、空・先頭が STREAMINFO でない場合とフラグが末尾以外に立った場合は decode で読めない出力を返し、どのブロックにもフラグが立っていない場合は decode できる出力を返していた
+  - `Mp4FileMuxer::append_sample` / `Fmp4SegmentMuxer::init_segment_bytes` は、空の `dfLa`、先頭が STREAMINFO でない `dfLa`、最終ブロックフラグが末尾のブロックだけに立っていない `dfLa` を持つサンプルエントリーを渡された場合に `MuxError::EncodeError` を返す。これまでは、`Mp4FileMuxer::finalize` は、空・先頭が STREAMINFO でない場合とフラグが末尾以外に立った場合は decode で読めない出力を返し、どのブロックにもフラグが立っていない場合は decode できる出力を返していた
   - wasm のマルチプレクサーは、JSON の `metadataBlocks` を受け取る時点で同じ条件を検査し、`metadataBlocks` がない場合は STREAMINFO 1 個の列を組み立てるため、挙動は変わらない
   - @voluntas
 - [FIX] `Mp4FileDemuxer::prev_sample` で、同じ時刻のサンプルが複数のトラックにあるときに、`next_sample` で進んだ順序の逆順にならないことがあったのを修正する
@@ -417,6 +417,11 @@
 - [FIX] `BoxHeader::encode` が `BoxType::Normal(*b"uuid")` を `ErrorKind::InvalidInput` で拒否するようになる
   - `uuid` の種別は `BoxType::Uuid` で表し、usertype のない `uuid` ヘッダーを書き出さないようにする
   - `UnknownBox` などヘッダーを書くボックスの encode も、同じ検査で `ErrorKind::InvalidInput` を返す
+  - @voluntas
+- [FIX] `Mp4FileMuxer::append_sample` が、エンコードできないサンプルエントリーを投入時に `MuxError::EncodeError` で拒否するようになる
+  - これまでは、`Mp4FileMuxer::append_sample` はエンコードできないサンプルエントリーを受け付け、`Mp4FileMuxer::finalize` が不正な出力を返すか、サンプルエントリーのエンコードに由来するエラーを返していた
+  - `UnknownBox` や `DflaBox` の検査に限らず、`append_sample` がサンプルエントリー全体をエンコードして検査するため、サンプルエントリーのエンコードに由来するエラーは `append_sample` で返る
+  - `sample_entry` を省略したサンプルは、同じトラックの直前のチャンクのエントリーを引き継ぐため、改めて検査しない
   - @voluntas
 
 ### misc

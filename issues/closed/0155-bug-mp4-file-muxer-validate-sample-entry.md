@@ -1,7 +1,7 @@
 # `Mp4FileMuxer::append_sample` でエンコードできないサンプルエントリーを拒否する
 
 - Created: 2026-11-24
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-mp4-file-muxer-validate-sample-entry
 - Polished: 2026-12-20
 - Deps-Closed: 0131, 0132, 0150, 0152
@@ -45,7 +45,7 @@
 
 - `append_sample` で、新しいチャンクのために `sample.sample_entry` が `Some` の場合は、そのサンプルエントリーを `encode_to_vec()` でエンコードし、失敗したら `MuxError::EncodeError` を返す。理由には、エンコードが返したエラー（これまで `finalize` が返していたもの）をそのまま使う
 - 検査は、既存の `MixedSampleEntries` の検査と `Overflow` の検査の後、`ensure_track_entry` の直前（`next_position` の計算の後）に置く。`append_sample` 内のコメントにあるとおり、`ensure_track_entry` より後に失敗経路を足すと、`TrackEntry` を追加した後でエラーを返せてしまう。そうなると、`append_sample` の doc にある「エラーを返した場合も内部状態は変わらない」という契約が壊れる
-- `sample_entry` を省略したサンプルは、直前のチャンクのエントリーを引き継ぐ。引き継ぐエントリーは追加時に検査済みなので、改めて検査しない
+- `sample_entry` を省略したサンプルは、同じトラックの直前のチャンクのエントリーを引き継ぐ。引き継ぐエントリーは追加時に検査済みなので、改めて検査しない
 - `append_sample` の doc に、このエラー条件を書く
 - `finalize` のエンコードとエラーは変えない
 - `CHANGES.md` の `## develop` に、`Mp4FileMuxer::append_sample` がエンコードできないサンプルエントリーを投入時に `MuxError::EncodeError` で拒否するようになる旨の `[FIX]` エントリを追加する。`UnknownBox` や `DflaBox` の検査に限らず、`append_sample` がサンプルエントリー全体をエンコードして検査するため、これまで `finalize` で返っていたエンコードエラーが `append_sample` に前倒しされることを書く。あわせて既存の `UnknownBox::encode` と `DflaBox::encode` のエントリの `Mp4FileMuxer::finalize` の部分を、`Mp4FileMuxer::append_sample` が拒否する旨に更新する。ただし「これまでは」節は以前の `Mp4FileMuxer::finalize` / `Fmp4SegmentMuxer::init_segment_bytes` の挙動を指すため、`Mp4FileMuxer::finalize` のままにするか、「これまでは `Mp4FileMuxer::finalize` / `Fmp4SegmentMuxer::init_segment_bytes` が...」に直す。`Fmp4SegmentMuxer` の記述は、Fmp4 側を扱う 0160 で更新するまで残す
@@ -62,3 +62,17 @@
 - `Mp4FileMuxer::append_sample` の doc に、サンプルエントリーをエンコードできない場合は `MuxError::EncodeError` を返し、内部状態は変わらないことを書く
 - `CHANGES.md` の `## develop` に `[FIX]` を追加し、`Mp4FileMuxer::append_sample` がエンコードできないサンプルエントリーを投入時に拒否するようになることを書く。あわせて既存の 2 エントリの `Mp4FileMuxer::finalize` の部分を `Mp4FileMuxer::append_sample` に更新し、「これまでは」節の主語が以前の挙動を指すように直す
 - `cargo test --workspace` が成功する
+
+## 解決方法
+
+- `src/mux_mp4_file.rs`
+  - `Mp4FileMuxer::append_sample` で、新しいチャンクで `sample.sample_entry` が `Some` の場合は、そのサンプルエントリーを `encode_to_vec()` でエンコードし、失敗したら `MuxError::EncodeError` を返すようにした
+  - 検査は既存の `MixedSampleEntries` の検査と `Overflow` の検査の後、`ensure_track_entry` の直前に置き、エラー時に内部状態が変わらないようにした
+  - `append_sample` の doc に、サンプルエントリーをエンコードできない場合は `MuxError::EncodeError` を返すことを追加した
+- `tests/test_mux_mp4_file.rs`
+  - `mux_error_tests` に 4 件のテストを追加した。最初のサンプルで `UnknownBox` と空の `dfLa` の両方を拒否して理由の文字列まで照合すること、同じトラックの途中で新しいエンコードできないサンプルエントリーを拒否すること、拒否後に同じ `data_offset` で再投入して `finalize` が成功し `moov` に拒否したエントリーが含まれないこと、拒否後に異なる `timescale` を受け付けて `TrackEntry` が追加されていないことを確かめる
+  - テスト用の `audio_sample` ヘルパーを追加した
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、既存の `UnknownBox::encode` と `DflaBox::encode` の 2 エントリの `Mp4FileMuxer::finalize` の部分を `Mp4FileMuxer::append_sample` に更新し、「これまでは」節の主語を修正した
+- `skills/shiguredo-mp4/SKILL.md`
+  - `Mp4FileMuxer` の注意点に、新しいチャンクで `sample_entry` を指定した場合にエンコードできないと `append_sample()` が `MuxError::EncodeError` を返すことを追加した

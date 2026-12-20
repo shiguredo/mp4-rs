@@ -5,10 +5,10 @@
 use std::num::NonZeroU32;
 
 use shiguredo_mp4::{
-    ErrorKind, FixedPointNumber, FullBox, TrackKind, Uint,
+    BoxSize, BoxType, ErrorKind, FixedPointNumber, FullBox, TrackKind, Uint,
     boxes::{
-        AudioSampleEntryFields, Avc1Box, AvccBox, DopsBox, ElstBox, ElstEntry, OpusBox,
-        SampleEncryptionInfo, SampleEntry, VisualSampleEntryFields,
+        AudioSampleEntryFields, Avc1Box, AvccBox, DflaBox, DopsBox, ElstBox, ElstEntry, FlacBox,
+        OpusBox, SampleEncryptionInfo, SampleEntry, UnknownBox, VisualSampleEntryFields,
     },
     demux::{Input, Mp4FileDemuxer},
     mux::{
@@ -41,6 +41,36 @@ fn create_avc1_sample_entry(width: u16, height: u16) -> SampleEntry {
             bit_depth_luma_minus8: None,
             bit_depth_chroma_minus8: None,
             sps_ext_list: vec![],
+        },
+        unknown_boxes: vec![],
+    })
+}
+
+/// テスト用のエンコードできない UnknownBox サンプルエントリーを作成
+///
+/// 宣言サイズがヘッダーとペイロードの長さの合計（8 + 4 = 12）と食い違うため、
+/// `UnknownBox::encode` が `ErrorKind::InvalidInput` を返す
+fn create_unencodable_unknown_sample_entry() -> SampleEntry {
+    SampleEntry::Unknown(UnknownBox {
+        box_type: BoxType::Normal(*b"zzzz"),
+        box_size: BoxSize::U32(100),
+        payload: vec![0; 4],
+    })
+}
+
+/// テスト用のエンコードできない dfLa を持つ Flac SampleEntry を作成
+///
+/// `metadata_blocks` が空のため、`DflaBox::encode` が `ErrorKind::InvalidInput` を返す
+fn create_unencodable_flac_sample_entry() -> SampleEntry {
+    SampleEntry::Flac(FlacBox {
+        audio: AudioSampleEntryFields {
+            data_reference_index: AudioSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
+            channelcount: 2,
+            samplesize: AudioSampleEntryFields::DEFAULT_SAMPLESIZE,
+            samplerate: FixedPointNumber::new(48000u16, 0),
+        },
+        dfla_box: DflaBox {
+            metadata_blocks: vec![],
         },
         unknown_boxes: vec![],
     })
@@ -274,9 +304,30 @@ mod mux_error_tests {
     use std::num::NonZeroU32;
 
     use shiguredo_mp4::{
-        TrackKind,
+        ErrorKind, TrackKind,
+        boxes::{SampleEntry, StszBox},
         mux::{Mp4FileMuxer, MuxError, Sample},
     };
+
+    /// 音声サンプルを組み立てる
+    fn audio_sample(
+        sample_entry: SampleEntry,
+        timescale: u32,
+        data_offset: u64,
+        data_size: usize,
+    ) -> Sample {
+        Sample {
+            encryption_info: None,
+            track_kind: TrackKind::Audio,
+            sample_entry: Some(sample_entry),
+            keyframe: true,
+            timescale: NonZeroU32::new(timescale).expect("timescale は非ゼロである"),
+            duration: 1,
+            composition_time_offset: None,
+            data_offset,
+            data_size,
+        }
+    }
 
     /// タイムスケール不一致エラー (Video)
     #[test]
@@ -455,6 +506,212 @@ mod mux_error_tests {
         // 2回目の finalize は失敗
         let result = muxer.finalize();
         assert!(matches!(result, Err(MuxError::AlreadyFinalized)));
+    }
+
+    /// エンコードできないサンプルエントリーを最初のサンプルに渡すと、append_sample が拒否すること
+    ///
+    /// サイズが食い違う UnknownBox と、metadata_blocks が空の dfLa の両方で、
+    /// 理由の文字列まで照合する
+    #[test]
+    fn append_sample_rejects_unencodable_sample_entry_at_first_sample() {
+        for (label, sample_entry, expected_reason) in [
+            (
+                "サイズが食い違う UnknownBox",
+                super::create_unencodable_unknown_sample_entry(),
+                "UnknownBox size mismatch: box_size=U32(100), header_size=8, payload_len=4",
+            ),
+            (
+                "metadata_blocks が空の dfLa",
+                super::create_unencodable_flac_sample_entry(),
+                "dfLa box must contain at least one metadata block (STREAMINFO)",
+            ),
+        ] {
+            let mut muxer = Mp4FileMuxer::new().expect("muxer は作成できる");
+            let initial_size = muxer.initial_boxes_bytes().len() as u64;
+
+            let sample = audio_sample(sample_entry, 48000, initial_size, 100);
+            let err = muxer
+                .append_sample(&sample)
+                .expect_err("エンコードできないサンプルエントリーを追加できてしまった");
+            match err {
+                MuxError::EncodeError(error) => {
+                    assert_eq!(
+                        error.kind,
+                        ErrorKind::InvalidInput,
+                        "{label} のエラー種別が InvalidInput ではない (reason={})",
+                        error.reason,
+                    );
+                    assert!(
+                        error.reason.contains(expected_reason),
+                        "{label} のエラーの理由が期待と異なる (reason={})",
+                        error.reason,
+                    );
+                }
+                other => panic!("{label}: EncodeError を期待したが {other:?} だった"),
+            }
+        }
+    }
+
+    /// 同じトラックの途中で、エンコードできない新しいサンプルエントリーを渡した場合も拒否すること
+    #[test]
+    fn append_sample_rejects_unencodable_sample_entry_mid_track() {
+        let mut muxer = Mp4FileMuxer::new().expect("muxer は作成できる");
+        let initial_size = muxer.initial_boxes_bytes().len() as u64;
+
+        let first = audio_sample(super::create_opus_sample_entry(2), 48000, initial_size, 100);
+        muxer
+            .append_sample(&first)
+            .expect("正しいサンプルエントリーのサンプルを追加できなかった");
+
+        let second = audio_sample(
+            super::create_unencodable_unknown_sample_entry(),
+            48000,
+            initial_size + 100,
+            100,
+        );
+        let err = muxer
+            .append_sample(&second)
+            .expect_err("途中のエンコードできないサンプルエントリーを追加できてしまった");
+        assert!(
+            matches!(err, MuxError::EncodeError(_)),
+            "EncodeError を期待したが {err:?} だった",
+        );
+
+        // 拒否された後に同じ data_offset で正しいエントリーのサンプルを渡すと成功する
+        let retry = audio_sample(
+            super::create_opus_sample_entry(2),
+            48000,
+            initial_size + 100,
+            100,
+        );
+        muxer
+            .append_sample(&retry)
+            .expect("途中のエラー後に正しいサンプルエントリーのサンプルを追加できなかった");
+        let finalized = muxer.finalize().expect("finalize に失敗した");
+        let moov = finalized.moov_box();
+        assert_eq!(
+            moov.trak_boxes.len(),
+            1,
+            "トラック数が成功した append_sample の分と異なる",
+        );
+        let sample_count = match moov.trak_boxes[0].mdia_box.minf_box.stbl_box.stsz_box {
+            StszBox::Fixed { sample_count, .. } => sample_count,
+            StszBox::Variable { ref entry_sizes } => entry_sizes.len() as u32,
+        };
+        assert_eq!(
+            sample_count, 2,
+            "サンプル数が成功した append_sample の分と異なる",
+        );
+        assert_eq!(
+            moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries
+                .len(),
+            1,
+            "拒否したサンプルエントリーが moov に含まれている",
+        );
+        assert!(
+            matches!(
+                moov.trak_boxes[0]
+                    .mdia_box
+                    .minf_box
+                    .stbl_box
+                    .stsd_box
+                    .entries[0],
+                SampleEntry::Opus(_)
+            ),
+            "拒否したサンプルエントリーが moov に含まれている",
+        );
+    }
+
+    /// 拒否された後に正しいサンプルエントリーで追加すると成功し、拒否したエントリーが moov に含まれないこと
+    #[test]
+    fn append_sample_rejected_entry_is_not_in_moov() {
+        let mut muxer = Mp4FileMuxer::new().expect("muxer は作成できる");
+        let initial_size = muxer.initial_boxes_bytes().len() as u64;
+
+        let rejected = audio_sample(
+            super::create_unencodable_unknown_sample_entry(),
+            48000,
+            initial_size,
+            100,
+        );
+        muxer
+            .append_sample(&rejected)
+            .expect_err("エンコードできないサンプルエントリーを追加できてしまった");
+
+        // 同じ data_offset に正しいサンプルエントリーのサンプルを渡すと成功する
+        let accepted = audio_sample(super::create_opus_sample_entry(2), 48000, initial_size, 100);
+        muxer
+            .append_sample(&accepted)
+            .expect("正しいサンプルエントリーのサンプルを追加できなかった");
+
+        let finalized = muxer.finalize().expect("finalize に失敗した");
+        let moov = finalized.moov_box();
+        assert_eq!(
+            moov.trak_boxes.len(),
+            1,
+            "トラック数が成功した append_sample の分と異なる",
+        );
+        let sample_count = match moov.trak_boxes[0].mdia_box.minf_box.stbl_box.stsz_box {
+            StszBox::Fixed { sample_count, .. } => sample_count,
+            StszBox::Variable { ref entry_sizes } => entry_sizes.len() as u32,
+        };
+        assert_eq!(
+            sample_count, 1,
+            "サンプル数が成功した append_sample の分と異なる",
+        );
+        assert_eq!(
+            moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries
+                .len(),
+            1,
+            "拒否したサンプルエントリーが moov に含まれている",
+        );
+        assert!(
+            matches!(
+                moov.trak_boxes[0]
+                    .mdia_box
+                    .minf_box
+                    .stbl_box
+                    .stsd_box
+                    .entries[0],
+                SampleEntry::Opus(_)
+            ),
+            "拒否したサンプルエントリーが moov に含まれている",
+        );
+    }
+
+    /// 最初のサンプルで拒否された直後に、異なる timescale の正しいサンプルを受け付けること
+    ///
+    /// TrackEntry が追加されていれば TimescaleMismatch になるため、成功することで
+    /// TrackEntry が追加されていないことを確かめる
+    #[test]
+    fn append_sample_error_leaves_tracks_unchanged() {
+        let mut muxer = Mp4FileMuxer::new().expect("muxer は作成できる");
+        let initial_size = muxer.initial_boxes_bytes().len() as u64;
+
+        let rejected = audio_sample(
+            super::create_unencodable_unknown_sample_entry(),
+            48000,
+            initial_size,
+            100,
+        );
+        muxer
+            .append_sample(&rejected)
+            .expect_err("エンコードできないサンプルエントリーを追加できてしまった");
+
+        let accepted = audio_sample(super::create_opus_sample_entry(2), 44100, initial_size, 100);
+        muxer
+            .append_sample(&accepted)
+            .expect("TrackEntry が追加されていないため成功するはず");
     }
 }
 

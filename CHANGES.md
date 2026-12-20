@@ -130,6 +130,13 @@
   - @voluntas
 - [CHANGE] 最小サポート Rust バージョンを 1.95 に上げる
   - @voluntas
+- [CHANGE] `MfraBox` に `unknown_boxes` フィールドを追加する
+  - 構造体リテラルで `MfraBox` を構築している箇所は `unknown_boxes: Vec::new()` の追加が必要になる
+  - `MfraBox::decode` は `tfra` と `mfro` 以外の子ボックスを読み飛ばさず、`unknown_boxes` に保持するようになる
+  - 32 ビットの size=0 の未知の子ボックスを含む `mfra` の decode は `ErrorKind::InvalidData` を返すようになる
+  - `MfraBox::encode` は `tfra_boxes`、`unknown_boxes`、`mfro` の順に書き出すようになり、入力で `mfro` の後ろにあった未知の子ボックスは `mfro` の前に移る
+  - `MfraBox::children` は `unknown_boxes` の子ボックスも返すようになる
+  - @voluntas
 - [ADD] demux した編集リスト（`edts` / `elst`）を mux で保持できるようにする
   - `TrackInfo.edit_list` に `elst` の内容を、`TrackInfo.movie_timescale` に `mvhd` の timescale を入れる
   - `EditList` 型を追加し、`TrackMetadata.edit_list` で mux に渡せるようにする
@@ -214,7 +221,7 @@
   - @voluntas
 - [FIX] `MfraBox::encode` が `mfro.size` に `mfra` の実サイズと異なる値を書き出すことがあったのを修正する
   - これまでは `mfro_box.size` の値をそのまま書き出していた
-  - `MfraBox::decode` は `tfra` と `mfro` 以外の子ボックスを読み飛ばすため、そのような子ボックスを含む `mfra` を decode して encode し直すと、出力は短くなるのに `mfro.size` は入力の値のまま残っていた
+  - 入力の `mfro.size` が実サイズと異なる場合、64 ビットサイズのヘッダーを 32 ビットに書き直して出力が短くなる場合、未対応バージョンの `tfra` を読み飛ばした場合、複数ある `mfro` の先頭を捨てた場合に、`mfro.size` が入力の値のまま残っていた
   - ISO/IEC 14496-12:2015 の 8.8.11.3 に合わせ、`mfro.size` にはエンコード後の `mfra` 全体のバイト数を書き出す
   - このため `mfro_box.size` に実サイズと異なる値を入れて encode していた場合、出力の `mfro.size` が変わる。decode ではこれまでどおり入力の値を `mfro_box.size` に保持する
   - `Fmp4SegmentMuxer::mfra_bytes` の出力は変わらない

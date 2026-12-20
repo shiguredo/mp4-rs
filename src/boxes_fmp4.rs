@@ -1684,8 +1684,10 @@ pub struct SsixRange {
 /// ファイルの末尾に配置される。
 ///
 /// デコード時、このライブラリが対応しないバージョン（0 と 1 以外）の `tfra` は読み飛ばし、
-/// [`MfraBox::tfra_boxes`] に含めない。
+/// [`MfraBox::tfra_boxes`] にも [`MfraBox::unknown_boxes`] にも含めない。
 /// ただし、そうした `tfra` のサイズが 0 の場合は [`crate::ErrorKind::InvalidData`] を返す。
+/// また、`tfra` と `mfro` 以外の子ボックスのうち、サイズが 0 のものは
+/// [`crate::ErrorKind::InvalidData`] を返す。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MfraBox {
     /// トラックごとに 0 個または 1 個の `tfra` ボックス（ランダムアクセスエントリー列）
@@ -1695,6 +1697,11 @@ pub struct MfraBox {
     /// 全サンプルが同期サンプルであることを意味しない
     /// (ISO/IEC 14496-12:2022 の 8.8.10.1)。なお、この扱いは将来の改訂で変わる可能性がある。
     pub tfra_boxes: Vec<TfraBox>,
+
+    /// `tfra` と `mfro` 以外の子ボックス群（未知の box_type を含む）
+    ///
+    /// 対応しないバージョンの `tfra` は含まない。
+    pub unknown_boxes: Vec<UnknownBox>,
 
     /// 末尾に配置される必須の `mfro` ボックス（仕様上は親の `mfra` 全体のバイト数を持つ）
     ///
@@ -1718,13 +1725,16 @@ impl Encode for MfraBox {
         for b in &self.tfra_boxes {
             offset += b.encode(&mut buf[offset..])?;
         }
+        for b in &self.unknown_boxes {
+            offset += b.encode(&mut buf[offset..])?;
+        }
 
         // ISO/IEC 14496-12:2015 8.8.11.3 では、mfro.size は親の mfra ボックス全体のバイト数を表す。
         // なお、ここでの扱いは ISO/IEC 14496-12:2015 に基づくものであり、将来の改訂で変わる可能性がある。
         //
         // self.mfro_box.size はデコード元の値や利用者が設定した値であり、エンコード後の実サイズと
-        // 一致する保証がない（decode で読み飛ばした未知の子ボックスや、64 ビットサイズのヘッダーの
-        // 32 ビット化で出力が短くなる）ため使わない。
+        // 一致する保証がない（未対応バージョンの tfra を読み飛ばした場合や、複数ある mfro の
+        // 先頭を捨てた場合、64 ビットサイズのヘッダーの 32 ビット化で出力が短くなる）ため使わない。
         // mfra のサイズは書き終えるまで確定しないので、size = 0 で mfro を書いてから上書きする。
         offset += MfroBox { size: 0 }.encode(&mut buf[offset..])?;
         header.finalize_box_size(&mut buf[..offset])?;
@@ -1749,6 +1759,7 @@ impl Decode for MfraBox {
 
             let mut offset = 0;
             let mut tfra_boxes = Vec::new();
+            let mut unknown_boxes = Vec::new();
             let mut mfro_box = None;
 
             while offset < payload.len() {
@@ -1772,10 +1783,8 @@ impl Decode for MfraBox {
                         offset += n;
                     }
                     _ => {
-                        // 未知のボックスはスキップ（ペイロードのコピーは不要なので BoxHeader のみでサイズを算出する）
-                        let (header, unknown_payload) =
-                            BoxHeader::decode_header_and_payload(&payload[offset..])?;
-                        offset += header.external_size() + unknown_payload.len();
+                        // 未知のボックスはほかのコンテナと同じく unknown_boxes に保持する
+                        unknown_boxes.push(UnknownBox::decode_at(payload, &mut offset)?);
                     }
                 }
             }
@@ -1787,6 +1796,7 @@ impl Decode for MfraBox {
             Ok((
                 Self {
                     tfra_boxes,
+                    unknown_boxes,
                     mfro_box,
                 },
                 header.external_size() + payload.len(),
@@ -1805,6 +1815,7 @@ impl BaseBox for MfraBox {
             self.tfra_boxes
                 .iter()
                 .map(as_box_object)
+                .chain(self.unknown_boxes.iter().map(as_box_object))
                 .chain(core::iter::once(as_box_object(&self.mfro_box))),
         )
     }

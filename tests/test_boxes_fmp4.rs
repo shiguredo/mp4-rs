@@ -3,6 +3,19 @@
 //! 正常系のラウンドトリップは `pbt/tests/prop_fmp4_boxes.rs` が担う。
 //! 本ファイルは PBT で安定して狙いにくい境界・不整合入力のエラーパスを固定する。
 
+/// ペイロードのバイト列（子ボックス列など）を連結し、通常ヘッダー（32 ビットの size と種別）で包む
+fn wrap_box(box_type: &[u8; 4], children: &[&[u8]]) -> Vec<u8> {
+    let payload_len: usize = children.iter().map(|c| c.len()).sum();
+    let size = u32::try_from(8 + payload_len).expect("テスト用のボックスは u32 に収まる大きさ");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&size.to_be_bytes());
+    bytes.extend_from_slice(box_type);
+    for child in children {
+        bytes.extend_from_slice(child);
+    }
+    bytes
+}
+
 /// `StypBox` の既知バイト列と意図的なエラーパスに関するテスト
 ///
 /// ISO/IEC 14496-12:2022 8.16.2 は `styp` の構文を `ftyp` と同じ
@@ -550,6 +563,7 @@ mod tfra_length_size_out_of_range {
 /// 親の `traf` / `mfra` が未対応バージョンの子を読み飛ばすことは、PBT
 /// （`pbt/tests/prop_fmp4_boxes.rs` の `traf_box_skips_unsupported_version_tfdt` など）で確認する
 mod tfdt_tfra_unsupported_version {
+    use super::wrap_box;
     use shiguredo_mp4::{
         Decode, Encode, ErrorKind,
         boxes::{MfraBox, MfroBox, TfdtBox, TfhdBox, TfraBox, TfraEntry, TrafBox},
@@ -558,19 +572,6 @@ mod tfdt_tfra_unsupported_version {
     /// 本文を指定した FullBox（flags は 0）のバイト列を、通常ヘッダー（32 ビットの size と種別）付きで組み立てる
     fn full_box_bytes(box_type: &[u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
         wrap_box(box_type, &[&[version, 0, 0, 0], body])
-    }
-
-    /// ペイロードのバイト列（子ボックス列など）を連結し、通常ヘッダー（32 ビットの size と種別）で包む
-    fn wrap_box(box_type: &[u8; 4], children: &[&[u8]]) -> Vec<u8> {
-        let payload_len: usize = children.iter().map(|c| c.len()).sum();
-        let size = u32::try_from(8 + payload_len).expect("テスト用のボックスは u32 に収まる大きさ");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&size.to_be_bytes());
-        bytes.extend_from_slice(box_type);
-        for child in children {
-            bytes.extend_from_slice(child);
-        }
-        bytes
     }
 
     /// traf の先頭に置く tfhd のバイト列
@@ -2235,5 +2236,155 @@ mod ssix_box {
         let err = SsixBox::decode(&trailing)
             .expect_err("末尾に余分なバイトがある SsixBox はエラーになる");
         assert_eq!(err.kind, ErrorKind::InvalidData);
+    }
+}
+
+/// `mfra` の未知の子ボックスの保持と `mfro` の位置に関する単体テスト
+mod mfra_unknown_boxes {
+    use super::wrap_box;
+    use shiguredo_mp4::{
+        BaseBox, BoxSize, BoxType, Decode, Encode, ErrorKind,
+        boxes::{MfraBox, MfroBox, TfraBox, UnknownBox},
+    };
+
+    /// `mfro` のバイト列を組み立てる
+    fn mfro_bytes(size: u32) -> Vec<u8> {
+        MfroBox { size }
+            .encode_to_vec()
+            .expect("Vec への書き込みは失敗しない")
+    }
+
+    /// `mfro` の後ろにある未知の子ボックスが decode で `unknown_boxes` に入り、
+    /// encode で `mfro` の前に移ること
+    #[test]
+    fn unknown_child_after_mfro_is_kept_and_moved_before_mfro() {
+        let free = wrap_box(b"free", &[b"abc"]);
+        // 入力の mfra は通常ヘッダー 8 バイト、free、mfro 16 バイトからなる
+        let input_size = 8 + free.len() + 16;
+        // 入力の mfro.size は出力のバイト数と異なる値にして、encode で書き換わることを確認する
+        let input = wrap_box(b"mfra", &[&mfro_bytes(0), &free]);
+        assert_eq!(input.len(), input_size);
+
+        let (decoded, consumed) = MfraBox::decode(&input).expect("mfra のデコードに失敗した");
+        assert_eq!(consumed, input.len());
+        assert_eq!(
+            decoded.unknown_boxes,
+            vec![UnknownBox {
+                box_type: BoxType::Normal(*b"free"),
+                box_size: BoxSize::U32(11),
+                payload: b"abc".to_vec(),
+            }],
+            "mfro の後ろの未知の子ボックスが unknown_boxes に入らない"
+        );
+        assert_eq!(
+            decoded.mfro_box.size, 0,
+            "decode で入力の mfro.size が保持されない"
+        );
+
+        let encoded = decoded
+            .encode_to_vec()
+            .expect("デコードした mfra のエンコードに失敗した");
+        let encoded_size = u32::try_from(encoded.len()).expect("出力の mfra は u32 に収まる大きさ");
+        let expected = wrap_box(b"mfra", &[&free, &mfro_bytes(encoded_size)]);
+        assert_eq!(
+            encoded, expected,
+            "encode で未知の子ボックスが mfro の前に移らない、または mfro.size が実サイズと一致しない"
+        );
+    }
+
+    /// `mfro` の後ろにある 32 ビットの size=0 の未知の子ボックスが
+    /// `ErrorKind::InvalidData` で拒否されること
+    ///
+    /// size=0 の未知の子ボックスを `mfro` の前に置くと、修正前でも残り全体を読み飛ばして
+    /// `mfro` を見つけられず `InvalidData` になる。修正前後で差が出るよう、`mfro` の後ろに置く。
+    #[test]
+    fn size_zero_unknown_child_after_mfro_is_rejected() {
+        // size フィールドを 0 にした free を mfro の後ろに置く
+        let mut size_zero_free = vec![0u8; 8];
+        size_zero_free[4..8].copy_from_slice(b"free");
+        let input_size = 8 + size_zero_free.len() + 16;
+        let input_size_u32 = u32::try_from(input_size).expect("入力の mfra は u32 に収まる大きさ");
+        let input = wrap_box(b"mfra", &[&mfro_bytes(input_size_u32), &size_zero_free]);
+
+        let err = MfraBox::decode(&input)
+            .expect_err("size=0 の未知の子ボックスを含む mfra なのに Ok が返った");
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidData,
+            "エラー種別が `InvalidData` ではない (reason={})",
+            err.reason
+        );
+        assert_eq!(
+            err.box_type,
+            Some(MfraBox::TYPE),
+            "エラーの box_type が mfra ではない"
+        );
+        assert!(
+            err.reason.contains("size=0"),
+            "エラー理由に size=0 が含まれない (reason={})",
+            err.reason
+        );
+    }
+
+    /// `mfro` を 2 つ含む `mfra` の decode で、`unknown_boxes` に `mfro` が入らず、
+    /// 後の `mfro` が採用されること
+    ///
+    /// どちらの `mfro` が採用されたかを区別するため、異なる値 111 / 222 を入れる。
+    /// decode は `mfro.size` の値をそのまま保持するため、実サイズと一致しなくても受理される。
+    #[test]
+    fn multiple_mfro_keeps_last_and_is_not_in_unknown_boxes() {
+        let input = wrap_box(b"mfra", &[&mfro_bytes(111), &mfro_bytes(222)]);
+
+        let (decoded, consumed) = MfraBox::decode(&input).expect("mfra のデコードに失敗した");
+        assert_eq!(consumed, input.len());
+        assert!(
+            decoded.unknown_boxes.is_empty(),
+            "mfro が unknown_boxes に入っている"
+        );
+        assert_eq!(decoded.mfro_box.size, 222, "後の mfro が採用されていない");
+    }
+
+    /// `MfraBox::children` が `tfra_boxes`、`unknown_boxes`、`mfro` の順に返し、
+    /// `unknown_boxes` の子が `is_unknown_box()` で `true` になること
+    #[test]
+    fn children_returns_tfra_unknown_mfro_in_order() {
+        let mfra = MfraBox {
+            tfra_boxes: vec![TfraBox {
+                version: 0,
+                track_id: 1,
+                length_size_of_traf_num: 0,
+                length_size_of_trun_num: 0,
+                length_size_of_sample_num: 0,
+                entries: vec![],
+            }],
+            unknown_boxes: vec![UnknownBox {
+                box_type: BoxType::Normal(*b"free"),
+                box_size: BoxSize::U32(8),
+                payload: vec![],
+            }],
+            mfro_box: MfroBox { size: 0 },
+        };
+
+        let children: Vec<_> = mfra.children().collect();
+        assert_eq!(children.len(), 3, "children の数が合わない");
+        assert_eq!(
+            children[0].box_type(),
+            TfraBox::TYPE,
+            "children[0] が tfra ではない"
+        );
+        assert_eq!(
+            children[1].box_type(),
+            BoxType::Normal(*b"free"),
+            "children[1] が unknown_boxes の子ではない"
+        );
+        assert!(
+            children[1].is_unknown_box(),
+            "unknown_boxes の子が is_unknown_box() で false になる"
+        );
+        assert_eq!(
+            children[2].box_type(),
+            MfroBox::TYPE,
+            "children[2] が mfro ではない"
+        );
     }
 }

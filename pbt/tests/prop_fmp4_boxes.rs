@@ -9,7 +9,7 @@ use shiguredo_mp4::{
     boxes::{
         Brand, FreeBox, MehdBox, MfhdBox, MfraBox, MfroBox, MoofBox, MvexBox, PrftBox, SidxBox,
         SidxReference, SsixBox, SsixRange, SsixSubsegment, StypBox, TfdtBox, TfhdBox, TfraBox,
-        TfraEntry, TrafBox, TrexBox, TrunBox, TrunSample, TrunSamples,
+        TfraEntry, TrafBox, TrexBox, TrunBox, TrunSample, TrunSamples, UnknownBox,
     },
 };
 
@@ -1120,6 +1120,10 @@ fn mfra_box_skips_unsupported_version_tfra() -> noprop::TestResult {
             MfraBox::decode(&input).expect("未対応バージョンの tfra を含む mfra はデコードできる");
         assert_eq!(consumed, input.len());
         assert_eq!(decoded.tfra_boxes, tfra_boxes);
+        assert!(
+            decoded.unknown_boxes.is_empty(),
+            "未対応バージョンの tfra が unknown_boxes に含まれている"
+        );
         assert_eq!(decoded.mfro_box.size, mfro_size);
         Ok(())
     })?;
@@ -1131,7 +1135,7 @@ fn mfra_box_skips_unsupported_version_tfra() -> noprop::TestResult {
 /// MfraBox の decode → encode で、mfro.size が再エンコード後の mfra 全体のバイト数になる
 ///
 /// 入力の mfra は通常ヘッダー、tfra 列、任意の位置に挟んだ free（0 個または 1 個）、末尾の mfro からなる。
-/// free は MfraBox が保持しない未知の子ボックスなので、decode で読み飛ばされ再エンコードで消える。
+/// free は MfraBox が unknown_boxes に保持する未知の子ボックスなので、再エンコードで tfra 列の後に移る。
 /// 入力の mfro.size には、再エンコード後の実サイズと必ず食い違う値を入れる。
 #[test]
 fn mfra_box_decode_encode_rewrites_mfro_size() -> noprop::TestResult {
@@ -1145,16 +1149,15 @@ fn mfra_box_decode_encode_rewrites_mfro_size() -> noprop::TestResult {
 
         // free を挟む場合は、tfra 列の先頭・間・末尾（mfro の直前）のいずれかに置く
         let mut children = tfra_bytes.clone();
-        let free_size = if noprop::sample_bool(ctx) {
+        let free_bytes = if noprop::sample_bool(ctx) {
             let payload_len = noprop::sample_usize_in(ctx, 0..16);
             let free = FreeBox {
                 payload: noprop::sample_bytes_vec(ctx, payload_len),
             };
-            let free_bytes = free.encode_to_vec().expect("Vec への書き込みは失敗しない");
-            let size = free_bytes.len();
+            let bytes = free.encode_to_vec().expect("Vec への書き込みは失敗しない");
             let position = noprop::sample_usize_in(ctx, 0..=children.len());
-            children.insert(position, free_bytes);
-            Some(size)
+            children.insert(position, bytes.clone());
+            Some(bytes)
         } else {
             None
         };
@@ -1164,14 +1167,10 @@ fn mfra_box_decode_encode_rewrites_mfro_size() -> noprop::TestResult {
         let mfro_box_size = 16;
         let input_size = 8 + children.iter().map(Vec::len).sum::<usize>() + mfro_box_size;
         let input_size_u32 = u32::try_from(input_size).expect("入力の mfra は u32 に収まる大きさ");
-        let stale_mfro_size = match free_size {
-            // 入力の mfra 全体のバイト数（入力の mfra としては正しい値）を入れる。
-            // free が消えた後の実サイズとは free のバイト数だけ食い違う
-            Some(_) => input_size_u32,
-            // 未知の子ボックスがない場合、実サイズは入力と同じなので、それに 0 以外の値を足して食い違わせる
-            None => input_size_u32
-                .wrapping_add(noprop::sample_u64_in(ctx, 1..=u64::from(u32::MAX)) as u32),
-        };
+        // 入力の mfro.size は、free の有無にかかわらず再エンコード後の実サイズと食い違う値にする。
+        // free は unknown_boxes に保持されるため出力の長さは入力と同じになり、
+        // 入力の mfro.size を入力の実サイズにすると書き換えを検証できなくなる
+        let stale_mfro_size = input_size_u32.wrapping_add(1);
 
         // 通常ヘッダー（32 ビットの size + 種別）の後に子ボックス列と mfro を並べて入力を組み立てる
         let mut input = Vec::new();
@@ -1193,17 +1192,27 @@ fn mfra_box_decode_encode_rewrites_mfro_size() -> noprop::TestResult {
             MfraBox::decode(&input).expect("組み立てた有効な mfra は必ずデコードできる");
         assert_eq!(consumed, input.len());
         assert_eq!(decoded.tfra_boxes, tfra_boxes);
+        // free は未知の子ボックスとして unknown_boxes に保持される
+        let expected_unknown_boxes: Vec<UnknownBox> = free_bytes
+            .iter()
+            .map(|bytes| {
+                UnknownBox::decode(bytes)
+                    .expect("free は UnknownBox としてデコードできる")
+                    .0
+            })
+            .collect();
+        assert_eq!(decoded.unknown_boxes, expected_unknown_boxes);
         // デコード時は入力の mfro.size をそのまま保持する
         assert_eq!(decoded.mfro_box.size, stale_mfro_size);
 
         let encoded = decoded
             .encode_to_vec()
             .expect("デコードした MfraBox は必ずエンコードできる");
-        // free は再エンコードで消えるため、出力は free のバイト数だけ短くなる
-        assert_eq!(encoded.len(), input.len() - free_size.unwrap_or(0));
+        // free は unknown_boxes に保持されるため、出力の長さは入力と同じになる
+        assert_eq!(encoded.len(), input.len());
 
-        // 出力は、free を除いた入力の mfra ヘッダーの size と mfro.size の 2 か所だけを
-        // 出力のバイト数に直したバイト列と完全に一致する
+        // 出力は、tfra 列、free、mfro の順に並び、mfra ヘッダーの size と mfro.size の
+        // 2 か所だけを出力のバイト数に直したバイト列と完全に一致する
         let encoded_size_u32 =
             u32::try_from(encoded.len()).expect("出力の mfra は u32 に収まる大きさ");
         let mut expected = Vec::new();
@@ -1211,6 +1220,9 @@ fn mfra_box_decode_encode_rewrites_mfro_size() -> noprop::TestResult {
         expected.extend_from_slice(b"mfra");
         for tfra in &tfra_bytes {
             expected.extend_from_slice(tfra);
+        }
+        if let Some(free) = &free_bytes {
+            expected.extend_from_slice(free);
         }
         expected.extend_from_slice(
             &MfroBox {
@@ -1225,6 +1237,7 @@ fn mfra_box_decode_encode_rewrites_mfro_size() -> noprop::TestResult {
             MfraBox::decode(&encoded).expect("エンコードした MfraBox は必ずデコードできる");
         assert_eq!(reconsumed, encoded.len());
         assert_eq!(redecoded.tfra_boxes, tfra_boxes);
+        assert_eq!(redecoded.unknown_boxes, expected_unknown_boxes);
         // mfro.size は入力の値ではなく、再エンコード後の mfra 全体のバイト数と一致する
         assert_eq!(
             redecoded.mfro_box.size, encoded_size_u32,
@@ -1244,6 +1257,93 @@ fn mfra_box_decode_encode_rewrites_mfro_size() -> noprop::TestResult {
             .encode(&mut short)
             .expect_err("出力より 1 バイト短いバッファへのエンコードは必ず失敗する");
         assert_eq!(err.kind, ErrorKind::InsufficientBuffer);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// MfraBox の decode で、tfra と mfro 以外の子ボックスが unknown_boxes に入ること
+///
+/// tfra 列の任意の位置に、tfra / mfro 以外の種別の子ボックスを 0 個以上挟む。
+/// 種別はランダムに選び、複数種別を生成する。32 ビットと largesize の両方のヘッダーを混ぜ、
+/// `UnknownBox` がヘッダー形式を保持することも確認する。
+/// 挟んだ子ボックスは入力の順で unknown_boxes に入り、encode して decode すると
+/// tfra_boxes と unknown_boxes が元と等しくなる。
+#[test]
+fn mfra_box_preserves_unknown_children() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
+    noprop::Runner::new(seed).run(CASES, |ctx| {
+        let tfra_boxes = sample_vec(ctx, 0..3, arb_tfra_box);
+        let tfra_bytes: Vec<Vec<u8>> = tfra_boxes
+            .iter()
+            .map(|b| b.encode_to_vec().expect("Vec への書き込みは失敗しない"))
+            .collect();
+
+        let unknown_count = noprop::sample_usize_in(ctx, 0..4);
+        // 子ボックス列は、未知の子ボックスかどうかを表すフラグとバイト列の組で持つ
+        let mut children: Vec<(bool, Vec<u8>)> =
+            tfra_bytes.iter().map(|b| (false, b.clone())).collect();
+        for _ in 0..unknown_count {
+            let mut box_type = noprop::sample_bytes::<4>(ctx);
+            // tfra と mfro は既知の子ボックス、uuid は 16 バイトの usertype を持つため避ける
+            if box_type == *b"tfra" || box_type == *b"mfro" || box_type == *b"uuid" {
+                box_type = *b"free";
+            }
+            let payload_len = noprop::sample_usize_in(ctx, 0..16);
+            let payload = noprop::sample_bytes_vec(ctx, payload_len);
+            // 32 ビットと largesize の両方のヘッダーを混ぜる
+            let bytes = if noprop::sample_bool(ctx) {
+                wrap_box(&box_type, &[payload])
+            } else {
+                wrap_box_with_largesize(&box_type, &payload)
+            };
+            let position = noprop::sample_usize_in(ctx, 0..=children.len());
+            children.insert(position, (true, bytes));
+        }
+
+        let input_size = 8 + children.iter().map(|(_, b)| b.len()).sum::<usize>() + 16;
+        let input_size_u32 = u32::try_from(input_size).expect("入力の mfra は u32 に収まる大きさ");
+        let mut all_children: Vec<Vec<u8>> = children.iter().map(|(_, b)| b.clone()).collect();
+        all_children.push(
+            MfroBox {
+                size: input_size_u32,
+            }
+            .encode_to_vec()
+            .expect("Vec への書き込みは失敗しない"),
+        );
+        let input = wrap_box(b"mfra", &all_children);
+        assert_eq!(input.len(), input_size);
+
+        let (decoded, consumed) =
+            MfraBox::decode(&input).expect("組み立てた有効な mfra は必ずデコードできる");
+        assert_eq!(consumed, input.len());
+        assert_eq!(decoded.tfra_boxes, tfra_boxes);
+        let expected_unknown_boxes: Vec<UnknownBox> = children
+            .iter()
+            .filter(|(is_unknown, _)| *is_unknown)
+            .map(|(_, bytes)| {
+                UnknownBox::decode(bytes)
+                    .expect("未知の子ボックスは UnknownBox としてデコードできる")
+                    .0
+            })
+            .collect();
+        assert_eq!(
+            decoded.unknown_boxes, expected_unknown_boxes,
+            "未知の子ボックスが入力の順で unknown_boxes に入らない"
+        );
+
+        let encoded = decoded
+            .encode_to_vec()
+            .expect("デコードした MfraBox は必ずエンコードできる");
+        assert_eq!(encoded.len(), input.len());
+        let (redecoded, reconsumed) =
+            MfraBox::decode(&encoded).expect("エンコードした MfraBox は必ずデコードできる");
+        assert_eq!(reconsumed, encoded.len());
+        assert_eq!(redecoded.tfra_boxes, tfra_boxes);
+        assert_eq!(
+            redecoded.unknown_boxes, expected_unknown_boxes,
+            "encode して decode すると unknown_boxes が元と等しくならない"
+        );
         Ok(())
     })?;
     Ok(())

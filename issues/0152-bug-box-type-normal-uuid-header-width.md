@@ -1,7 +1,7 @@
 # `BoxHeader::encode` で `BoxType::Normal(*b"uuid")` を拒否する
 
 - Created: 2026-11-24
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-box-type-normal-uuid
 - Polished: 2026-12-20
 
@@ -81,3 +81,23 @@ PBT の生成器のうち、`pbt/tests/prop_basic_types.rs` の `arb_box_type_no
 - `tests/test_basic_types.rs` と `tests/test_boxes.rs` の `//!` のエラーパスの一覧に、`BoxType::Normal(*b"uuid")` の拒否を追加する
 - `CHANGES.md` の `## develop` に `[FIX]` を追加する。`BoxHeader::encode` が `BoxType::Normal(*b"uuid")` を `ErrorKind::InvalidInput` で拒否するようになることを記載する。あわせて既存の 0132 の `[CHANGE]` エントリの「`BoxSize::VARIABLE_SIZE` と `BoxSize::LARGE_VARIABLE_SIZE` は、これまでどおり `box_type` を問わず書き込める」を、`BoxType::Normal(*b"uuid")` を除く旨に修正する
 - `cargo test --workspace` が成功する
+
+## 解決方法
+
+- `src/basic_types.rs`
+  - `BoxHeader::encode` で、既存のサイズの下限の検査の後、フィールドを書き込む前に、`box_type` が `BoxType::Normal(*b"uuid")` の場合は `ErrorKind::InvalidInput` を返すようにした。サイズの形式によらず拒否し、バッファの長さによってエラー種別が変わらない
+  - `BoxHeader::box_size` の doc、`impl Encode for BoxHeader` のコメント、`BoxType::Normal` の doc、`BoxSize::LARGE_VARIABLE_SIZE` の doc を更新した
+- `src/boxes.rs`
+  - `UnknownBox::box_size` の doc と `UnknownBox::encode` のコメントを更新した。`UnknownBox` は `BoxHeader::encode` を呼ぶため、同じ検査で拒否される
+- `tests/test_basic_types.rs`
+  - `box_header_encode_size_limits` に `rejects_normal_uuid_type` を追加し、`BoxSize::U32(8)` / `BoxSize::U64(16)` / `BoxSize::VARIABLE_SIZE` / `BoxSize::LARGE_VARIABLE_SIZE` で `encode_to_vec` と空のバッファへの `encode` の両方が `InvalidInput` を返し、理由に `uuid` を含むことを確認した。`//!` のエラーパスの一覧を更新した
+- `tests/test_boxes.rs`
+  - `unknown_box_encode_size_mismatch` に `rejects_normal_uuid_type` と `rejects_normal_uuid_type_with_variable_size` を追加した。`//!` のエラーパスの一覧を更新した
+- `pbt/tests/prop_basic_types.rs`
+  - `arb_box_type_normal` で `uuid` を生成しないようにし、doc コメントを更新した。`arb_box_size_from_header_size` と `assert_box_header_roundtrip` の doc コメントとメッセージを更新した
+- `pbt/tests/prop_additional_boxes.rs`
+  - `arb_unknown_box` と `unknown_box_roundtrip` の種別生成で `uuid` を除外した
+- `pbt/tests/prop_boxes_cenc.rs`
+  - `arb_unknown_box` で `uuid` を除外した
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、既存の 0132 の `[CHANGE]` エントリの「`box_type` を問わず書き込める」を、`BoxType::Normal(*b"uuid")` の場合を除く旨に修正した

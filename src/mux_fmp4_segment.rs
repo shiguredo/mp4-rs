@@ -371,9 +371,9 @@ impl TrackEncryption {
     ///
     /// - `kid`: per-sample IV (8 / 16) を使い `tenc` にパターン値を持たないトラックと、
     ///   `cbcs` の constant IV トラック (`default_per_sample_iv_size == 0`)
-    /// - `constant_iv`: `cbcs` の constant IV トラックだけ
+    /// - `constant_iv`: `cbcs` の constant IV トラックだけで、長さは 16 バイト
     ///
-    /// なお、ここでの扱いは ISO/IEC 23001-7:2023 6 と同 8.2 に基づくものであり、
+    /// なお、ここでの扱いは ISO/IEC 23001-7:2023 6、8.2 および 10.4.1 に基づくものであり、
     /// 将来の改訂で変わる可能性がある。
     fn validate_sample_encryption(
         &self,
@@ -415,6 +415,13 @@ impl TrackEncryption {
                 if constant_iv.len() != 8 && constant_iv.len() != 16 {
                     return Err(MuxError::EncodeError(Error::invalid_input(
                         "sample constant IV must be 8 or 16 bytes",
+                    )));
+                }
+                // ISO/IEC 23001-7:2023 10.4.1 は `cbcs` の `constant_IV_size` を 16 とすることを
+                // 要求している。ここに来る時点で scheme_type は `cbcs` である
+                if constant_iv.len() != 16 {
+                    return Err(MuxError::EncodeError(Error::invalid_input(
+                        "sample constant IV must be 16 bytes for the 'cbcs' scheme",
                     )));
                 }
             }
@@ -1952,8 +1959,9 @@ struct SeigGroupKey {
 ///
 /// `seig` エントリーには `tenc` と同じパターン値と、constant IV のトラックでは実効値を
 /// 常に [`Some`] で書く (ワイヤ形式上、`Per_Sample_IV_Size == 0` のとき constant IV は
-/// 必須である)。`sgpd` の `default_length` は、全エントリーの長さが同じならその値、
-/// 異なる場合は 0 にして各エントリーに `description_length` を書く。
+/// 必須である)。`seig` エントリーの長さは per-sample IV のトラックでは 20 バイト、
+/// `cbcs` の constant IV トラックでは 37 バイトに揃うため、`sgpd` の `default_length` は
+/// 常にその値を設定し、各エントリーに `description_length` を書かない。
 ///
 /// すべてのサンプルの実効 KID と実効 constant IV が `tenc` の既定値と同じ場合は
 /// [`None`] を返し、`sgpd` / `sbgp` を書き出さない。なお、ここでの扱いは
@@ -2054,12 +2062,13 @@ fn build_seig_sample_groups(
             constant_iv: group.constant_iv,
         })
         .collect();
-    // 全エントリーの長さが同じ場合はその値を `default_length` にし、
-    // 異なる場合は 0 にして各エントリーに `description_length` を書かせる。
+    // `seig` エントリーの長さは、per-sample IV のトラックでは 20 バイト、
+    // `cbcs` の constant IV トラックでは 37 バイトに揃う。`default_length` に
+    // その値を設定し、各エントリーに `description_length` を書かせない
     // ここで `SeigEntry::encode_to_vec()` は呼ばない。長さは仕様どおりに計算し、
     // 値の検査は `SgpdBox` のエンコードに任せる
-    let entry_lengths: Vec<usize> = seig_entries
-        .iter()
+    let first_entry_length = seig_entries
+        .first()
         .map(|entry| {
             SeigEntry::FIXED_SIZE
                 + entry
@@ -2067,20 +2076,10 @@ fn build_seig_sample_groups(
                     .as_ref()
                     .map_or(0, |constant_iv| 1 + constant_iv.len())
         })
-        .collect();
-    let first_entry_length = entry_lengths
-        .first()
         .expect("bug: groups is not empty, so seig_entries is not empty");
-    let default_length = if entry_lengths
-        .iter()
-        .all(|length| length == first_entry_length)
-    {
-        u32::try_from(*first_entry_length).map_err(|_| {
-            MuxError::EncodeError(Error::invalid_input("seig entry length exceeds u32::MAX"))
-        })?
-    } else {
-        0
-    };
+    let default_length = u32::try_from(first_entry_length).map_err(|_| {
+        MuxError::EncodeError(Error::invalid_input("seig entry length exceeds u32::MAX"))
+    })?;
     let sgpd_box = SgpdBox {
         version: 1,
         grouping_type: SEIG_GROUPING_TYPE,

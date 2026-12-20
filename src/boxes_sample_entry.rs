@@ -2750,7 +2750,11 @@ impl BaseBox for Tx3gBox {
 /// ない場合や、`tenc` のパターン暗号化パラメーターがスキームと一致しない場合は
 /// [`Encode::encode`] が [`crate::ErrorKind::InvalidInput`] または
 /// [`crate::ErrorKind::Unsupported`] を返す。
-/// デコード時は `sinf` の存在だけを必須とする。
+/// `cbcs` で `tenc.default_constant_iv` が存在し、16 バイトでない場合も
+/// [`crate::ErrorKind::InvalidInput`] を返す。
+/// デコード時は `sinf` の存在だけを必須とするが、`SinfBox::decode` の検証により
+/// `cbcs` で `tenc.default_constant_iv` が存在し、16 バイトでない場合は
+/// [`crate::ErrorKind::InvalidData`] を返す。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EncvBox {
     /// 映像系サンプルエントリー共通フィールド
@@ -2846,7 +2850,11 @@ impl BaseBox for EncvBox {
 /// ない場合や、`tenc` のパターン暗号化パラメーターがスキームと一致しない場合は
 /// [`Encode::encode`] が [`crate::ErrorKind::InvalidInput`] または
 /// [`crate::ErrorKind::Unsupported`] を返す。
-/// デコード時は `sinf` の存在だけを必須とする。
+/// `cbcs` で `tenc.default_constant_iv` が存在し、16 バイトでない場合も
+/// [`crate::ErrorKind::InvalidInput`] を返す。
+/// デコード時は `sinf` の存在だけを必須とするが、`SinfBox::decode` の検証により
+/// `cbcs` で `tenc.default_constant_iv` が存在し、16 バイトでない場合は
+/// [`crate::ErrorKind::InvalidData`] を返す。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EncaBox {
     /// 音声系サンプルエントリー共通フィールド

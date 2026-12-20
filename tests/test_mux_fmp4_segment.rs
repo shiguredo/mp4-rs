@@ -2244,7 +2244,7 @@ fn muxer_rejects_missing_encryption_info_for_protected_track() {
 #[test]
 fn muxer_rejects_encryption_info_for_clear_track() {
     let sample = encrypted_video_sample(
-        create_encv_sample_entry_with_tenc(0, 16, None),
+        create_encv_sample_entry_with_tenc(0, 0, None),
         Some(SampleEncryptionInfo {
             iv: vec![0x44; 16],
             subsamples: Vec::new(),
@@ -2554,11 +2554,11 @@ fn muxer_does_not_write_sample_groups_when_all_kids_are_default() {
 /// `sgpd` / `sbgp` を書き出すこと
 ///
 /// `sgpd` の `seig` エントリーには `tenc` と同じパターン値 (1, 9) と実効 constant IV を
-/// 書き出す。エントリー長が 29 / 37 で異なるため、`default_length` は 0 になり
-/// 各エントリーに `description_length` が入る。
+/// 書き出す。`cbcs` の constant IV は 16 バイトなので、全エントリーの長さは 37 に揃い
+/// `default_length` は 37 になる。
 #[test]
 fn muxer_writes_sgpd_and_sbgp_for_constant_iv_rotation() {
-    let default_constant_iv = vec![0x77; 8];
+    let default_constant_iv = vec![0x77; 16];
     let rotated_constant_iv = vec![0x88; 16];
     let sample_entry = create_cbcs_constant_iv_encv_sample_entry(default_constant_iv.clone());
     let samples = [
@@ -2613,8 +2613,8 @@ fn muxer_writes_sgpd_and_sbgp_for_constant_iv_rotation() {
     );
     assert_eq!(
         sgpd_box.default_length,
-        Some(0),
-        "エントリー長が 29 / 37 で異なるため可変長 (default_length 0) になる"
+        Some(37),
+        "全エントリーの長さが同じ 37 なので default_length は 37 になる"
     );
     assert_eq!(
         sgpd_box.entries,
@@ -2701,51 +2701,6 @@ fn muxer_writes_sgpd_and_sbgp_for_constant_iv_rotation() {
             (None, None),
         ],
         "mux → demux の往復で実効 KID / constant IV が一致しない"
-    );
-}
-
-/// constant IV の長さが全エントリーで同じ場合、`sgpd.default_length` が
-/// その長さ (8 バイトの constant IV なので 29) になること
-#[test]
-fn muxer_writes_fixed_default_length_for_constant_iv_rotation() {
-    let sample_entry = create_cbcs_constant_iv_encv_sample_entry(vec![0x77; 8]);
-    let samples = [
-        encrypted_video_sample(
-            sample_entry.clone(),
-            Some(constant_iv_encryption_info(
-                Some(ROTATED_KID_A),
-                Some(vec![0x88; 8]),
-            )),
-            0,
-            16,
-        ),
-        encrypted_video_sample(
-            sample_entry,
-            Some(constant_iv_encryption_info(
-                Some(ROTATED_KID_B),
-                Some(vec![0x99; 8]),
-            )),
-            16,
-            16,
-        ),
-    ];
-    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
-    let media_segment = muxer
-        .create_media_segment_metadata(&samples)
-        .expect("constant IV が切り替わるメディアセグメントの作成に失敗した");
-    let (moof_box, _) =
-        MoofBox::decode(&media_segment).expect("メディアセグメントからの moof デコードに失敗した");
-    let sgpd_bytes = find_traf_unknown_box(&moof_box.traf_boxes[0], *b"sgpd");
-    let (sgpd_box, _) = SgpdBox::decode(&sgpd_bytes).expect("sgpd のデコードに失敗した");
-    assert_eq!(
-        sgpd_box.default_length,
-        Some(29),
-        "全エントリーの長さが同じ場合はその値 (20 + 1 + 8) を default_length にする"
-    );
-    assert_eq!(
-        sgpd_box.entries.len(),
-        2,
-        "KID と constant IV の組ごとに 1 エントリーになる"
     );
 }
 
@@ -2910,7 +2865,7 @@ fn muxer_rejects_constant_iv_for_non_cbcs_scheme() {
 #[test]
 fn muxer_rejects_invalid_constant_iv_length() {
     let sample = encrypted_video_sample(
-        create_cbcs_constant_iv_encv_sample_entry(vec![0x77; 8]),
+        create_cbcs_constant_iv_encv_sample_entry(vec![0x77; 16]),
         Some(constant_iv_encryption_info(None, Some(vec![0x88; 12]))),
         0,
         16,
@@ -2930,6 +2885,72 @@ fn muxer_rejects_invalid_constant_iv_length() {
             assert!(
                 error.reason.contains("8 or 16 bytes"),
                 "constant IV の長さの検査とは別のエラーである (reason={})",
+                error.reason,
+            );
+        }
+        other => panic!("EncodeError を期待したが {other:?} だった"),
+    }
+}
+
+/// `cbcs` の `tenc` の既定 constant IV が 8 バイトの場合に InvalidInput になること
+#[test]
+fn muxer_rejects_cbcs_short_default_constant_iv() {
+    let sample = encrypted_video_sample(
+        create_cbcs_constant_iv_encv_sample_entry(vec![0x77; 8]),
+        Some(constant_iv_encryption_info(None, None)),
+        0,
+        16,
+    );
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let err = muxer
+        .create_media_segment_metadata(&[sample])
+        .expect_err("cbcs の 8 バイト既定 constant IV を受け付けてしまった");
+    match err {
+        MuxError::EncodeError(error) => {
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidInput,
+                "エラー種別が InvalidInput ではない (reason={})",
+                error.reason,
+            );
+            assert!(
+                error
+                    .reason
+                    .contains("default_constant_iv must be 16 bytes for the 'cbcs' scheme"),
+                "constant IV 長の検査とは別のエラーである (reason={})",
+                error.reason,
+            );
+        }
+        other => panic!("EncodeError を期待したが {other:?} だった"),
+    }
+}
+
+/// `cbcs` の `SampleEncryptionInfo::constant_iv` が 8 バイトの場合に InvalidInput になること
+#[test]
+fn muxer_rejects_cbcs_short_sample_constant_iv() {
+    let sample = encrypted_video_sample(
+        create_cbcs_constant_iv_encv_sample_entry(vec![0x77; 16]),
+        Some(constant_iv_encryption_info(None, Some(vec![0x88; 8]))),
+        0,
+        16,
+    );
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let err = muxer
+        .create_media_segment_metadata(&[sample])
+        .expect_err("cbcs の 8 バイトサンプル constant IV を受け付けてしまった");
+    match err {
+        MuxError::EncodeError(error) => {
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidInput,
+                "エラー種別が InvalidInput ではない (reason={})",
+                error.reason,
+            );
+            assert!(
+                error
+                    .reason
+                    .contains("sample constant IV must be 16 bytes for the 'cbcs' scheme"),
+                "constant IV 長の検査とは別のエラーである (reason={})",
                 error.reason,
             );
         }

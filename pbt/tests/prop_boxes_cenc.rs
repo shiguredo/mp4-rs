@@ -115,13 +115,24 @@ fn arb_schm_box(ctx: &mut TestCaseContext) -> SchmBox {
 /// constant IV あり・なしの組み合わせを生成する。
 /// constant IV は `default_is_protected == 1 && default_per_sample_iv_size == 0` の場合だけ
 /// 持てるため、その条件を満たすときだけ付与する。
-fn arb_tenc_box(ctx: &mut TestCaseContext) -> TencBox {
+/// `scheme_type` が `Some(*b"cbcs")` の場合は constant IV を 16 バイトに固定する。
+fn arb_tenc_box(ctx: &mut TestCaseContext, scheme_type: Option<[u8; 4]>) -> TencBox {
     let default_is_protected: u8 = noprop::sample_u64_in(ctx, 0..=1) as u8;
     let use_constant_iv = default_is_protected == 1 && noprop::sample_bool(ctx);
     let (default_per_sample_iv_size, default_constant_iv): (u8, Option<Vec<u8>>) =
-        if use_constant_iv {
-            // constant IV は 8 バイトまたは 16 バイトでなければならない
-            let iv_len = if noprop::sample_bool(ctx) { 8 } else { 16 };
+        if default_is_protected == 0 {
+            // 保護されていないトラックの per-sample IV サイズは 0 でなければならない
+            (0, None)
+        } else if use_constant_iv {
+            // `cbcs` の constant IV は 16 バイトでなければならない。
+            // それ以外のスキームでは 8 バイトまたは 16 バイトを生成する
+            let iv_len = if scheme_type == Some(*b"cbcs") {
+                16
+            } else if noprop::sample_bool(ctx) {
+                8
+            } else {
+                16
+            };
             (0, Some(noprop::sample_bytes_vec(ctx, iv_len)))
         } else {
             // per-sample IV は 8 バイトまたは 16 バイトでなければならない
@@ -169,7 +180,7 @@ fn arb_unknown_box(ctx: &mut TestCaseContext) -> UnknownBox {
 /// CENC では `tenc` が必須なので常に持たせ、未知の子ボックスも一緒に生成する。
 fn arb_schi_box(ctx: &mut TestCaseContext) -> SchiBox {
     SchiBox {
-        tenc_box: Some(arb_tenc_box(ctx)),
+        tenc_box: Some(arb_tenc_box(ctx, None)),
         unknown_boxes: sample_vec(ctx, 0..3, arb_unknown_box),
     }
 }
@@ -184,7 +195,7 @@ fn uses_pattern_encryption(scheme_type: [u8; 4]) -> bool {
 /// `cens` / `cbcs` はパターン暗号化が必須なので version 1 のパラメーターを必ず付け、
 /// `cenc` / `cbc1` はパターン暗号化を禁止しているので付けない。
 fn arb_tenc_box_for_scheme(ctx: &mut TestCaseContext, scheme_type: [u8; 4]) -> TencBox {
-    let mut tenc = arb_tenc_box(ctx);
+    let mut tenc = arb_tenc_box(ctx, Some(scheme_type));
     if uses_pattern_encryption(scheme_type) {
         tenc.default_crypt_byte_block = Some(Uint::new(noprop::sample_u64_in(ctx, 0..=0x0F) as u8));
         tenc.default_skip_byte_block = Some(Uint::new(noprop::sample_u64_in(ctx, 0..=0x0F) as u8));
@@ -353,7 +364,7 @@ fn sinf_box_roundtrip() -> noprop::TestResult {
 fn tenc_box_roundtrip() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
     noprop::Runner::new(seed).run(CASES, |ctx| {
-        let tenc = arb_tenc_box(ctx);
+        let tenc = arb_tenc_box(ctx, None);
         let encoded = tenc.encode_to_vec().expect("Vec への書き込みは失敗しない");
         let (decoded, size) = TencBox::decode(&encoded)
             .expect("直前にエンコードした有効な TencBox は必ずデコードできる");

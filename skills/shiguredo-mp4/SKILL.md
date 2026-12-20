@@ -124,7 +124,7 @@ while let Ok(Some(sample)) = demuxer.next_sample() {
 
 鍵ローテーション (`seig` サンプルグループ) にも対応する。`traf` の `sbgp` の `group_description_index` を、track-level (`1..=0x10000`) または fragment-local (`0x10001` 以上) の `sgpd` のエントリーに解決し、サンプルごとの実効 KID と実効 constant IV を `Sample.encryption_info.kid` / `Sample.encryption_info.constant_iv` に設定する。`kid: None` / `constant_iv: None` は `tenc` の既定値を使うことを表し、既定値と同じ実効値は `None` に正規化される。track-level の `sbgp` は対象外でエラーになる。track fragment の `sbgp` は、`sample_count` の合計が `traf` のサンプル数と一致しなければならず、一致しない場合は `InvalidData` になる。
 
-`seig` による `is_protected` / IV サイズ / パターン暗号化パラメーターの上書きは対象外でエラーになる。`seig` のパターン値は `tenc` と一致しなければならない。`seig` の constant IV は `cbcs` のときだけ受け付け、`cbcs` の constant IV トラックでは KID と constant IV の切り替えに対応する。`cbcs` 以外のスキームの constant IV と、per-sample IV かつ `tenc` にパターン値を持つトラックの KID の切り替えは対象外でエラーになる。
+`seig` による `is_protected` / IV サイズ / パターン暗号化パラメーターの上書きは対象外でエラーになる。`seig` のパターン値は `tenc` と一致しなければならない。`seig` の constant IV は `cbcs` のときだけ受け付け、長さは 16 バイトでなければならない。`cbcs` の constant IV トラックでは KID と constant IV の切り替えに対応する。`cbcs` 以外のスキームの constant IV と、per-sample IV かつ `tenc` にパターン値を持つトラックの KID の切り替えは対象外でエラーになる。
 
 ```rust
 use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
@@ -243,7 +243,7 @@ while let Some(required) = detector.required_input() {
 | `composition_time_offset: Option<i64>` | PTS - DTS。負値は `i32::MIN..=-1`、非負値は `0..=u32::MAX` の範囲のみ |
 | `data_offset: u64` | ファイル内でのサンプルデータの開始位置。直前の `append_sample()` の位置と一致必須 (`PositionMismatch`) |
 | `data_size: usize` | サンプルデータのサイズ |
-| `encryption_info: Option<SampleEncryptionInfo>` | サンプル単位の CENC 暗号化情報。`Fmp4SegmentMuxer` は `tenc.default_is_protected = 1` のトラックで全サンプルに `Some` を要求して `senc` / `saiz` / `saio` を書き出し、`default_is_protected = 0` のトラックは `Some` を拒否する。`kid: Some` は実効 KID が `tenc.default_kid` と異なる場合だけ指定し、`Some(tenc.default_kid)` は `None` に正規化される。`constant_iv: Some` は実効 constant IV が `tenc.default_constant_iv` と異なる場合だけ指定し、同じ値は `None` に正規化される。KID または constant IV が切り替わるサンプルには、`tenc` と同じパターン値と実効 constant IV を持つ `sgpd` / `sbgp` を書き出す。KID の切り替えは per-sample IV かつ `tenc` にパターン値を持たないトラックと `cbcs` の constant IV トラックだけで許可する (`tenc` version 1 で 0 / 0 の場合はパターン値なしとして扱う)。`constant_iv: Some` は `cbcs` の constant IV トラックだけで許可し、長さは 8 / 16 バイトに限る。それ以外は `MuxError::EncodeError` になる。`Mp4FileMuxer` は `Some` を拒否する |
+| `encryption_info: Option<SampleEncryptionInfo>` | サンプル単位の CENC 暗号化情報。`Fmp4SegmentMuxer` は `tenc.default_is_protected = 1` のトラックで全サンプルに `Some` を要求して `senc` / `saiz` / `saio` を書き出し、`default_is_protected = 0` のトラックは `Some` を拒否する。`kid: Some` は実効 KID が `tenc.default_kid` と異なる場合だけ指定し、`Some(tenc.default_kid)` は `None` に正規化される。`constant_iv: Some` は実効 constant IV が `tenc.default_constant_iv` と異なる場合だけ指定し、同じ値は `None` に正規化される。KID または constant IV が切り替わるサンプルには、`tenc` と同じパターン値と実効 constant IV を持つ `sgpd` / `sbgp` を書き出す。KID の切り替えは per-sample IV かつ `tenc` にパターン値を持たないトラックと `cbcs` の constant IV トラックだけで許可する (`tenc` version 1 で 0 / 0 の場合はパターン値なしとして扱う)。`constant_iv: Some` は `cbcs` の constant IV トラックだけで許可し、長さは 16 バイトに限る。それ以外は `MuxError::EncodeError` になる。`Mp4FileMuxer` は `Some` を拒否する |
 
 注意点:
 

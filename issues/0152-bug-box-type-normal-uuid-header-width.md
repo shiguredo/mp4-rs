@@ -3,7 +3,7 @@
 - Created: 2026-11-24
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-box-type-normal-uuid
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-20
 
 ## 目的
 
@@ -17,8 +17,8 @@ ISO/IEC 14496-12 のボックスヘッダーの構文（0132 が引く 2015 年�
 
 - `BoxType` は公開 enum で、`Normal([u8; 4])` と `Uuid([u8; 16])` を持つ。`Normal` の 4 バイトの値は制限されておらず、`BoxType::Normal(*b"uuid")` も構築できる
 - `BoxType::external_size` は `Normal` に 4、`Uuid` に 20 を返す。`BoxHeader::external_size` と `BoxSize::with_payload_size` もこれに従い、`Normal(*b"uuid")` のヘッダーの幅を、usertype を含まない 8 バイト（32-bit の size）/ 16 バイト（largesize）として扱う
-- `impl Encode for BoxHeader` は、`Normal` なら 4 バイトの種別だけを書き、`Uuid` なら `uuid` と 16 バイトの usertype を書く。0132 で追加したサイズの下限の検査は `BoxHeader::external_size` を使うため、`Normal(*b"uuid")` は 8 バイト（largesize なら 16 バイト）以上のサイズで通る
-- `impl Decode for BoxHeader` は、種別が `uuid` なら続く 16 バイトを usertype として読み、`BoxType::Uuid` を返す。decode が `BoxType::Normal(*b"uuid")` を返すことはない
+- `impl Encode for BoxHeader` は、`Normal` なら 4 バイトの種別だけを書き、`Uuid` なら `uuid` と 16 バイトの usertype を書く。フィールドの順序は 0095 で修正済みの size、type、largesize、usertype である。0132 で追加したサイズの下限の検査は `BoxHeader::external_size` を使うため、`Normal(*b"uuid")` は 8 バイト（largesize なら 16 バイト）以上のサイズで通る
+- `impl Decode for BoxHeader` は、0095 で修正済みの順序（size、type、largesize、usertype）で読み、種別が `uuid` なら size が 1 のときは largesize の後に続く 16 バイトを、そうでなければ種別の後に続く 16 バイトを usertype として読んで `BoxType::Uuid` を返す。decode が `BoxType::Normal(*b"uuid")` を返すことはない
 
 `src/boxes.rs` の `UnknownBox::encode` は、`BoxHeader::external_size` と `payload.len()` の合計が宣言サイズと一致すれば、`BoxHeader::encode` でヘッダーを書いてからペイロードを書く。このため、`Normal(*b"uuid")` の `UnknownBox` も、`BoxSize::with_payload_size` で求めたサイズなら書き出される。
 
@@ -53,27 +53,31 @@ assert_ne!(decoded, b);
 
 - 2 では、ペイロードの先頭 16 バイトが usertype として読まれ、種別が `BoxType::Uuid` に、ヘッダーの幅が 8 バイトから 24 バイトに、ペイロードが 20 バイトから 4 バイトに変わる
 - ペイロードが 16 バイト未満なら、2 の decode は `InsufficientBuffer` になる（ペイロード 4 バイトで確認）
-- `BoxSize::U64` でも usertype のない `uuid` ヘッダーが書き出される。読み直した結果は usertype と largesize を読む順序に依存し、その順序は 0095 で変わる（今の順序では、ペイロード 20 バイトの未知ボックスの decode が `InsufficientBuffer` になる）
+- `BoxSize::U64` でも usertype のない `uuid` ヘッダーが書き出される。0095 で修正済みの現在の順序（size、type、largesize、usertype）では、decode は largesize を読んだ後に payload の先頭 16 バイトを usertype として読む。payload が 16 バイト以上なら `BoxType::Uuid` として成功し、16 バイト未満なら `InsufficientBuffer` になる
 - `BoxSize::VARIABLE_SIZE` でも、`[0, 0, 0, 0, 117, 117, 105, 100]` が書き出される
 
-`Normal(*b"uuid")` は利用者が値を組み立てたときにだけ現れる。wasm では、`crates/wasm/src/boxes.rs` の `parse_unknown_boxes` が JSON の 4 バイトの種別 `uuid` を拒否するため現れない。
+`Normal(*b"uuid")` は利用者が値を組み立てたときにだけ現れる。wasm では、`wasm/src/sample_entry.rs` の `parse_unknown_boxes` が JSON の 4 バイトの種別 `uuid` を拒否するため現れない。
 
-PBT の生成器のうち、`pbt/tests/prop_basic_types.rs` の `arb_box_type_normal` と、`pbt/tests/prop_additional_boxes.rs` の `arb_unknown_box` / `unknown_box_roundtrip` の種別の生成は、任意の 4 バイトを `BoxType::Normal` にしており、`uuid` を除外していない（引く確率は 2^-32）。`pbt/tests/prop_fmp4_segment_mux_demux.rs` の `arb_skippable_box` は `uuid` を棄却している。
+PBT の生成器のうち、`pbt/tests/prop_basic_types.rs` の `arb_box_type_normal`、`pbt/tests/prop_additional_boxes.rs` の `arb_unknown_box` と `unknown_box_roundtrip` の種別の生成、`pbt/tests/prop_boxes_cenc.rs` の `arb_unknown_box` は、任意の 4 バイトを `BoxType::Normal` にしており、`uuid` を除外していない（引く確率は最大 2^-32。`unknown_box_roundtrip` は Normal と Uuid を半々に選ぶため 2^-33）。`pbt/tests/prop_fmp4_segment_mux_demux.rs` の `arb_skippable_box` は、16 バイトの usertype を持つ `uuid` を生成する枝を持ち、任意の 4CC を引く枝では `uuid` を拒否している。
 
 ## 設計方針
 
 - `impl Encode for BoxHeader` で、書き込む前に `BoxType::Normal(*b"uuid")` を `ErrorKind::InvalidInput` として拒否する。サイズの下限の検査と同じく、バッファの長さによってエラー種別が変わらないよう、書き込む前に検査する。`BoxSize::VARIABLE_SIZE` / `BoxSize::LARGE_VARIABLE_SIZE` を含め、サイズによらず拒否する
 - `UnknownBox::encode` などヘッダーを書くボックスの encode は、ペイロードより先に `BoxHeader::encode` を呼ぶため、同じ検査で拒否される
-- エラーの理由と `BoxType::Normal` の doc に、`uuid` の種別は `BoxType::Uuid` で表すことを書く。仕様の根拠（ISO/IEC 14496-12 の 4.2）と、将来の改訂で変わる可能性があることをコードコメントに書く
+- エラーの理由と `BoxType::Normal` の doc に、`uuid` の種別は `BoxType::Uuid` で表すことを書く。`BoxType::Normal(*b"uuid")` は構築できるが、encode で `InvalidInput` になることも併記する。仕様の根拠（ISO/IEC 14496-12:2022 の 4.2.2。2015 年版の 4.2 も同様）と、将来の改訂で変わる可能性があることをコードコメントに書く
+- `BoxHeader::box_size` の公開 doc、`impl Encode for BoxHeader` のコメント、`UnknownBox::box_size` の公開 doc、`UnknownBox::encode` のコメント、`pbt/tests/prop_basic_types.rs` の `arb_box_size_from_header_size` の doc コメントが、`Normal(*b"uuid")` はサイズ 0 でも拒否されることを反映するよう更新する
 - decode は `Normal(*b"uuid")` を返さないため、decode した値を encode し直す経路には影響しない。wasm の挙動も変わらない
 - `BoxType::external_size` / `BoxHeader::external_size` / `BoxSize::with_payload_size` は変えない
-- 上記の PBT の生成器 3 箇所で、`uuid` を生成しないようにする（`arb_skippable_box` と同じく棄却する）
-- usertype と largesize を読み書きする順序は 0095 の対象であり、本 issue では変えない。本 issue の変更は `BoxType::Uuid` のヘッダーのバイト列を変えないため、0095 とどちらを先に直しても他方の内容は変わらない
+- 上記の PBT の生成器 4 箇所で、`uuid` を生成しないようにする（`arb_skippable_box` の任意 4CC の枝と同じく、`uuid` を生成しない）。`arb_skippable_box` は 0095 で `uuid` を 16 バイトの usertype 付きで明示的に生成する枝を持つため変更しない
+- usertype と largesize の順序は 0095 で修正済みであり、本 issue では変えない。本 issue の変更は `BoxType::Uuid` のヘッダーのバイト列を変えない
 
 ## 完了条件
 
-- `tests/test_basic_types.rs` で、`BoxType::Normal(*b"uuid")` の `BoxHeader` が、`BoxSize::U32` / `BoxSize::U64` / `BoxSize::VARIABLE_SIZE` / `BoxSize::LARGE_VARIABLE_SIZE` のいずれでも、`encode_to_vec` と空のバッファへの `encode` の両方で `ErrorKind::InvalidInput` を返す
-- `tests/test_boxes.rs` で、`BoxSize::with_payload_size` で求めたサイズを持つ `BoxType::Normal(*b"uuid")` の `UnknownBox` の encode が `ErrorKind::InvalidInput` を返す
-- `arb_box_type_normal` / `arb_unknown_box` / `unknown_box_roundtrip` の生成器が `uuid` を生成しない
-- 既存の `BoxHeader` / `UnknownBox` のラウンドトリップの PBT が引き続き成功する
+- `tests/test_basic_types.rs` で、`BoxType::Normal(*b"uuid")` の `BoxHeader` が、`BoxSize::U32(8)` / `BoxSize::U64(16)` / `BoxSize::VARIABLE_SIZE` / `BoxSize::LARGE_VARIABLE_SIZE` のいずれでも、`encode_to_vec` と空のバッファへの `encode` の両方で `ErrorKind::InvalidInput` を返す。`BoxSize::U32(8)` と `BoxSize::U64(16)` はヘッダー幅ちょうどにして、サイズの下限の検査ではなく `Normal(*b"uuid")` の拒否で `InvalidInput` になることを確かめる
+- `tests/test_boxes.rs` で、`BoxSize::with_payload_size` で求めたサイズを持つ `BoxType::Normal(*b"uuid")` の `UnknownBox` の encode が、`encode_to_vec` と空のバッファへの `encode` の両方で `ErrorKind::InvalidInput` を返す
+- `arb_box_type_normal`、`pbt/tests/prop_additional_boxes.rs` の `arb_unknown_box` と `unknown_box_roundtrip` の種別生成、`pbt/tests/prop_boxes_cenc.rs` の `arb_unknown_box` が `uuid` を生成しない
+- 既存の `BoxHeader` / `UnknownBox` のラウンドトリップの PBT（`schi_box_roundtrip` を含む）が引き続き成功する
+- `BoxHeader::box_size` の doc、`impl Encode for BoxHeader` のコメント、`UnknownBox::box_size` の doc、`UnknownBox::encode` のコメント、`arb_box_size_from_header_size` の doc コメント、`BoxType::Normal` の doc が新しい検査に合わせて更新されている
+- `tests/test_basic_types.rs` と `tests/test_boxes.rs` の `//!` のエラーパスの一覧に、`BoxType::Normal(*b"uuid")` の拒否を追加する
+- `CHANGES.md` の `## develop` に `[FIX]` を追加する。`BoxHeader::encode` が `BoxType::Normal(*b"uuid")` を `ErrorKind::InvalidInput` で拒否するようになることを記載する。あわせて既存の 0132 の `[CHANGE]` エントリの「`BoxSize::VARIABLE_SIZE` と `BoxSize::LARGE_VARIABLE_SIZE` は、これまでどおり `box_type` を問わず書き込める」を、`BoxType::Normal(*b"uuid")` を除く旨に修正する
 - `cargo test --workspace` が成功する

@@ -149,7 +149,12 @@ fn arb_tenc_box(ctx: &mut TestCaseContext) -> TencBox {
 
 /// UnknownBox を生成する
 fn arb_unknown_box(ctx: &mut TestCaseContext) -> UnknownBox {
-    let box_type = noprop::sample_bytes::<4>(ctx);
+    // `uuid` は `BoxType::Uuid` で表し、`BoxType::Normal(*b"uuid")` は encode で拒否されるため生成しない。
+    // `uuid` を引く確率は 2^-32 なので、最大 4 回の局所試行で実質確実に別の値を得られる
+    let box_type = noprop::sample_with_rejection(ctx, 4, |ctx| {
+        let box_type = noprop::sample_bytes::<4>(ctx);
+        (box_type != *b"uuid").then_some(box_type)
+    });
     let payload = sample_bytes_vec_in(ctx, 0..=32);
     UnknownBox {
         box_type: BoxType::Normal(box_type),

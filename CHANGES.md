@@ -117,7 +117,7 @@
     - 呼び出し側は `?` などで `Result` を扱う必要がある
     - 総サイズが `u64` に収まる場合は、これまでの戻り値と同じ `BoxSize` を `Ok` で返す
   - `BoxHeader::encode` は、`box_size` が 0 以外で、そのヘッダー自身のバイト数に満たない場合（`BoxSize::U32(1)` を含む）に、バッファの長さにかかわらず `ErrorKind::InvalidInput` を返す。これまでは、バッファの長さが足りる場合、その値のまま書き出していた
-    - `BoxSize::VARIABLE_SIZE` と `BoxSize::LARGE_VARIABLE_SIZE` は、これまでどおり `box_type` を問わず書き込める
+    - `BoxSize::VARIABLE_SIZE` と `BoxSize::LARGE_VARIABLE_SIZE` は、`BoxType::Normal(*b"uuid")` の場合を除き、これまでどおり書き込める
   - `UnknownBox::encode` は、`box_size` が `BoxSize::VARIABLE_SIZE` 以外で、その形式と `box_type` から決まるヘッダーのバイト数と `payload` の長さの合計に一致しない場合（`BoxSize::LARGE_VARIABLE_SIZE` を含む）に、バッファの長さにかかわらず `ErrorKind::InvalidInput` を返す。これまでは、バッファの長さが足りる場合、宣言サイズがヘッダーとペイロードの長さの合計と食い違うボックスを書き出していた
     - `box_size` の形式（`BoxSize::U32` / `BoxSize::U64`）は選び直さない
     - `payload` を変更した `UnknownBox` を encode する場合は、`BoxSize::with_payload_size` などで `box_size` も設定し直す必要がある
@@ -413,6 +413,10 @@
   - ほかのディスクリプターと同じく、入力不足のエラー種別にそろえる
   - 単体の `DecoderSpecificInfo::decode` では、ペイロード不足のエラーの理由がなくなり、ペイロード不足とタグ不一致でエラーの位置が変わる
   - `DecoderConfigDescriptor` の子の `DecoderSpecificInfo` が親の宣言されたペイロードを超える場合は、引き続き `ErrorKind::InvalidData` を返し、エラーの理由と位置が変わる
+  - @voluntas
+- [FIX] `BoxHeader::encode` が `BoxType::Normal(*b"uuid")` を `ErrorKind::InvalidInput` で拒否するようになる
+  - `uuid` の種別は `BoxType::Uuid` で表し、usertype のない `uuid` ヘッダーを書き出さないようにする
+  - `UnknownBox` などヘッダーを書くボックスの encode も、同じ検査で `ErrorKind::InvalidInput` を返す
   - @voluntas
 
 ### misc

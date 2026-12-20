@@ -3,8 +3,8 @@
 //! 正常系のラウンドトリップは `pbt/tests/prop_basic_types.rs` が担う。
 //! 本ファイルは PBT で安定して狙いにくい `decode_header_and_payload` の
 //! size=0 / largesize=0 / サイズ下限 / バッファ不足の挙動、`BoxHeader::encode` のサイズ下限と
-//! `BoxSize::with_payload_size` の総サイズのオーバーフローのエラーパス、および
-//! `LanguageCode` / `Utf8String::Default` の境界値を固定する。
+//! `BoxType::Normal(*b"uuid")` の拒否、`BoxSize::with_payload_size` の総サイズのオーバーフローの
+//! エラーパス、および `LanguageCode` / `Utf8String::Default` の境界値を固定する。
 
 mod decode_header_and_payload_size_zero {
     use shiguredo_mp4::{BoxHeader, BoxSize, BoxType, ErrorKind};
@@ -267,6 +267,35 @@ mod box_header_encode_size_limits {
                     box_size: BoxSize::U64(size),
                 });
             }
+        }
+    }
+
+    /// `BoxType::Normal(*b"uuid")` のヘッダーは、サイズの形式によらず拒否されること
+    ///
+    /// `BoxSize::U32(8)` と `BoxSize::U64(16)` は通常型のヘッダー幅ちょうどなので、
+    /// サイズの下限の検査ではなく `BoxType::Normal(*b"uuid")` の拒否で `InvalidInput` になる。
+    /// `BoxSize::VARIABLE_SIZE` と `BoxSize::LARGE_VARIABLE_SIZE` はサイズの下限の検査の対象外になる。
+    #[test]
+    fn rejects_normal_uuid_type() {
+        for box_size in [
+            BoxSize::U32(8),
+            BoxSize::U64(16),
+            BoxSize::VARIABLE_SIZE,
+            BoxSize::LARGE_VARIABLE_SIZE,
+        ] {
+            let header = BoxHeader {
+                box_type: BoxType::Normal(*b"uuid"),
+                box_size,
+            };
+            assert_encode_rejected(header);
+            let err = header
+                .encode_to_vec()
+                .expect_err("BoxType::Normal(*b\"uuid\") のヘッダーがエンコードされた");
+            assert!(
+                err.reason.contains("uuid"),
+                "エラーの理由に uuid が含まれない (reason={})",
+                err.reason
+            );
         }
     }
 }

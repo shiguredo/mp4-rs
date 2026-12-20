@@ -45,8 +45,14 @@ fn arb_bit_position(ctx: &mut TestCaseContext) -> usize {
 }
 
 /// BoxType::Normal 用の 4 バイト値を生成する
+///
+/// `uuid` は `BoxType::Uuid` で表し、`BoxType::Normal(*b"uuid")` は encode で拒否されるため生成しない
+/// `uuid` を引く確率は 2^-32 なので、最大 4 回の局所試行で実質確実に別の値を得られる
 fn arb_box_type_normal(ctx: &mut TestCaseContext) -> [u8; 4] {
-    noprop::sample_bytes::<4>(ctx)
+    noprop::sample_with_rejection(ctx, 4, |ctx| {
+        let box_type = noprop::sample_bytes::<4>(ctx);
+        (box_type != *b"uuid").then_some(box_type)
+    })
 }
 
 /// BoxType::Uuid 用の 16 バイト値を生成する
@@ -391,7 +397,7 @@ fn box_size_with_payload_size() -> noprop::TestResult {
 fn assert_box_header_roundtrip(header: BoxHeader, expected_len: usize) {
     let encoded = header
         .encode_to_vec()
-        .expect("0 またはヘッダー幅以上のサイズを持つヘッダーは必ずエンコードできる");
+        .expect("0 またはヘッダー幅以上のサイズを持ち、BoxType::Normal(*b\"uuid\") でないヘッダーは必ずエンコードできる");
     assert_eq!(
         encoded.len(),
         expected_len,
@@ -407,8 +413,8 @@ fn assert_box_header_roundtrip(header: BoxHeader, expected_len: usize) {
 /// 0、またはヘッダー幅 `header_size` 以上 `max` 以下のボックスサイズを生成する
 ///
 /// 境界値として、0（`BoxSize::VARIABLE_SIZE` / `BoxSize::LARGE_VARIABLE_SIZE`）、エンコードで
-/// 拒否されない 0 以外の最小値であるヘッダー幅、`max` を混ぜる。0 は種別を問わずエンコードでき、
-/// `BoxHeader::decode` も値として受理するため、往復の性質が成り立つ
+/// 拒否されない 0 以外の最小値であるヘッダー幅、`max` を混ぜる。0 は `BoxType::Normal(*b"uuid")` を
+/// 除いて種別を問わずエンコードでき、`BoxHeader::decode` も値として受理するため、往復の性質が成り立つ
 fn arb_box_size_from_header_size(ctx: &mut TestCaseContext, header_size: u64, max: u64) -> u64 {
     noprop::sample_with_boundaries(
         ctx,

@@ -98,7 +98,10 @@ pub struct BoxHeader {
     /// 0 以外の値が、このヘッダー自身のバイト数（[`BoxHeader::external_size`]）に満たない場合、
     /// [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
     /// 32-bit の `size` フィールドの 1（`BoxSize::U32(1)`）もこれに当たる。
-    /// 0（[`BoxSize::VARIABLE_SIZE`] / [`BoxSize::LARGE_VARIABLE_SIZE`]）は種別を問わず書き込める。
+    /// 0（[`BoxSize::VARIABLE_SIZE`] / [`BoxSize::LARGE_VARIABLE_SIZE`]）は
+    /// `BoxType::Normal(*b"uuid")` を除いて書き込める。
+    /// `box_type` が `BoxType::Normal(*b"uuid")` の場合は、サイズによらず
+    /// [`Encode::encode`] が [`crate::ErrorKind::InvalidInput`] を返す。
     pub box_size: BoxSize,
 }
 
@@ -198,14 +201,23 @@ impl Encode for BoxHeader {
         // 0 以外でヘッダー自身の幅に満たない値（32-bit の size の 1 を含む）は正しいボックスのサイズにならないため、拒否する。
         // 検査は、バッファの長さによってエラー種別が変わらないよう、書き込む前に行う。
         // 0（`BoxSize::VARIABLE_SIZE` / `BoxSize::LARGE_VARIABLE_SIZE`）は、ファイル末尾の可変長のボックスや、
-        // 後でサイズを確定するヘッダーのために、種別を問わず書き込めるようにする。
-        // なお、ここでの扱いは ISO/IEC 14496-12:2015 に基づくものであり、将来の改訂で変わる可能性がある。
+        // 後でサイズを確定するヘッダーのために、`BoxType::Normal(*b"uuid")` を除いて書き込めるようにする。
+        // なお、ここでの扱いは ISO/IEC 14496-12:2015 の 4.2 と 2022 年版の 4.2.2 に基づくものであり、
+        // 将来の改訂で変わる可能性がある。
         let box_size = self.box_size.get();
         let header_size = self.external_size() as u64;
         if box_size != 0 && box_size < header_size {
             return Err(Error::invalid_input(format!(
                 "Too small box size: actual={box_size}, expected={header_size} or more"
             )));
+        }
+        // ISO/IEC 14496-12:2022 の 4.2.2 は、type が uuid のときは必ず 16 バイトの usertype が続くと定めている
+        // （2015 年版の 4.2 も同様）。`BoxType::Normal(*b"uuid")` は usertype を持たないヘッダーを
+        // 書き出してしまうため、サイズによらず拒否する。
+        if self.box_type == BoxType::Normal(*b"uuid") {
+            return Err(Error::invalid_input(
+                "Box type `uuid` must use BoxType::Uuid with a 16-byte usertype",
+            ));
         }
 
         // ボックスヘッダーのフィールド順は ISO/IEC 14496-12:2022 の 4.2.2 にある
@@ -427,7 +439,8 @@ impl BoxSize {
     /// エンコード用の特別な値（`size==1` + `largesize==0`）。64-bit サイズ符号化でヘッダー幅を確保する
     ///
     /// 後でサイズを確定するヘッダーとして [`BoxHeader`] の encode で書き込むための値であり、
-    /// 完成したボックスのサイズではない。[`UnknownBox`][crate::boxes::UnknownBox] の `box_size` に指定すると、
+    /// 完成したボックスのサイズではない。`BoxType::Normal(*b"uuid")` の場合は書き込めない。
+    /// [`UnknownBox`][crate::boxes::UnknownBox] の `box_size` に指定すると、
     /// [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
     ///
     /// デコードでは [`BoxHeader::decode_header_and_payload`] が可変長としては扱わずエラーにする
@@ -488,6 +501,11 @@ impl BoxSize {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BoxType {
     /// 四文字で表現される通常のボックス種別
+    ///
+    /// `uuid` の種別は [`BoxType::Uuid`] で表す。`BoxType::Normal(*b"uuid")` は構築できるが、
+    /// usertype を持たない `uuid` のヘッダーを書き出さないよう、`BoxHeader` と
+    /// [`crate::boxes::UnknownBox`] の [`crate::Encode::encode`] は
+    /// [`crate::ErrorKind::InvalidInput`] を返す。
     Normal([u8; 4]),
 
     /// UUID 形式のボックス種別

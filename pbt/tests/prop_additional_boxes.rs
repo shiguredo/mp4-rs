@@ -270,7 +270,12 @@ fn arb_utf8_string(ctx: &mut TestCaseContext) -> String {
 /// 必須子ボックスを持たない SampleEntry（例: StppBox）で子ボックス経路を
 /// PBT でカバーするために使う
 fn arb_unknown_box(ctx: &mut TestCaseContext) -> UnknownBox {
-    let box_type = noprop::sample_bytes::<4>(ctx);
+    // `uuid` は `BoxType::Uuid` で表し、`BoxType::Normal(*b"uuid")` は encode で拒否されるため生成しない。
+    // `uuid` を引く確率は 2^-32 なので、最大 4 回の局所試行で実質確実に別の値を得られる
+    let box_type = noprop::sample_with_rejection(ctx, 4, |ctx| {
+        let box_type = noprop::sample_bytes::<4>(ctx);
+        (box_type != *b"uuid").then_some(box_type)
+    });
     let payload_len = noprop::sample_usize_in(ctx, 0..64);
     let payload = noprop::sample_bytes_vec(ctx, payload_len);
     UnknownBox {
@@ -519,7 +524,14 @@ fn unknown_box_roundtrip() -> noprop::TestResult {
     noprop::Runner::new(seed).run(CASES, |ctx| {
         // 32-bit の size を使うヘッダーと largesize を使うヘッダーのバイト数
         let (box_type, compact_header_size, large_header_size) = if noprop::sample_bool(ctx) {
-            (BoxType::Normal(noprop::sample_bytes::<4>(ctx)), 8, 16)
+            // `uuid` は `BoxType::Uuid` で表し、`BoxType::Normal(*b"uuid")` は encode で拒否されるため生成しない。
+            // Normal と Uuid を半々に選ぶため、`uuid` を引く確率は 2^-33。
+            // 最大 4 回の局所試行で実質確実に別の値を得られる
+            let box_type = noprop::sample_with_rejection(ctx, 4, |ctx| {
+                let box_type = noprop::sample_bytes::<4>(ctx);
+                (box_type != *b"uuid").then_some(box_type)
+            });
+            (BoxType::Normal(box_type), 8, 16)
         } else {
             (BoxType::Uuid(noprop::sample_bytes::<16>(ctx)), 24, 32)
         };

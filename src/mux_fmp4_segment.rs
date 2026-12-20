@@ -203,6 +203,11 @@ impl SegmentMuxerOptions {
 struct TrackEntry {
     track_kind: TrackKind,
     timescale: NonZeroU32,
+    /// このトラックで観測したサンプルエントリー
+    ///
+    /// 字幕トラックでは、すべてのエントリーが先頭エントリーと同じ
+    /// ハンドラー種別とメディアヘッダーの組を持つ。組が異なるエントリーは
+    /// `resolve_segment_tracks` が追加前に拒否する。
     sample_entries: Vec<SampleEntry>,
     track_id: u32,
     /// 累積デコード時間（タイムスケール単位）
@@ -581,6 +586,10 @@ impl Fmp4SegmentMuxer {
     /// `mdat` payload 領域内に連続して配置されている必要がある。
     /// トラック間の payload 配置順は `data_offset` に従って決定される。
     ///
+    /// 字幕トラックで、既存の先頭サンプルエントリーとハンドラー種別ないし
+    /// メディアヘッダーが異なるサンプルエントリーを渡した場合は
+    /// [`MuxError::MixedSampleEntries`] を返し、内部状態を変更しない。
+    ///
     /// 返り値に含まれるのは `styp`（指定時のみ）と `moof` と `mdat` ヘッダーのみであり、
     /// `mdat` payload そのものは含まれない。
     /// 呼び出し側は、返り値の直後に `samples` が参照する payload 群を
@@ -681,6 +690,10 @@ impl Fmp4SegmentMuxer {
     /// このメソッドで生成した sidx 付きセグメントを初期化セグメントの後ろに並べたファイル配置において、
     /// [`mfra_bytes()`](Self::mfra_bytes) が返す `tfra.moof_offset` は、
     /// `styp` を指定した場合はそのサイズも含めた実際の `moof` 位置と整合する。
+    ///
+    /// 字幕トラックで、既存の先頭サンプルエントリーとハンドラー種別ないし
+    /// メディアヘッダーが異なるサンプルエントリーを渡した場合は
+    /// [`MuxError::MixedSampleEntries`] を返し、内部状態を変更しない。
     pub fn create_media_segment_metadata_with_sidx(
         &mut self,
         samples: &[Sample],
@@ -2125,6 +2138,17 @@ fn resolve_segment_tracks(
                 {
                     Some(index) => index,
                     None => {
+                        // 字幕トラックの `hdlr` とメディアヘッダーは `build_init_trak` が
+                        // 先頭サンプルエントリーだけで決めるため、先頭と組が異なる
+                        // サンプルエントリーを追加すると `stsd` とトラック属性が食い違う。
+                        // `sample_entries` に追加する前に拒否して、状態を変更しない
+                        if track.track_kind == TrackKind::Subtitle
+                            && let Some(first_entry) = track.sample_entries.first()
+                            && subtitle_trak_attributes(first_entry)
+                                != subtitle_trak_attributes(sample_entry)
+                        {
+                            return Err(MuxError::MixedSampleEntries { track_kind });
+                        }
                         track.sample_entries.push(sample_entry.clone());
                         track.sample_entries.len() - 1
                     }
@@ -2397,7 +2421,9 @@ pub(crate) fn derive_trak_attributes(
 /// `hdlr` と `minf.media_header` はトラック単位で 1 つしか持てないため、
 /// 1 つのトラック内でこの組が異なるサンプルエントリーが混在すると、
 /// `stsd` には両方が並ぶ一方でトラック側の属性は片方に固定され、規格上整合しなくなる。
-/// 呼び出し側はこの戻り値同士を突き合わせて混在を検出する
+/// [`Mp4FileMuxer::append_sample()`](crate::mux::Mp4FileMuxer::append_sample) と
+/// `resolve_segment_tracks` は、この戻り値同士を先頭サンプルエントリーとの比較に使い、
+/// 組が異なるサンプルエントリーの追加を `MuxError::MixedSampleEntries` で拒否する
 pub(crate) fn subtitle_trak_attributes(sample_entry: &SampleEntry) -> ([u8; 4], MediaHeader) {
     match sample_entry {
         SampleEntry::Stpp(_) => (HdlrBox::HANDLER_TYPE_SUBT, MediaHeader::Sthd(SthdBox)),

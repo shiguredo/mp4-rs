@@ -532,6 +532,23 @@ mod tenc_error_tests {
             "per-sample IV なのに constant IV あり",
         );
     }
+
+    /// TencBox: `default_is_protected == 0` で `default_per_sample_iv_size` が 8 / 16 の場合の
+    /// エンコードが InvalidInput になること
+    #[test]
+    fn tenc_box_unprotected_with_per_sample_iv_size_encode_is_invalid_input() {
+        for iv_size in [8, 16] {
+            assert_encode_invalid_input(
+                &TencBox {
+                    default_is_protected: 0,
+                    default_per_sample_iv_size: iv_size,
+                    ..base_tenc_box()
+                },
+                "default_is_protected 0 requires default_per_sample_iv_size 0",
+                &format!("default_is_protected=0, default_per_sample_iv_size={iv_size}"),
+            );
+        }
+    }
 }
 
 // ===== TencBox のデコードエラーテスト =====
@@ -652,6 +669,35 @@ mod tenc_decode_error_tests {
     fn tenc_box_trailing_bytes_decode_is_invalid_data() {
         let buf = build_tenc_bytes(0, None, 1, 8, None, &[0xAA]);
         assert_decode_invalid_data(&buf, "trailing bytes", "末尾バイトあり");
+    }
+
+    /// TencBox: `default_constant_iv` のサイズバイトが無い場合のデコードが
+    /// InsufficientBuffer になること
+    #[test]
+    fn tenc_box_missing_constant_iv_size_byte_decode_is_insufficient_buffer() {
+        let buf = build_tenc_bytes(0, None, 1, 0, None, &[]);
+        let err = TencBox::decode(&buf)
+            .expect_err("constant IV のサイズバイトが無い tenc のデコードが成功した");
+        assert_eq!(
+            err.kind,
+            ErrorKind::InsufficientBuffer,
+            "エラー種別が InsufficientBuffer ではない (reason={})",
+            err.reason,
+        );
+    }
+
+    /// TencBox: `default_is_protected == 0` で `default_per_sample_iv_size` が 8 / 16 の場合の
+    /// デコードが InvalidData になること
+    #[test]
+    fn tenc_box_unprotected_with_per_sample_iv_size_decode_is_invalid_data() {
+        for iv_size in [8, 16] {
+            let buf = build_tenc_bytes(0, None, 0, iv_size, None, &[]);
+            assert_decode_invalid_data(
+                &buf,
+                "default_is_protected 0 requires default_per_sample_iv_size 0",
+                &format!("default_is_protected=0, default_per_sample_iv_size={iv_size}"),
+            );
+        }
     }
 }
 
@@ -1063,6 +1109,94 @@ mod sinf_tests {
             },
             schm_box: Some(make_schm_box(*b"piff")),
             schi_box: Some(make_schi_box(Some(make_tenc_box(None)))),
+            unknown_boxes: Vec::new(),
+        };
+        let encoded = sinf.encode_to_vec().expect("Vec への書き込みは失敗しない");
+        let (decoded, size) = SinfBox::decode(&encoded).expect("有効な sinf はデコードできる");
+        assert_eq!(size, encoded.len());
+        assert_eq!(decoded, sinf);
+    }
+
+    /// `cbcs` の `tenc` で `default_constant_iv` が 8 バイトの場合のエンコードが
+    /// InvalidInput になること
+    #[test]
+    fn sinf_box_cbcs_short_constant_iv_encode_is_invalid_input() {
+        let tenc_box = TencBox {
+            default_is_protected: 1,
+            default_per_sample_iv_size: 0,
+            default_kid: [0x00; 16],
+            default_constant_iv: Some(vec![0x77; 8]),
+            default_crypt_byte_block: Some(Uint::new(1)),
+            default_skip_byte_block: Some(Uint::new(9)),
+        };
+        let sinf = SinfBox {
+            frma_box: FrmaBox {
+                data_format: *b"avc1",
+            },
+            schm_box: Some(make_schm_box(*b"cbcs")),
+            schi_box: Some(make_schi_box(Some(tenc_box))),
+            unknown_boxes: Vec::new(),
+        };
+        let err = sinf
+            .encode_to_vec()
+            .expect_err("cbcs の 8 バイト constant IV を受け付けてしまった");
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidInput,
+            "エラー種別が InvalidInput ではない (reason={})",
+            err.reason,
+        );
+        assert!(
+            err.reason
+                .contains("default_constant_iv must be 16 bytes for the 'cbcs' scheme"),
+            "constant IV 長の検査とは別のエラーである (reason={})",
+            err.reason,
+        );
+    }
+
+    /// `cbcs` の `tenc` で `default_constant_iv` が 8 バイトの場合のデコードが
+    /// InvalidData になること
+    #[test]
+    fn sinf_box_cbcs_short_constant_iv_decode_is_invalid_data() {
+        let tenc_box = TencBox {
+            default_is_protected: 1,
+            default_per_sample_iv_size: 0,
+            default_kid: [0x00; 16],
+            default_constant_iv: Some(vec![0x77; 8]),
+            default_crypt_byte_block: Some(Uint::new(1)),
+            default_skip_byte_block: Some(Uint::new(9)),
+        };
+        let buf = build_sinf_box(&[
+            encode_frma_box(),
+            encode_schm_box(*b"cbcs"),
+            make_schi_box(Some(tenc_box))
+                .encode_to_vec()
+                .expect("テスト用の SchiBox はエンコードできる"),
+        ]);
+        assert_decode_invalid_data(
+            &buf,
+            "default_constant_iv must be 16 bytes for the 'cbcs' scheme",
+            "cbcs の 8 バイト constant IV",
+        );
+    }
+
+    /// `cbcs` の `tenc` で `default_constant_iv` が 16 バイトの場合の往復
+    #[test]
+    fn sinf_box_cbcs_constant_iv_16_bytes_roundtrip() {
+        let tenc_box = TencBox {
+            default_is_protected: 1,
+            default_per_sample_iv_size: 0,
+            default_kid: [0x00; 16],
+            default_constant_iv: Some(vec![0x77; 16]),
+            default_crypt_byte_block: Some(Uint::new(1)),
+            default_skip_byte_block: Some(Uint::new(9)),
+        };
+        let sinf = SinfBox {
+            frma_box: FrmaBox {
+                data_format: *b"avc1",
+            },
+            schm_box: Some(make_schm_box(*b"cbcs")),
+            schi_box: Some(make_schi_box(Some(tenc_box))),
             unknown_boxes: Vec::new(),
         };
         let encoded = sinf.encode_to_vec().expect("Vec への書き込みは失敗しない");

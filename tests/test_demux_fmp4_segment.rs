@@ -2127,6 +2127,8 @@ fn remove_all_sample_aux_info(segment: &[u8]) -> Vec<u8> {
 }
 
 /// init セグメントの `tenc.default_is_protected` を書き換える
+///
+/// `default_is_protected = 0` の場合は `default_per_sample_iv_size` も 0 にする
 fn rewrite_init_tenc_default_is_protected(
     init_segment: &[u8],
     default_is_protected: u8,
@@ -2148,6 +2150,9 @@ fn rewrite_init_tenc_default_is_protected(
         .as_mut()
         .expect("encv の schi に tenc がある");
     tenc_box.default_is_protected = default_is_protected;
+    if default_is_protected == 0 {
+        tenc_box.default_per_sample_iv_size = 0;
+    }
 
     let mut result = ftyp_box
         .encode_to_vec()
@@ -2314,7 +2319,7 @@ fn demuxes_encryption_info_from_saiz_and_saio() {
 #[test]
 fn clear_track_without_sai_returns_no_encryption_info() {
     let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
-        create_encv_sample_entry_with_tenc(*b"cenc", 0, 16, None),
+        create_encv_sample_entry_with_tenc(*b"cenc", 0, 0, None),
         vec![None],
     );
 
@@ -3030,10 +3035,10 @@ fn seig_per_sample_iv_size_mismatch_is_unsupported() {
 /// (KID と constant IV) になることも確認する。
 #[test]
 fn demuxes_kid_and_constant_iv_from_cbcs_seig() {
-    let default_constant_iv = vec![0x77; 8];
+    let default_constant_iv = vec![0x77; 16];
     let (init_segment, media_segment) =
         build_cbcs_constant_iv_segments(3, &default_constant_iv, 1, 9);
-    let rotated_constant_iv_a = vec![0xAA; 8];
+    let rotated_constant_iv_a = vec![0xAA; 16];
     let rotated_constant_iv_b = vec![0xBB; 16];
     let sgpd = build_seig_sgpd(
         &[
@@ -3086,6 +3091,38 @@ fn demuxes_kid_and_constant_iv_from_cbcs_seig() {
     );
 }
 
+/// `cbcs` の `seig` エントリーの constant IV が 8 バイトの場合に InvalidData になること
+#[test]
+fn seig_cbcs_short_constant_iv_is_invalid_data() {
+    let default_constant_iv = vec![0x77; 16];
+    let (init_segment, media_segment) =
+        build_cbcs_constant_iv_segments(1, &default_constant_iv, 1, 9);
+    let rotated_constant_iv = vec![0xAA; 8];
+    let sgpd = build_seig_sgpd(
+        &[build_seig_entry_with_pattern(
+            1,
+            9,
+            1,
+            0,
+            ROTATED_KID_A,
+            Some(&rotated_constant_iv),
+        )],
+        None,
+    );
+    let sbgp = build_seig_sbgp(&[(1, 0x1_0001)]);
+    let media_segment = remove_all_sample_aux_info(&media_segment);
+    let rewritten = add_traf_sample_group_boxes(&media_segment, vec![sgpd, sbgp]);
+
+    let err = demux_sample_kids(&init_segment, &rewritten)
+        .expect_err("cbcs の 8 バイト seig constant IV を受け付けてしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "constant IV must be 16 bytes for the 'cbcs' scheme",
+        "cbcs の 8 バイト seig constant IV",
+    );
+}
+
 /// `cbcs` の constant IV トラックで、`senc` を持つ場合でもサンプルごとの
 /// 実効 KID と constant IV が設定されること
 ///
@@ -3094,7 +3131,7 @@ fn demuxes_kid_and_constant_iv_from_cbcs_seig() {
 /// ことを確認する。
 #[test]
 fn demuxes_kid_and_constant_iv_from_senc_on_cbcs_constant_iv_track() {
-    let default_constant_iv = vec![0x77; 8];
+    let default_constant_iv = vec![0x77; 16];
     let rotated_constant_iv = vec![0xBB; 16];
     let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
         create_encv_sample_entry_with_tenc_and_pattern(

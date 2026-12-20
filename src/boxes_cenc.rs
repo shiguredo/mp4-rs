@@ -69,6 +69,16 @@ fn check_tenc_for_scheme(scheme_type: [u8; 4], tenc: &TencBox) -> Result<()> {
             BoxType::Normal(scheme_type)
         )));
     }
+    // ISO/IEC 23001-7:2023 10.4.1 は `cbcs` の `default_constant_IV_size` を 16 とすることを
+    // 要求している
+    if scheme_type == *b"cbcs"
+        && let Some(constant_iv) = &tenc.default_constant_iv
+        && constant_iv.len() != 16
+    {
+        return Err(Error::invalid_input(
+            "TencBox default_constant_iv must be 16 bytes for the 'cbcs' scheme",
+        ));
+    }
     Ok(())
 }
 
@@ -359,12 +369,31 @@ impl FullBox for SchmBox {
 /// [ISO/IEC 23001-7] TrackEncryptionBox class
 ///
 /// トラック全体の暗号化パラメーターの既定値を保持する。
+///
+/// # エラー条件
+///
+/// `default_is_protected` が 0 / 1 以外、`default_per_sample_iv_size` が 0 / 8 / 16 以外、
+/// `default_is_protected == 0` で `default_per_sample_iv_size != 0` の入力は
+/// ISO/IEC 23001-7:2023 9.1 に反し、エンコードは [`crate::ErrorKind::InvalidInput`]、
+/// デコードは [`crate::ErrorKind::InvalidData`] を返す。`default_is_protected == 1 && default_per_sample_iv_size == 0`
+/// なのに `default_constant_iv` が無い入力のエンコードは [`crate::ErrorKind::InvalidInput`] を
+/// 返す。デコードでは、constant IV のサイズバイトが無い場合は
+/// [`crate::ErrorKind::InsufficientBuffer`]、サイズバイトはあるが本体が不足している場合は
+/// [`crate::ErrorKind::InvalidData`] を返す。constant IV の長さが 8 / 16 以外の入力は
+/// エンコードで [`crate::ErrorKind::InvalidInput`]、デコードで
+/// [`crate::ErrorKind::InvalidData`] を返す。per-sample IV なのに `default_constant_iv` が
+/// ある入力のエンコードは [`crate::ErrorKind::InvalidInput`] を返す。
+///
+/// なお、ここでの扱いは ISO/IEC 23001-7:2023 9.1 に基づくものであり、将来の改訂で
+/// 変わる可能性がある。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TencBox {
     /// 既定の暗号化の有無 (0 または 1)
     pub default_is_protected: u8,
 
     /// 既定のサンプルごとの IV サイズ (0 / 8 / 16)
+    ///
+    /// `default_is_protected == 0` の場合は 0 でなければならない。
     pub default_per_sample_iv_size: u8,
 
     /// 既定の KID (16 バイト)
@@ -401,6 +430,11 @@ impl Encode for TencBox {
         if !matches!(self.default_per_sample_iv_size, 0 | 8 | 16) {
             return Err(Error::invalid_input(
                 "TencBox default_per_sample_iv_size must be 0, 8, or 16",
+            ));
+        }
+        if self.default_is_protected == 0 && self.default_per_sample_iv_size != 0 {
+            return Err(Error::invalid_input(
+                "TencBox default_is_protected 0 requires default_per_sample_iv_size 0",
             ));
         }
         let has_crypt = self.default_crypt_byte_block.is_some();
@@ -498,6 +532,11 @@ impl Decode for TencBox {
             if !matches!(default_per_sample_iv_size, 0 | 8 | 16) {
                 return Err(Error::invalid_data(
                     "TencBox default_per_sample_iv_size must be 0, 8, or 16",
+                ));
+            }
+            if default_is_protected == 0 && default_per_sample_iv_size != 0 {
+                return Err(Error::invalid_data(
+                    "TencBox default_is_protected 0 requires default_per_sample_iv_size 0",
                 ));
             }
             let default_kid = <[u8; 16]>::decode_at(payload, &mut offset)?;
@@ -616,7 +655,8 @@ pub struct SampleEncryptionInfo {
     ///
     /// [`None`] は `tenc` の `default_constant_iv` を使うことを表す。実効 constant IV が
     /// `tenc.default_constant_iv` と異なる場合だけ `Some` になり、同じ値が指定された
-    /// 場合は [`None`] に正規化する。長さは 8 / 16 バイトである。
+    /// 場合は [`None`] に正規化する。長さは 8 / 16 バイトであり、`cbcs` では
+    /// 16 バイトでなければならない。
     /// constant IV を使わないトラックでは [`None`] にする。
     pub constant_iv: Option<Vec<u8>>,
 }
@@ -1317,6 +1357,8 @@ pub struct SeigEntry {
     /// `per_sample_iv_size == 0` の場合だけ存在し、長さは 8 / 16 バイトでなければ
     /// ならない。`is_protected == 0` のエントリーでは `per_sample_iv_size` が 0 に
     /// なるため、この場合も必要になる。
+    /// スキーム固有の `cbcs` の 16 バイト検査 (ISO/IEC 23001-7:2023 10.4.1) は、
+    /// スキームを知るトラック層で行う。
     pub constant_iv: Option<Vec<u8>>,
 }
 
@@ -2121,8 +2163,13 @@ impl BaseBox for SchiBox {
 /// `schm` と `schi` は両方存在するか両方存在しないかでなければならない。
 /// CENC 系 scheme では `schi.tenc` が必須で、`cens` / `cbcs` は version 1 のパターン暗号化
 /// パラメーター、`cenc` / `cbc1` は version 0 でなければならない。
+/// `cbcs` で `tenc.default_constant_iv` が存在する場合は 16 バイトでなければならない
+/// (ISO/IEC 23001-7:2023 10.4.1)。
 /// これらに違反する場合、エンコードは [`crate::ErrorKind::InvalidInput`]、
 /// デコードは [`crate::ErrorKind::InvalidData`] を返す。
+///
+/// なお、ここでの扱いは ISO/IEC 23001-7:2023 10.4.1 に基づくものであり、将来の改訂で
+/// 変わる可能性がある。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SinfBox {
     /// 保護される前のサンプルエントリーの 4CC を保持する `frma`
@@ -2269,6 +2316,16 @@ impl Decode for SinfBox {
                         "tenc pattern encryption parameters do not match scheme '{}'",
                         BoxType::Normal(schm.scheme_type)
                     )));
+                }
+                // ISO/IEC 23001-7:2023 10.4.1 は `cbcs` の `default_constant_IV_size` を 16 とすることを
+                // 要求している
+                if schm.scheme_type == *b"cbcs"
+                    && let Some(constant_iv) = &tenc.default_constant_iv
+                    && constant_iv.len() != 16
+                {
+                    return Err(Error::invalid_data(
+                        "TencBox default_constant_iv must be 16 bytes for the 'cbcs' scheme",
+                    ));
                 }
             }
 

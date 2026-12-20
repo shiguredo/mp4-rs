@@ -311,7 +311,7 @@
   - `SeigEntry` に `crypt_byte_block` / `skip_byte_block` を追加し、`seig` のパターン暗号化パラメーターを保持できるようにする。`seig` のパターン値は `tenc` と一致することを要求し、異なる場合は対象外として拒否する
   - `SampleEncryptionInfo` に `constant_iv` を追加する。`constant_iv: None` は `tenc.default_constant_iv` を使うことを表し、実効 constant IV が既定値と同じ場合は `None` に正規化する
   - `Fmp4SegmentMuxer` が暗号化されたサンプルのある `traf` に `senc` / `saiz` / `saio` を書き出す
-  - `Fmp4SegmentMuxer` が KID または constant IV の切り替わる `traf` に、`tenc` と同じパターン値と実効 constant IV を持つ `sgpd` / `sbgp` を書き出す。`sgpd` の `default_length` は全エントリーの長さが同じならその値、異なる場合は 0 にする
+  - `Fmp4SegmentMuxer` が KID または constant IV の切り替わる `traf` に、`tenc` と同じパターン値と実効 constant IV を持つ `sgpd` / `sbgp` を書き出す。`sgpd` の `default_length` は `seig` エントリーの長さを常に設定する
   - `Fmp4SegmentMuxer` は、per-sample IV かつ `tenc` にパターン値を持たないトラックと `cbcs` の constant IV トラックだけで KID の切り替えを受け付ける。constant IV は `cbcs` の constant IV トラックだけで受け付ける
   - `Fmp4SegmentDemuxer` / `Fmp4FileDemuxer` が `seig` サンプルグループからサンプルごとの実効 KID と実効 constant IV を解決し、`SampleEncryptionInfo::kid` / `SampleEncryptionInfo::constant_iv` として返す。`cbcs` 以外のスキームで `seig` の constant IV を持つ入力と、`seig` のパターン値が `tenc` と異なる入力は対象外として拒否する
   - `SencBox` は IV サイズを `tenc` から受け取る `SencBox::decode_with_iv_size()` でデコードする
@@ -434,6 +434,14 @@
   - `UnknownBox` や `DflaBox` の検査に限らず、サンプルエントリー全体をエンコードして検査するため、サンプルエントリーのエンコードに由来するエラーは `create_media_segment_metadata()` 系で返る
   - エラー時は muxer の内部状態を変更しない
   - 既知のサンプルエントリーと同じものや `sample_entry` を省略したサンプルは、取り込み時に検査済みなので改めて検査しない
+  - @voluntas
+- [FIX] CENC の `tenc` の保護パラメーターと `cbcs` の constant IV 長の検証を仕様に合わせる
+  - `TencBox` の decode / encode が、`default_is_protected == 0` で `default_per_sample_iv_size` が 8 / 16 の入力を拒否する。decode は `ErrorKind::InvalidData`、encode は `ErrorKind::InvalidInput` を返す
+  - `cbcs` の `tenc.default_constant_iv` が 16 バイトでない入力は、`SinfBox` の decode で `ErrorKind::InvalidData`、encode で `ErrorKind::InvalidInput` を返す
+  - `cbcs` の `seig` の constant IV が 16 バイトでない入力は、`Fmp4SegmentDemuxer` / `Fmp4FileDemuxer` が `DemuxError::DecodeError(ErrorKind::InvalidData)` を返す。`cbcs` の `SampleEncryptionInfo::constant_iv` が 16 バイトでない入力は、`Fmp4SegmentMuxer` が `MuxError::EncodeError(ErrorKind::InvalidInput)` を返す
+  - これまでは `cbcs` の constant IV に 8 バイトを指定でき、`tenc` の `default_is_protected == 0` で per-sample IV サイズが 8 / 16 の入力も受理していた
+  - `TencBox` と `SinfBox` の検査なので、非 fragmented MP4 の mux / demux も同じ入力を拒否するようになる
+  - `wasm` の `parse_tenc` も `default_is_protected == 0` で `default_per_sample_iv_size` が 8 / 16 の JSON を拒否する
   - @voluntas
 
 ### misc

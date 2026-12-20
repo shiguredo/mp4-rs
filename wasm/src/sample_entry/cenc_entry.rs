@@ -139,6 +139,13 @@ fn parse_tenc(value: nojson::RawJsonValue<'_, '_>) -> Result<TencBox, nojson::Js
             .required()?
             .invalid("defaultPerSampleIvSize must be 0, 8, or 16"));
     }
+    // ISO/IEC 23001-7:2023 9.1 は、保護されていないサンプルの Per_Sample_IV_Size を 0 としている
+    if default_is_protected == 0 && default_per_sample_iv_size != 0 {
+        return Err(value
+            .to_member("defaultPerSampleIvSize")?
+            .required()?
+            .invalid("defaultPerSampleIvSize must be 0 when defaultIsProtected is 0"));
+    }
 
     let default_kid_value = value.to_member("defaultKid")?.required()?;
     let default_kid_bytes: Vec<u8> = default_kid_value.try_into()?;
@@ -258,5 +265,52 @@ mod tests {
         }"#;
         let raw = nojson::RawJson::parse(json).expect("有効な JSON であること");
         assert!(parse_sinf(raw.value()).is_err());
+    }
+
+    #[test]
+    fn test_tenc_accepts_unprotected_with_zero_iv_size() {
+        let json = r#"{
+            "originalFormat": "avc1",
+            "schm": null,
+            "schi": {
+                "tenc": {
+                    "defaultIsProtected": 0,
+                    "defaultPerSampleIvSize": 0,
+                    "defaultKid": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                    "defaultConstantIv": null,
+                    "defaultCryptByteBlock": null,
+                    "defaultSkipByteBlock": null
+                }
+            }
+        }"#;
+        let raw = nojson::RawJson::parse(json).expect("有効な JSON であること");
+        assert!(parse_sinf(raw.value()).is_ok());
+    }
+
+    #[test]
+    fn test_tenc_rejects_unprotected_with_per_sample_iv_size() {
+        for iv_size in [8, 16] {
+            let json = format!(
+                r#"{{
+                    "originalFormat": "avc1",
+                    "schm": null,
+                    "schi": {{
+                        "tenc": {{
+                            "defaultIsProtected": 0,
+                            "defaultPerSampleIvSize": {iv_size},
+                            "defaultKid": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                            "defaultConstantIv": null,
+                            "defaultCryptByteBlock": null,
+                            "defaultSkipByteBlock": null
+                        }}
+                    }}
+                }}"#,
+            );
+            let raw = nojson::RawJson::parse(&json).expect("有効な JSON であること");
+            assert!(
+                parse_sinf(raw.value()).is_err(),
+                "defaultIsProtected=0, defaultPerSampleIvSize={iv_size} を受け付けてしまった",
+            );
+        }
     }
 }

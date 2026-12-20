@@ -5704,8 +5704,7 @@ fn encrypted_video_with_kid_rotation_roundtrip() -> noprop::TestResult {
 
 /// `cbcs` の constant IV トラックの `encv` サンプルエントリーを組み立てる
 ///
-/// パターン暗号化パラメーターは (1, 9) にする。`default_constant_iv` は 8 / 16 バイトの
-/// いずれかである。
+/// パターン暗号化パラメーターは (1, 9) にする。`default_constant_iv` は 16 バイトである。
 fn create_cbcs_constant_iv_encv_sample_entry_for_test(default_constant_iv: &[u8]) -> SampleEntry {
     SampleEntry::Encv(EncvBox {
         visual: VisualSampleEntryFields {
@@ -5758,7 +5757,8 @@ fn encrypted_video_with_constant_iv_rotation_roundtrip() -> noprop::TestResult {
 
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
     noprop::Runner::new(seed).run(CASES, |ctx| {
-        let default_constant_iv = vec![0x77; if noprop::sample_bool(ctx) { 8 } else { 16 }];
+        // `cbcs` の constant IV は 16 バイトでなければならない
+        let default_constant_iv = vec![0x77; 16];
         let sample_entry = create_cbcs_constant_iv_encv_sample_entry_for_test(&default_constant_iv);
         let sample_count = noprop::sample_usize_in(ctx, 1..5);
         let mut encryption_infos = Vec::new();
@@ -5773,7 +5773,7 @@ fn encrypted_video_with_constant_iv_rotation_roundtrip() -> noprop::TestResult {
             let constant_iv = match noprop::sample_u64_in(ctx, 0..=3) {
                 0 => None,
                 1 => Some(default_constant_iv.clone()),
-                2 => Some(vec![0x88; 8]),
+                2 => Some(vec![0x88; 16]),
                 _ => Some(vec![0x99; 16]),
             };
             let expected_kid = if kid == Some(DEFAULT_KID) { None } else { kid };

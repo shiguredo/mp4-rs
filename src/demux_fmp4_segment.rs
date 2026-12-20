@@ -1292,11 +1292,12 @@ fn resolve_sbgp_group_description_index(
 /// `Per_Sample_IV_Size` / パターン暗号化パラメーターの上書きは対象外であり、
 /// `tenc` の既定値と異なる場合は [`crate::ErrorKind::Unsupported`] を返す。
 ///
-/// constant IV は `cbcs` のときだけ受け付ける (`cbc1` / `cenc` / `cens` のスキーム定義では
-/// constant IV が認められていない)。KID の切り替えは、per-sample IV かつ `tenc` に
+/// constant IV は `cbcs` のときだけ受け付け、長さは 16 バイトでなければならない
+/// (`cbc1` / `cenc` / `cens` のスキーム定義では constant IV が認められていない)。
+/// KID の切り替えは、per-sample IV かつ `tenc` に
 /// パターン値を持たないトラックと、`cbcs` の constant IV トラックだけで受け付ける。
 ///
-/// なお、ここでの扱いは ISO/IEC 23001-7:2023 6 と同 8.2 に基づくものであり、
+/// なお、ここでの扱いは ISO/IEC 23001-7:2023 6、8.2 および 10.4.1 に基づくものであり、
 /// 将来の改訂で変わる可能性がある。
 fn check_seig_entry_against_tenc(
     entry: &SeigEntry,
@@ -1352,6 +1353,13 @@ fn check_seig_entry_against_tenc(
         if constant_iv.len() != 8 && constant_iv.len() != 16 {
             return Err(DemuxError::DecodeError(Error::invalid_data(
                 "'seig' constant IV must be 8 or 16 bytes",
+            )));
+        }
+        // ISO/IEC 23001-7:2023 10.4.1 は `cbcs` の `constant_IV_size` を 16 とすることを
+        // 要求している。ここに来る時点で scheme_type は `cbcs` である
+        if constant_iv.len() != 16 {
+            return Err(DemuxError::DecodeError(Error::invalid_data(
+                "'seig' constant IV must be 16 bytes for the 'cbcs' scheme",
             )));
         }
     }

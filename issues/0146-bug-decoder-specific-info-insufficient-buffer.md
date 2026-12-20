@@ -3,13 +3,14 @@
 - Created: 2026-11-24
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-decoder-specific-info-insufficient-buffer
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-20
+- Deps-Closed: 0128
 
 ## 目的
 
 `DecoderSpecificInfo::decode` で、入力が宣言されたペイロードの終端に達しない場合のエラー種別を `ErrorKind::InsufficientBuffer` にする。`EsDescriptor` / `DecoderConfigDescriptor` / `SlConfigDescriptor` は、同じ条件ですでに `InsufficientBuffer` を返している。
 
-今は同じ条件でも、`DecoderSpecificInfo` だけが `ErrorKind::InvalidData` を返す。`DecoderSpecificInfo` の中でも、ヘッダーの途中で入力が尽きた場合は `InsufficientBuffer` を返し、ペイロードの途中で尽きた場合は `InvalidData` を返すため、種別が食い違っている。
+今は同じ条件でも、`DecoderSpecificInfo` だけが `ErrorKind::InvalidData` を返す。`DecoderSpecificInfo` の中でも、サイズ欄の値が `usize` に収まる範囲でヘッダーの途中で入力が尽きた場合は `InsufficientBuffer` を返し、ペイロードの途中で尽きた場合は `InvalidData` を返すため、種別が食い違っている。
 
 ## 現状
 
@@ -19,7 +20,7 @@
 
 これは、0128 で既存の挙動を残した結果である。
 
-ほかの 3 型は `decode_descriptor_payload` を使い、ヘッダーと宣言されたペイロードが入力に収まらなければ `InsufficientBuffer` を返す。ボックスの `BoxHeader::decode_header_and_payload` も、宣言サイズが入力を超える場合は `InsufficientBuffer` を返す。
+ほかの 3 型は `decode_descriptor_payload` を使い、ヘッダーと宣言されたペイロードが入力に収まらなければ `InsufficientBuffer` を返す。ボックスの `BoxHeader::decode_header_and_payload` も、`usize` に収まる宣言サイズが入力を超える場合は `InsufficientBuffer` を返す。
 
 正しいディスクリプターの先頭から、長さを変えて切り出した入力を単体で decode した。develop での結果は次のとおり。`SlConfigDescriptor` と `DecoderConfigDescriptor` は、表に挙げた長さだけを確かめた。
 
@@ -35,11 +36,12 @@
 
 影響範囲:
 
-- クレートの中で `DecoderSpecificInfo::decode` を呼ぶのは `DecoderConfigDescriptor::decode_payload` だけである。渡すのは、`DecoderConfigDescriptor` の宣言されたペイロードに収めたスライスである
+- テストを除くクレート内のコードでは、`src/` の中で `DecoderSpecificInfo::decode_at` を呼ぶのは `DecoderConfigDescriptor::decode_payload` だけである。渡すのは、`DecoderConfigDescriptor` の宣言されたペイロードに収めたスライスである
   - この経路では、`DecoderSpecificInfo` が `InsufficientBuffer` を返しても、`within_declared_payload` が `InvalidData` に置き換える。そのため、種別は変わらない
-- `EsdsBox::decode` は `esds` のペイロードを `EsDescriptor` に渡す。`DecoderSpecificInfo` を直接 decode することはない
+- `EsdsBox::decode` は `esds` のペイロードのうち FullBox ヘッダーの後ろを `EsDescriptor` に渡す。`DecoderSpecificInfo` を直接 decode することはない
 - クレートの中には、ディスクリプターの decode が返す `InsufficientBuffer` を見て、入力を足してから decode し直す呼び出し側はない
-- 影響を受けるのは、公開の `Decode` 実装で `DecoderSpecificInfo` を単体で decode する利用者である。そうした利用者が `InsufficientBuffer` を入力の不足として扱っていると、`DecoderSpecificInfo` のペイロードが途中で切れた入力だけを、壊れたデータとして扱うことになる
+- エラー種別については、影響を受けるのは公開の `Decode` 実装で `DecoderSpecificInfo` を単体で decode する利用者である。そうした利用者が `InsufficientBuffer` を入力の不足として扱っていると、`DecoderSpecificInfo` のペイロードが途中で切れた入力だけを、壊れたデータとして扱うことになる
+- `DecoderConfigDescriptor` 経由の利用者は、エラー種別は変わらないが、後述のとおりエラーの理由と `location` が変わる。`EsdsBox` 経由のエラー文字列も変わる
 
 今の挙動を固定しているテスト:
 
@@ -56,14 +58,23 @@
 - 冒頭の、挙動を変えない理由のコメントは削除する
 - `decode_descriptor_payload` は、ヘッダー長と宣言サイズの和がオーバーフローした場合も `InsufficientBuffer` として扱う。そのため、宣言サイズが `usize::MAX` の場合もパニックしない
   - この確認は、`src/descriptors.rs` の `mod tests` にある `descriptor_payload_end_overflow_is_insufficient_buffer` の対象に `DecoderSpecificInfo` を加えて行う
+  - このテストの doc コメントが列挙している 3 型にも `DecoderSpecificInfo` を加える
   - `decoder_specific_info_payload_exceeds_boundary_with_usize_max_size` は削除する
-- `DecoderConfigDescriptor` の中の `DecoderSpecificInfo` が、親の宣言されたペイロードを超える場合は、これまでどおり `InvalidData` になる
+- `DecoderConfigDescriptor` の中の `DecoderSpecificInfo` が、宣言サイズが `usize` に収まり、かつ子のペイロードが親の宣言されたペイロードを超える場合は、これまでどおり `InvalidData` になる
   - ただし理由は、`within_declared_payload` が付ける `DecoderConfigDescriptor contents exceed declared descriptor size` に変わり、`DecoderSpecificInfo` の名前が消える
+  - あわせて `location` も `decode_descriptor_payload` 内のエラー生成位置に変わる
+  - 子のヘッダーが途中で切れる場合は、以前から親の `within_declared_payload` が理由を付けており、変わらない
   - 理由に失敗したディスクリプターの型名を含める作業は、0143 で扱う
+  - 子の `DecoderSpecificInfo` のサイズ欄が `usize` に収まらない場合は、これまでどおり `decode_tag_and_size` が `InvalidData`（理由 `Descriptor size exceeds usize::MAX`）を返す
+  - 単体 decode のタグ不一致でも、`location` が `decode_descriptor_payload` 内のエラー生成位置に変わる
+- `src/descriptors.rs` の `mod tests` の `esds_fuzz_input_with_short_decoder_config_descriptor` の doc コメントは、削除する `DecoderSpecificInfo` の境界検査に触れているため、旧実装でパニックした入力であることが分かる内容に更新する
+- `tests/test_descriptors.rs` の子の `DecoderSpecificInfo` が `InvalidData` になる入力を説明するコメントは、子が `InsufficientBuffer` を返し、親の `within_declared_payload` が `InvalidData` に置き換えることを説明する内容に更新する
 
 ## 完了条件
 
 - `tests/test_descriptors.rs` の `decoder_specific_info_payload_exceeds_boundary` を、エラー種別まで照合する形にする。ヘッダーの後、ペイロードの途中で切れた `DecoderSpecificInfo` を単体で decode すると、`InsufficientBuffer` を返すことを確認する
 - 宣言サイズが `usize::MAX` の `DecoderSpecificInfo` が、パニックせずに `InsufficientBuffer` を返すことを、`src/descriptors.rs` の `mod tests` で確認する
 - `DecoderConfigDescriptor` の宣言されたペイロードを超える子の `DecoderSpecificInfo` は、引き続き `InvalidData` になる。既存の `decoder_config_descriptor_child_exceeds_declared_payload` が変更なしで通ることで確認する
+  - 理由文字列の変化は 0146 では検証せず、0143 で扱う
+- `CHANGES.md` の `## develop` に `[FIX]` を追加する。`DecoderSpecificInfo::decode` が、入力が宣言されたペイロードの終端に達しない場合に `ErrorKind::InsufficientBuffer` を返すようになり、`DecoderConfigDescriptor` 経由では理由が変わることを記載する
 - `cargo test --workspace` が成功する

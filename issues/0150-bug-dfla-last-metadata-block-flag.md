@@ -1,7 +1,7 @@
 # `DflaBox::encode` で最終ブロックフラグが末尾のブロックだけに立っていないメタデータ列を拒否する
 
 - Created: 2026-11-24
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-dfla-last-metadata-block-flag
 - Polished: 2026-12-20
 - Deps-Closed: 0131
@@ -89,3 +89,18 @@ assert_eq!(decoded, dfla);
 - `CHANGES.md` の `## develop` の既存の `DflaBox::encode` の `[FIX]` エントリを更新し、最終ブロックフラグの位置検査も含める。既存の「`DflaBox::decode` が拒否する `dfLa`」「decode で読めない出力」「どちらの場合も」「その出力は `DflaBox::decode` が `ErrorKind::InvalidData` で拒否する」という記述は、フラグなし列が decode で受理されることに合わせて見直す。「この 2 条件」も 3 条件に合わせる
 - `DflaBox::metadata_blocks` の doc、`DflaBox::encode` のコメント、`pbt/tests/prop_additional_boxes.rs` の `arb_dfla_box` の doc コメント、`wasm/src/sample_entry/flac.rs` の `validate_metadata_blocks` のコメントが新しい検査に合わせて更新されている
 - `cargo test --workspace` が成功する
+
+## 解決方法
+
+- `src/boxes_sample_entry.rs`
+  - `DflaBox::encode` で、既存の 2 検査（列が空でないこと、先頭が STREAMINFO であること）の後、ヘッダーを書き込む前に、最終ブロックフラグが末尾のブロックだけに 1 で、それ以外のブロックが 0 であることを `get()` で期待値と比較して検査し、満たさない場合は `ErrorKind::InvalidInput` を返すようにした。`as_bool()` は使わず、`Uint::new` の範囲外の値も拒否する
+  - `DflaBox::metadata_blocks` の doc と `DflaBox::encode` のコメントを新しい検査に合わせて更新し、decode がフラグの立っていない列も受理することを併記した
+- `tests/test_boxes_sample_entry.rs`
+  - `dfla_error_tests` に `dfla_box_encode_rejects_invalid_last_metadata_block_flags` を追加した。すべての列の先頭を STREAMINFO にし、末尾以外のブロックにフラグが立った列、複数のブロックにフラグが立った列、どのブロックにもフラグが立っていない列（STREAMINFO 1 個と 2 ブロック列）、末尾のブロックのフラグが 2 の列、非末尾のブロックのフラグが 2 や 3 の列について、`encode_to_vec` と空のバッファへの `encode` の両方が `InvalidInput` を返すことを確認する
+  - 範囲外のフラグ値を持つブロックを組み立てる `make_metadata_block_with_last_flag` ヘルパーを追加した
+- `pbt/tests/prop_additional_boxes.rs`
+  - `arb_dfla_box` の doc コメントを、encode が先頭のブロックの種別と最終ブロックフラグの位置を検査する内容に更新した
+- `wasm/src/sample_entry/flac.rs`
+  - `validate_metadata_blocks` のコメントの参照先を `DflaBox::encode` に合わせた
+- `CHANGES.md`
+  - `## develop` の既存の `DflaBox::encode` の `[FIX]` エントリを更新し、最終ブロックフラグの位置検査も含める内容にした。フラグが立っていない列は decode が受理することも記載した

@@ -7,8 +7,8 @@
 //! - コンテナボックス（`stpp`）内部の未知ボックスループ（可変長サイズでエラーになる）
 //! - `RootBox` の未知型 top-level ボックス（可変長サイズを従来どおり受理し、size=0 のまま再エンコードする）
 //!
-//! あわせて、`UnknownBox::encode` が宣言サイズとヘッダー・ペイロードの長さの不一致を拒否する
-//! エラーパスを固定する。
+//! あわせて、`UnknownBox::encode` が宣言サイズとヘッダー・ペイロードの長さの不一致、
+//! および `BoxType::Normal(*b"uuid")` を拒否するエラーパスを固定する。
 
 mod unknown_box_size_zero {
     use shiguredo_mp4::{BoxSize, BoxType, Decode, ErrorKind, boxes::UnknownBox};
@@ -249,6 +249,46 @@ mod unknown_box_encode_size_mismatch {
                 });
             }
         }
+    }
+
+    /// `BoxType::Normal(*b"uuid")` の `UnknownBox` は、`BoxSize::with_payload_size` で
+    /// 求めたサイズでも拒否されること
+    ///
+    /// `UnknownBox::encode` はサイズの一致を検査した後に `BoxHeader::encode` を呼ぶため、
+    /// サイズの検査ではなく `BoxType::Normal(*b"uuid")` の拒否で `InvalidInput` になる
+    #[test]
+    fn rejects_normal_uuid_type() {
+        let payload = vec![0xAA, 0xBB, 0xCC];
+        let box_type = BoxType::Normal(*b"uuid");
+        let unknown = UnknownBox {
+            box_type,
+            box_size: BoxSize::with_payload_size(box_type, payload.len() as u64)
+                .expect("テスト用のペイロード長は総サイズが u64 に収まる"),
+            payload,
+        };
+        assert_encode_rejected(&unknown);
+        let err = unknown
+            .encode_to_vec()
+            .expect_err("BoxType::Normal(*b\"uuid\") の UnknownBox がエンコードされた");
+        assert!(
+            err.reason.contains("uuid"),
+            "エラーの理由に uuid が含まれない (reason={})",
+            err.reason
+        );
+    }
+
+    /// `BoxType::Normal(*b"uuid")` の `UnknownBox` は、`BoxSize::VARIABLE_SIZE` でも拒否されること
+    ///
+    /// `BoxSize::VARIABLE_SIZE` はサイズの一致の検査を飛ばすため、`BoxHeader::encode` の
+    /// `BoxType::Normal(*b"uuid")` の拒否に到達することを確かめる
+    #[test]
+    fn rejects_normal_uuid_type_with_variable_size() {
+        let unknown = UnknownBox {
+            box_type: BoxType::Normal(*b"uuid"),
+            box_size: BoxSize::VARIABLE_SIZE,
+            payload: vec![0xAA, 0xBB, 0xCC],
+        };
+        assert_encode_rejected(&unknown);
     }
 }
 

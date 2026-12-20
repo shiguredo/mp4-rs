@@ -87,6 +87,9 @@ pub struct UnknownBox {
     /// 続くことを表し、末尾以外に置くと、仕様どおりに読む読み手は後続のボックスまでペイロードとして読む。
     /// また、[`UnknownBox::decode`] は受理しない（受理するのは [`UnknownBox::decode_top_level`]）。
     /// このため、ファイル末尾のトップレベルのボックスに限って使うこと。
+    ///
+    /// `box_type` が `BoxType::Normal(*b"uuid")` の場合は、サイズによらず
+    /// [`Encode::encode`] が [`crate::ErrorKind::InvalidInput`] を返す。
     pub box_size: BoxSize,
 
     /// ペイロード
@@ -127,6 +130,9 @@ impl Encode for UnknownBox {
         // 書き戻せるよう、検査の対象外とし size=0 のまま書き出す。
         // `BoxSize::LARGE_VARIABLE_SIZE`（値は 0）は、ヘッダーとペイロードの長さの合計（`actual_size`）が
         // 常にヘッダー幅以上で 0 と一致しないため、専用の分岐を置かずにこの検査で拒否される。
+        // ただし、`box_type` が `BoxType::Normal(*b"uuid")` の場合は、サイズ検査の後に呼ぶ
+        // `BoxHeader::encode` が `InvalidInput` を返す（`BoxSize::VARIABLE_SIZE` はサイズ検査を飛ばす。
+        // `BoxSize::LARGE_VARIABLE_SIZE` はサイズ検査で拒否される）。
         // なお、ここでの扱いは ISO/IEC 14496-12:2015 に基づくものであり、将来の改訂で変わる可能性がある。
         if self.box_size != BoxSize::VARIABLE_SIZE {
             let header_size = header.external_size() as u64;

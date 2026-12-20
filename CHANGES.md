@@ -423,6 +423,11 @@
   - `UnknownBox` や `DflaBox` の検査に限らず、`append_sample` がサンプルエントリー全体をエンコードして検査するため、サンプルエントリーのエンコードに由来するエラーは `append_sample` で返る
   - `sample_entry` を省略したサンプルは、同じトラックの直前のチャンクのエントリーを引き継ぐため、改めて検査しない
   - @voluntas
+- [FIX] `bitstream::av1::build_av01_box` が、monochrome の構成と monochrome でない 4:2:0 以外の構成で 0 でない `chroma_sample_position` を `ErrorKind::InvalidInput` で拒否するようになる
+  - AV1 spec の color_config では、monochrome の場合は `chroma_sample_position` に 0 を代入し、monochrome でない場合は 4:2:0 のときだけ値を読む。Binding は、color_config の条件で定義されない場合の `chroma_sample_position` を 0 とする
+  - `parse_sequence_header` はこの条件で 0 を返すため、挙動が変わるのは `config_obus` に Sequence Header OBU がない場合だけである
+  - `build_av01_box` の doc と `Av1SequenceHeader::chroma_sample_position` の doc に、この検査を追記する
+  - @voluntas
 
 ### misc
 

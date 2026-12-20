@@ -1058,6 +1058,11 @@ mod build {
     const TWELVE_BIT_OUTSIDE_SYNTAX_REASON: &str =
         "AV1 twelve_bit must be false unless seq_profile is 2 and high_bitdepth is true";
 
+    /// `build_av01_box` が monochrome の構成と monochrome でない 4:2:0 以外の構成で
+    /// 0 でない `chroma_sample_position` を拒否するときの理由
+    const CHROMA_SAMPLE_POSITION_MUST_BE_ZERO_REASON: &str =
+        "AV1 chroma_sample_position must be 0 unless the stream is non-monochrome 4:2:0";
+
     /// Sequence Header OBU を含まない `config_obus` の 2 通り (空と、Metadata OBU だけ)
     ///
     /// 空の場合だけでなく、Sequence Header 以外の OBU を含む場合にも、`config_obus` 内の
@@ -1070,6 +1075,201 @@ mod build {
                 wrap_obu(OBU_METADATA, &[0x01], true),
             ),
         ]
+    }
+
+    /// monochrome の構成と monochrome でない 4:2:0 以外の構成では、0 でない
+    /// `chroma_sample_position` を拒否する
+    ///
+    /// `config_obus` に Sequence Header OBU を含めず、引数の `Av1SequenceHeader` 自体が検査されることを確かめる。
+    /// 3 構成それぞれで、0 は構築できて `av1C` に 0 が写り、1 と 2 は新しい検査で拒否されることを確かめる
+    #[test]
+    fn non_420_and_monochrome_chroma_sample_position_rejected() {
+        type Setup = fn(&mut Av1SequenceHeader);
+        let cases: [(&str, Setup); 3] = [
+            ("monochrome の構成 (profile 0、(1, 1))", |seq| {
+                seq.seq_profile = 0;
+                seq.monochrome = true;
+                seq.chroma_subsampling_x = 1;
+                seq.chroma_subsampling_y = 1;
+            }),
+            ("4:4:4 の構成 (profile 1、(0, 0))", |seq| {
+                seq.seq_profile = 1;
+                seq.monochrome = false;
+                seq.chroma_subsampling_x = 0;
+                seq.chroma_subsampling_y = 0;
+            }),
+            (
+                "4:2:2 の構成 (profile 2、high_bitdepth、(1, 0))",
+                |seq| {
+                    seq.seq_profile = 2;
+                    seq.high_bitdepth = true;
+                    seq.monochrome = false;
+                    seq.chroma_subsampling_x = 1;
+                    seq.chroma_subsampling_y = 0;
+                },
+            ),
+        ];
+        for (label, setup) in cases {
+            for (config_label, config_obus) in config_obus_without_sequence_header() {
+                let mut seq = seq_320x240();
+                setup(&mut seq);
+                seq.chroma_sample_position = 0;
+                let box_ = build_av01_box(
+                    &seq,
+                    &config_obus,
+                    &Av1SampleEntryConfig {
+                        initial_presentation_delay_minus_one: None,
+                    },
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "chroma_sample_position = 0 は構築できる: {label}, {config_label}: {e:?}"
+                    )
+                });
+                assert_eq!(
+                    box_.av1c_box.chroma_sample_position.get(),
+                    0,
+                    "av1C に chroma_sample_position = 0 が写っていない: {label}, {config_label}"
+                );
+
+                for chroma_sample_position in [1, 2] {
+                    seq.chroma_sample_position = chroma_sample_position;
+                    assert_build_rejected(
+                        &seq,
+                        &config_obus,
+                        CHROMA_SAMPLE_POSITION_MUST_BE_ZERO_REASON,
+                        &format!(
+                            "chroma_sample_position = {chroma_sample_position}, {label}, {config_label}"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// 4:2:0 では `chroma_sample_position = 1` を構築できること
+    ///
+    /// 既存の PBT は 1 と 2 のどちらかを生成するが、両方を生成したことは assert していないため、
+    /// 4:2:0 の `chroma_sample_position = 1` の成功を決定的に確かめる
+    #[test]
+    fn chroma_sample_position_1_is_allowed_for_420() {
+        for (label, config_obus) in config_obus_without_sequence_header() {
+            let mut seq = seq_320x240();
+            seq.chroma_sample_position = 1;
+            let box_ = build_av01_box(
+                &seq,
+                &config_obus,
+                &Av1SampleEntryConfig {
+                    initial_presentation_delay_minus_one: None,
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!("4:2:0 の chroma_sample_position = 1 は構築できる: {label}: {e:?}")
+            });
+            assert_eq!(
+                box_.av1c_box.chroma_sample_position.get(),
+                1,
+                "av1C に chroma_sample_position = 1 が写っていない: {label}"
+            );
+        }
+    }
+
+    /// 新しい検査が、範囲検査・`twelve_bit` 検査より後、`initial_presentation_delay_minus_one` 検査より
+    /// 前に実行されること
+    ///
+    /// 複数の違反がある入力のエラー理由で、既存の検査との順序を確かめる
+    #[test]
+    fn chroma_sample_position_check_order() {
+        // 範囲検査が先: monochrome で csp=3 は範囲検査の理由になる
+        let mut seq = seq_320x240();
+        seq.monochrome = true;
+        seq.chroma_subsampling_x = 1;
+        seq.chroma_subsampling_y = 1;
+        seq.chroma_sample_position = 3;
+        assert_build_rejected(
+            &seq,
+            &[],
+            CHROMA_SAMPLE_POSITION_OUT_OF_RANGE_REASON,
+            "monochrome で chroma_sample_position = 3 の場合",
+        );
+
+        // twelve_bit 検査が先: monochrome で twelve_bit が不正、csp=1 は twelve_bit 検査の理由になる
+        let mut seq = seq_320x240();
+        seq.seq_profile = 0;
+        seq.twelve_bit = true;
+        seq.monochrome = true;
+        seq.chroma_subsampling_x = 1;
+        seq.chroma_subsampling_y = 1;
+        seq.chroma_sample_position = 1;
+        assert_build_rejected(
+            &seq,
+            &[],
+            TWELVE_BIT_OUTSIDE_SYNTAX_REASON,
+            "monochrome で twelve_bit が不正、chroma_sample_position = 1 の場合",
+        );
+
+        // 新しい検査が initial_presentation_delay_minus_one 検査より先: monochrome で csp=1 と
+        // initial_presentation_delay_minus_one = 16 は新しい検査の理由になる
+        let mut seq = seq_320x240();
+        seq.monochrome = true;
+        seq.chroma_subsampling_x = 1;
+        seq.chroma_subsampling_y = 1;
+        seq.chroma_sample_position = 1;
+        let err = build_av01_box(
+            &seq,
+            &[],
+            &Av1SampleEntryConfig {
+                initial_presentation_delay_minus_one: Some(16),
+            },
+        )
+        .expect_err("拒否されるはずの入力なのに構築できた");
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidInput,
+            "エラー種別が `InvalidInput` ではない (reason={})",
+            err.reason
+        );
+        assert_eq!(
+            err.reason, CHROMA_SAMPLE_POSITION_MUST_BE_ZERO_REASON,
+            "新しい検査が initial_presentation_delay_minus_one 検査より前に実行されていない"
+        );
+    }
+
+    /// `config_obus` に Sequence Header OBU がある場合は、新しい検査より前に既存の照合不一致・位置の検査で
+    /// 拒否すること
+    ///
+    /// `seq` の `chroma_sample_position` が不正でも、先頭の Sequence Header OBU との照合不一致が先に返る。
+    /// Sequence Header OBU が先頭以外にある場合は位置の検査が先に返る
+    #[test]
+    fn existing_sequence_header_checks_precede_chroma_sample_position_check() {
+        let mut seq = seq_320x240();
+        seq.monochrome = true;
+        seq.chroma_subsampling_x = 1;
+        seq.chroma_subsampling_y = 1;
+        seq.chroma_sample_position = 1;
+
+        // 先頭の Sequence Header OBU は parse_sequence_header の結果と一致しないため、照合不一致で拒否される
+        let payload = reduced_still_sequence_header(320, 240);
+        let config_obus = wrap_obu(OBU_SEQUENCE_HEADER, &payload, true);
+        assert_build_rejected(
+            &seq,
+            &config_obus,
+            "AV1 configOBUs Sequence Header does not match the provided Av1SequenceHeader",
+            "Sequence Header OBU が先頭にある場合",
+        );
+
+        // Sequence Header OBU が先頭以外にある場合は、位置の検査で拒否される
+        let config_obus = {
+            let mut bytes = wrap_obu(OBU_METADATA, &[0x01], true);
+            bytes.extend_from_slice(&wrap_obu(OBU_SEQUENCE_HEADER, &payload, true));
+            bytes
+        };
+        assert_build_rejected(
+            &seq,
+            &config_obus,
+            "AV1 configOBUs Sequence Header OBU must be the first OBU when present",
+            "Sequence Header OBU が先頭以外にある場合",
+        );
     }
 
     /// 0..=2 の範囲外の色差サンプル位置 (予約値 3 = `CSP_RESERVED` を含む) は拒否する

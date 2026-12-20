@@ -404,6 +404,10 @@
   - エラー状態のあいだ `required_input` は `None` のままで、`tracks`・`next_sample`・`prev_sample`・`seek` は呼び出すたびに同じエラーを返す
   - エラー状態の `handle_input` は入力を処理せず、保存済みのエラーを新しいエラーで上書きしない
   - @voluntas
+- [FIX] `Fmp4SegmentDemuxer` が 1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限する
+  - 件数だけの `trun` でサイズ 0 のサンプルを宣言した場合や、複数の `trun` が同じ範囲を指す場合に、入力のバイト数に見合わないサンプルを展開していた
+  - 上限を超える場合は `ErrorKind::InvalidData` の `DemuxError::DecodeError` を返し、内部状態を変更しない
+  - @voluntas
 
 ### misc
 

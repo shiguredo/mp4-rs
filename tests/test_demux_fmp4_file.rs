@@ -1,7 +1,7 @@
 //! `Fmp4FileDemuxer` の意図的なエラーパスと、
 //! `Fmp4SegmentMuxer` の出力を書き換えないと作れない入力の単体テスト
 //!
-//! 意図的なエラーパスの対象は次の 4 つである。
+//! 意図的なエラーパスの対象は次の 5 つである。
 //!
 //! - `moof` と `mdat` の間にサイズが 0 のボックスがあるファイル。
 //!   32 ビットの size=0 はコンテナの最後のボックスなので、その後ろに `mdat` は存在し得ず、
@@ -10,6 +10,8 @@
 //! - `moof` と `mdat` の間のボックスの largesize が大きすぎて、次の位置を計算できないファイル
 //! - `moof` と `mdat` の間のボックスの宣言サイズがファイルの末尾を超えるファイル。
 //!   読み飛ばし先がファイルの外になるため、`mdat` が見つからないエラーにする
+//! - 入力のバイト数を超えるサンプル数を宣言する件数だけの `trun` を含むファイル。
+//!   内部の `Fmp4SegmentDemuxer` が返すサンプルの総数の上限で `InvalidData` になる
 //!
 //! サイズが 0 のボックスの検査がないと `mdat` を探す位置が進まず、`required_input()` が同じ範囲を要求し続けて
 //! 入力の供給ループが終わらなくなる。これを検出するため、供給ループには回数の上限を設ける。
@@ -32,7 +34,7 @@ use std::num::NonZeroU32;
 use shiguredo_mp4::{
     Decode, Encode, ErrorKind, TrackKind, Uint,
     boxes::{
-        Avc1Box, AvccBox, FtypBox, MoofBox, MoovBox, PsshBox, SampleEntry, TfdtBox,
+        Avc1Box, AvccBox, FtypBox, MoofBox, MoovBox, PsshBox, SampleEntry, TfdtBox, TrunSamples,
         VisualSampleEntryFields,
     },
     demux::{DemuxError, Fmp4FileDemuxer, Input},
@@ -659,4 +661,42 @@ fn tfdt_absent_segment_uses_accumulated_decode_time() {
         vec![90_000, 93_000],
         "tfdt の無いセグメントの timestamp が累積 DTS になっていない"
     );
+}
+
+// ===== サンプル数の上限 =====
+
+/// 入力のバイト数を超えるサンプル数を宣言する件数だけの `trun` を含むファイルで、
+/// `next_sample` が `ErrorKind::InvalidData` の `DemuxError::DecodeError` を返すこと
+#[test]
+fn count_only_trun_exceeding_data_size_is_decode_error() {
+    let (init_segment, media_segment) = build_init_and_media_segments();
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        moof_box.traf_boxes[0].trun_boxes[0].samples = TrunSamples::CountOnly(16_777_216);
+    });
+    let mut file_data = init_segment;
+    file_data.extend_from_slice(&rewritten);
+
+    let mut demuxer = Fmp4FileDemuxer::new();
+    feed_required_input(&mut demuxer, &file_data);
+    let err = demuxer
+        .next_sample()
+        .expect_err("入力のバイト数を超えるサンプル数を展開してしまった");
+    match err {
+        DemuxError::DecodeError(error) => {
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidData,
+                "エラー種別が InvalidData ではない (reason={})",
+                error.reason
+            );
+            assert!(
+                error
+                    .reason
+                    .contains("total sample count exceeds data size"),
+                "エラーの理由が合わない (reason={})",
+                error.reason
+            );
+        }
+        other => panic!("DecodeError を期待したが {other:?} だった"),
+    }
 }

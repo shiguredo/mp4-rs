@@ -891,8 +891,8 @@ impl Decode for TrunBox {
                 // なお、ここでの扱いは ISO/IEC 14496-12:2015 に基づくものであり、将来の改訂で変わる可能性がある。
                 //
                 // 上限の値は、行を実体化していたときの受理範囲を変えないために残しているもので、
-                // 仕様から決まる値ではない。trun 1 つあたりの上限であり、デマルチプレクサーが出力する
-                // サンプル全体に対する資源の制限ではない
+                // 仕様から決まる値ではない。trun 1 つあたりの受理範囲であり、デマルチプレクサーは
+                // 別途、1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限する
                 const MAX_SAMPLES_WITHOUT_DATA: u32 = 16_777_216;
                 if sample_count > MAX_SAMPLES_WITHOUT_DATA {
                     return Err(Error::invalid_data(
@@ -1006,6 +1006,8 @@ impl FullBox for TrunBox {
 ///   16,777,216 を超える場合に
 ///   [`crate::ErrorKind::InvalidData`] を返す。エンコードはこの上限を検査しないため、上限を超える件数の
 ///   [`TrunSamples::CountOnly`] をエンコードしたバイト列は、このクレートではデコードできない
+/// - この上限は `trun` 1 つあたりの受理範囲であり、[`crate::demux::Fmp4SegmentDemuxer`] が
+///   1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限するのとは別である
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TrunSamples {
     /// サンプルごとのフィールドを持たない run のサンプル数

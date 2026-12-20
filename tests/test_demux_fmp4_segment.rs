@@ -27,6 +27,8 @@
 //! - 読み飛ばすトラックに `trex` がなく、その `traf` のサンプルサイズを `trun` と `tfhd` のどちらからも決められないデータ
 //!   （サンプル行を持つ `trun` と、1 件以上の `TrunSamples::CountOnly` の `trun` の両方）
 //! - 読み飛ばすトラックの `TrunSamples::CountOnly` の `trun` で、データ末尾が `usize` に収まらないデータ
+//! - 1 回の呼び出しで返すサンプルの総数が `data` のバイト数を超えるデータ
+//!   （サイズ 0 の件数だけの `trun`、複数の `trun` が同じ範囲を指すデータ、複数の `traf` にわたるデータ）
 //!
 //! `moof` の前後にあるボックスを読み飛ばせる正常系は PBT で検証する。
 //! 先頭の `styp` だけは型付きで読むため、`styp()` の値 (CMAF 指定で muxer が組み立てた値を含む)、
@@ -1163,7 +1165,6 @@ fn build_skipped_track_segment(
     moof_box.traf_boxes[0].tfhd_box.default_base_is_moof = false;
     let mut skipped_traf_box = moof_box.traf_boxes[0].clone();
     skipped_traf_box.tfhd_box.track_id = 2;
-    skipped_traf_box.tfhd_box.default_base_is_moof = false;
     skipped_traf_box.tfhd_box.default_sample_size = tfhd_default_sample_size;
     // 読み飛ばすトラックに、`skipped_run` で決めた `trun` を `skipped_run_count` 個並べる。
     // 2 つ目以降は `data_offset` を省く（`moof` のサイズが確定してから最初の `trun` にだけ設定する）
@@ -3692,7 +3693,8 @@ fn generic_sai_with_non_cenc_aux_info_type_is_ignored() {
 ///
 /// 暗号化情報をサンプルごとの `Vec` で確保する実装では、この小さな入力から
 /// 数 GB のメモリを確保してしまう。constant IV は全サンプルで同じ暗号化情報を
-/// 共有できるため、`mdat` の範囲検査でエラーになることを固定する。
+/// 共有できるため、`mdat` の範囲検査より前に、1 回の呼び出しで返すサンプルの
+/// 総数を入力のバイト数以下に制限する検査でエラーになることを固定する。
 #[test]
 fn constant_iv_with_huge_sample_count_is_invalid_data() {
     let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
@@ -3708,7 +3710,8 @@ fn constant_iv_with_huge_sample_count_is_invalid_data() {
     let no_sai_segment = remove_all_sample_aux_info(&media_segment);
     let rewritten = rewrite_media_segment_moof(&no_sai_segment, |moof_box| {
         let traf_box = &mut moof_box.traf_boxes[0];
-        // サンプルサイズを `mdat` のサイズより大きくして、最初のサンプルの範囲検査でエラーにする
+        // サンプルサイズを `mdat` のサイズより大きくし、`mdat` の範囲検査より前に
+        // 合計サンプル数の上限の検査でエラーにする
         traf_box.tfhd_box.default_sample_size = Some(1_000_000);
         let mut huge_trun_box = traf_box.trun_boxes[0].clone();
         huge_trun_box.samples = TrunSamples::CountOnly(16_777_216);
@@ -3723,24 +3726,12 @@ fn constant_iv_with_huge_sample_count_is_invalid_data() {
     let err = demuxer
         .handle_media_segment(&rewritten)
         .expect_err("巨大な sample_count を宣言する入力を解釈してしまった");
-    match err {
-        DemuxError::DecodeError(error) => {
-            assert_eq!(
-                error.kind,
-                ErrorKind::InvalidData,
-                "エラー種別が InvalidData ではない (reason={})",
-                error.reason,
-            );
-            assert!(
-                error
-                    .reason
-                    .contains("sample data range exceeds mdat boundary"),
-                "サンプルデータの範囲検査とは別のエラーである (reason={})",
-                error.reason,
-            );
-        }
-        other => panic!("DecodeError を期待したが {other:?} だった"),
-    }
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "合計サンプル数の上限",
+    );
 }
 
 /// `saiz` / `saio` が入力サイズに比例しない `sample_count` を宣言した入力を、
@@ -5013,5 +5004,342 @@ fn media_segment_error_does_not_advance_decode_time() {
     assert_eq!(
         samples[0].timestamp, 3_000,
         "エラー後に累積 DTS が進んだ、または戻った"
+    );
+}
+
+// ===== 件数だけの trun から展開するサンプル数の上限 =====
+
+/// payload が 65,536 バイトの映像サンプル 1 個を持つ init セグメントとメディアセグメントを返す
+fn build_large_payload_segments() -> (Vec<u8>, Vec<u8>) {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let sample = create_video_sample(65_536);
+    let mut media_segment = muxer
+        .create_media_segment_metadata(std::slice::from_ref(&sample))
+        .expect("メディアセグメントの作成に失敗した");
+    media_segment.extend_from_slice(&vec![0u8; 65_536]);
+    let init_segment = muxer
+        .init_segment_bytes()
+        .expect("init セグメントの作成に失敗した");
+    (init_segment, media_segment)
+}
+
+/// サイズ 0 の `TrunSamples::CountOnly(16_777_216)` を持つメディアセグメントが
+/// `ErrorKind::InvalidData` の `DecodeError` になること
+#[test]
+fn count_only_trun_with_huge_sample_count_is_invalid_data() {
+    let (init_segment, media_segment) = build_init_and_media_segments();
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        moof_box.traf_boxes[0].trun_boxes[0].samples = TrunSamples::CountOnly(16_777_216);
+    });
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("入力のバイト数を超えるサンプル数を展開してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "入力のバイト数を超えるサンプル数",
+    );
+}
+
+/// サイズ 0 の件数だけの `trun` のサンプル数が `data` のバイト数と等しい場合は成功し、
+/// 1 多い場合は `ErrorKind::InvalidData` の `DecodeError` になること
+#[test]
+fn count_only_trun_sample_count_boundary_matches_data_size() {
+    let (init_segment, media_segment) = build_init_and_media_segments();
+    // `CountOnly(0)` に置き換えた後の `data` のバイト数を L とする。
+    // 件数だけの trun のバイト数は件数によらないので、L は件数を変えても変わらない
+    let base_segment = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        moof_box.traf_boxes[0].trun_boxes[0].samples = TrunSamples::CountOnly(0);
+    });
+    let data_len = u32::try_from(base_segment.len()).expect("data の長さは u32 に収まる");
+
+    let boundary_segment = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        moof_box.traf_boxes[0].trun_boxes[0].samples = TrunSamples::CountOnly(data_len);
+    });
+    assert_eq!(
+        boundary_segment.len(),
+        base_segment.len(),
+        "件数を変えても data の長さが変わった"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let samples = demuxer
+        .handle_media_segment(&boundary_segment)
+        .expect("サンプル数が data のバイト数と等しい入力がエラーになった");
+    assert_eq!(
+        samples.len(),
+        data_len as usize,
+        "返るサンプル数が data のバイト数と一致しない"
+    );
+
+    let over_segment = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        moof_box.traf_boxes[0].trun_boxes[0].samples = TrunSamples::CountOnly(data_len + 1);
+    });
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&over_segment)
+        .expect_err("サンプル数が data のバイト数を超える入力がエラーにならない");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "サンプル数が data のバイト数を超える入力",
+    );
+}
+
+/// サイズが 1 以上の複数の `trun` が同じ範囲を指し、総数が `data` のバイト数を超えると
+/// `ErrorKind::InvalidData` の `DecodeError` になること
+#[test]
+fn multiple_count_only_truns_sharing_mdat_range_exceed_data_size() {
+    let (init_segment, media_segment) = build_large_payload_segments();
+
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        traf_box.tfhd_box.default_sample_size = Some(1);
+        let base_trun = traf_box.trun_boxes[0].clone();
+        // mdat のペイロードの先頭を data_offset で指す trun を 64 個並べる
+        traf_box.trun_boxes = (0..64)
+            .map(|_| {
+                let mut trun_box = base_trun.clone();
+                trun_box.samples = TrunSamples::CountOnly(65_536);
+                trun_box
+            })
+            .collect();
+    });
+    assert!(
+        rewritten.len() < 64 * 65_536,
+        "data の長さが 64 個の trun の合計サンプル数より小さい"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("複数の trun が同じ範囲を指す入力を展開してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "複数の trun が同じ範囲を指す入力",
+    );
+}
+
+/// 対応トラックの `traf` を 2 つ持ち、`traf` をまたいだ総数が `data` のバイト数を超えると
+/// `ErrorKind::InvalidData` の `DecodeError` になること
+#[test]
+fn multiple_trafs_count_only_truns_exceed_data_size() {
+    let (init_segment, media_segment) = build_large_payload_segments();
+
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let base_traf = moof_box.traf_boxes[0].clone();
+        let mut first_traf = base_traf.clone();
+        first_traf.tfhd_box.default_sample_size = Some(1);
+        first_traf.trun_boxes[0].samples = TrunSamples::CountOnly(65_536);
+        let mut second_traf = base_traf;
+        second_traf.tfhd_box.default_sample_size = Some(1);
+        second_traf.trun_boxes[0].samples = TrunSamples::CountOnly(65_536);
+        moof_box.traf_boxes = vec![first_traf, second_traf];
+    });
+    assert!(
+        rewritten.len() >= 65_536 && rewritten.len() < 131_072,
+        "data の長さが 1 つの traf のサンプル数以上で 2 つの traf の合計未満"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("複数の traf にわたるサンプル数が上限を超える入力を展開してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "複数の traf にわたるサンプル数",
+    );
+}
+
+/// 読み飛ばすトラックの `CountOnly(16_777_216)` は件数に数えず、
+/// 対応トラックのサンプルが成功すること
+///
+/// 読み飛ばすトラックの `default_sample_size` を 0 にして `mdat` に読み飛ばすデータを入れず、
+/// `data.len()` を 16,777,216 未満にする。読み飛ばすトラックを誤って数える実装では、
+/// 新しい上限に当たってこのテストが失敗する。
+#[test]
+fn skipped_track_count_only_trun_is_not_counted() {
+    let payload = [0u8; TRACK_SAMPLE_SIZE];
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let mut media_segment = muxer
+        .create_media_segment_metadata(&[create_video_sample(payload.len())])
+        .expect("media セグメントの作成に失敗した");
+    media_segment.extend_from_slice(&payload);
+    let init_segment = muxer
+        .init_segment_bytes()
+        .expect("init セグメントの作成に失敗した");
+
+    // 読み飛ばすトラック（handler_type = meta、track_id = 2、trex.default_sample_size = 0）を足す
+    let init_segment = rewrite_init_segment(&init_segment, |moov_box| {
+        let mut trak = moov_box.trak_boxes[0].clone();
+        trak.tkhd_box.track_id = 2;
+        trak.mdia_box.hdlr_box.handler_type = *b"meta";
+        moov_box.trak_boxes.push(trak);
+
+        let mvex_box = moov_box.mvex_box.as_mut().expect("mvex を含む");
+        let mut trex_box = mvex_box.trex_boxes[0].clone();
+        trex_box.track_id = 2;
+        trex_box.default_sample_size = 0;
+        mvex_box.trex_boxes.push(trex_box);
+    });
+
+    // メディアセグメントの先頭に、読み飛ばすトラックの traf を足す
+    let (mut moof_box, original_moof_size) =
+        MoofBox::decode(&media_segment).expect("media セグメントからの moof デコードに失敗した");
+    moof_box.traf_boxes[0].tfhd_box.default_base_is_moof = false;
+    let mut skipped_traf_box = moof_box.traf_boxes[0].clone();
+    skipped_traf_box.tfhd_box.track_id = 2;
+    // 読み飛ばすトラックのサンプルサイズを 0 にして、mdat に読み飛ばすデータを入れない
+    skipped_traf_box.tfhd_box.default_sample_size = Some(0);
+    skipped_traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(16_777_216);
+    skipped_traf_box.trun_boxes[0].data_offset = Some(0);
+    moof_box.traf_boxes.insert(0, skipped_traf_box);
+
+    let moof_size = moof_box
+        .encode_to_vec()
+        .expect("moof のエンコードに失敗した")
+        .len();
+    moof_box.traf_boxes[0].trun_boxes[0].data_offset =
+        Some(i32::try_from(moof_size + MDAT_HEADER_SIZE).expect("i32 に収まる"));
+    // 対応トラックのサンプルは読み飛ばすトラックのデータの直後（mdat の payload 先頭）にある
+    moof_box.traf_boxes[1].trun_boxes[0].data_offset = Some(0);
+    let mut rewritten = moof_box
+        .encode_to_vec()
+        .expect("moof のエンコードに失敗した");
+    rewritten.extend_from_slice(&media_segment[original_moof_size..]);
+    assert!(
+        rewritten.len() < 16_777_216,
+        "data の長さが 16,777,216 バイト以上ある"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let samples = demuxer
+        .handle_media_segment(&rewritten)
+        .expect("読み飛ばすトラックの CountOnly が上限に数えられた");
+    assert_eq!(samples.len(), 1, "対応トラックのサンプル数が 1 でない");
+    assert_eq!(
+        samples[0].track.track_id, 1,
+        "対応トラックのサンプルではない"
+    );
+    assert_eq!(
+        samples[0].data_size, TRACK_SAMPLE_SIZE,
+        "対応トラックのサンプルサイズが合わない"
+    );
+}
+
+/// 上限を超える入力でエラーを返した後に正当なメディアセグメントを渡すと、
+/// エラーがなかった場合と同じサンプルを返すこと
+///
+/// サンプルを一部積んだ後にエラーになる入力を使い、作業用の状態を
+/// `track_runtimes` に書き戻さないことも確認する。
+#[test]
+fn count_only_trun_error_does_not_change_state() {
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let first_sample = create_video_sample(16);
+    let mut first_segment = muxer
+        .create_media_segment_metadata(std::slice::from_ref(&first_sample))
+        .expect("1 つ目のメディアセグメントの作成に失敗した");
+    first_segment.extend_from_slice(&[0u8; 16]);
+    let init_segment = muxer
+        .init_segment_bytes()
+        .expect("init セグメントの作成に失敗した");
+    let second_sample = create_video_sample(65_536);
+    let mut second_segment = muxer
+        .create_media_segment_metadata(std::slice::from_ref(&second_sample))
+        .expect("2 つ目のメディアセグメントの作成に失敗した");
+    second_segment.extend_from_slice(&vec![0u8; 65_536]);
+
+    // 1 つ目の traf は正常に完了させて作業用の next_decode_times を進め、
+    // 2 つ目の traf で上限エラーを起こす
+    let invalid_segment = rewrite_media_segment_moof(&second_segment, |moof_box| {
+        let base_traf = moof_box.traf_boxes[0].clone();
+        let mut first_traf = base_traf.clone();
+        first_traf.tfhd_box.default_sample_size = Some(1);
+        first_traf.tfhd_box.default_sample_duration = Some(1);
+        first_traf.trun_boxes[0].samples = TrunSamples::CountOnly(65_536);
+        let mut second_traf = base_traf;
+        second_traf.tfhd_box.default_sample_size = Some(1);
+        second_traf.tfhd_box.default_sample_duration = Some(1);
+        second_traf.trun_boxes[0].samples = TrunSamples::CountOnly(65_536);
+        moof_box.traf_boxes = vec![first_traf, second_traf];
+    });
+    assert!(
+        invalid_segment.len() >= 65_536 && invalid_segment.len() < 131_072,
+        "data の長さが 1 つの traf のサンプル数以上で 2 つの traf の合計未満"
+    );
+
+    // tfdt の無い正当なセグメント。timestamp が next_decode_times から始まるため、
+    // 作業用の next_decode_times が書き戻されていれば control と値がずれる
+    let no_tfdt_segment = rewrite_tfdt(&first_segment, None);
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    demuxer
+        .handle_media_segment(&first_segment)
+        .expect("1 つ目のメディアセグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&invalid_segment)
+        .expect_err("上限を超える入力がエラーにならない");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "上限を超える入力",
+    );
+
+    let samples = demuxer
+        .handle_media_segment(&no_tfdt_segment)
+        .expect("エラー後の正当なメディアセグメントの処理に失敗した");
+
+    let mut control = Fmp4SegmentDemuxer::new();
+    control
+        .handle_init_segment(&init_segment)
+        .expect("control の init セグメントの処理に失敗した");
+    control
+        .handle_media_segment(&first_segment)
+        .expect("control の 1 つ目のメディアセグメントの処理に失敗した");
+    let expected = control
+        .handle_media_segment(&no_tfdt_segment)
+        .expect("control の 2 つ目のメディアセグメントの処理に失敗した");
+    assert_eq!(
+        samples.len(),
+        expected.len(),
+        "エラー後のサンプル数が変わった"
+    );
+    assert_eq!(
+        samples[0].sample_entry, expected[0].sample_entry,
+        "エラー後の sample_entry が変わった"
+    );
+    assert_eq!(
+        samples[0].timestamp, expected[0].timestamp,
+        "エラー後の timestamp が変わった"
     );
 }

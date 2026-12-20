@@ -345,6 +345,7 @@ impl Fmp4SegmentDemuxer {
     /// - `moof` と `mdat` の間にサイズが 0 のボックスがある場合
     /// - `mdat` の後ろに、size=1 + largesize=0 のボックス、宣言サイズが入力の末尾を超えるボックス、
     ///   ボックスヘッダーに満たない端数がある場合
+    /// - 1 回の呼び出しで返すサンプルの総数が `data` のバイト数を超える場合
     ///
     /// `mdat` の後ろにある 32 ビットの size=0 のボックスは、入力の末尾まで続くボックスとして受け付ける。
     ///
@@ -371,6 +372,9 @@ impl Fmp4SegmentDemuxer {
     /// `file_offset` は `data` の先頭がファイル先頭から何バイト目かを表す。
     /// `tfhd` の `base_data_offset` がファイル先頭からの絶対値である場合に、
     /// スライス先頭からの相対値へ変換するために使う。
+    ///
+    /// 返すサンプルの総数を `data` のバイト数以下に制限する点と、その上限を超えた場合の
+    /// エラーは [`handle_media_segment()`](Self::handle_media_segment) と同じである。
     pub fn handle_media_segment_with_file_offset(
         &mut self,
         data: &[u8],
@@ -606,6 +610,20 @@ impl Fmp4SegmentDemuxer {
                 for trun in &traf.trun_boxes {
                     let trun_data_start =
                         resolve_trun_data_start(trun, base_data_offset, prev_trun_data_end)?;
+
+                    // 1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限する。
+                    // 件数だけの trun は既定のサンプルサイズが 0 ならサイズ 0 のサンプルになり、
+                    // 複数の trun や traf が同じデータ範囲を指すこともできるため、
+                    // サンプルごとの境界検査だけでは件数が入力の大きさで抑えられない
+                    if pending_samples
+                        .len()
+                        .checked_add(trun_sample_count(trun))
+                        .is_none_or(|total| total > data.len())
+                    {
+                        return Err(DemuxError::DecodeError(Error::invalid_data(
+                            "total sample count exceeds data size",
+                        )));
+                    }
 
                     let mut sample_data_offset = trun_data_start;
 

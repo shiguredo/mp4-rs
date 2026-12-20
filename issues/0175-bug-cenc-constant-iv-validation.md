@@ -1,7 +1,7 @@
 # CENC の `tenc` の保護パラメーターと `cbcs` の constant IV 長の検証を仕様に合わせる
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-cenc-constant-iv-validation
 - Polished: 2026-12-20
 - Deps-Closed: 0172
@@ -32,7 +32,7 @@ ISO/IEC 23001-7:2023 9.1 と 10.4.1 に合わせて、`tenc` の `default_isProt
 - `wasm` の `parse_tenc` に `default_is_protected == 0` なら `default_per_sample_iv_size == 0` の検査を追加する。`cbcs` の constant IV 長は `SinfBox` の encode 時の検査に任せ、`parse_sinf` では検査しない
 - 既存のテストと PBT で `cbcs` に 8 バイトの constant IV を使っている箇所と、`default_is_protected == 0` で per-sample IV 8 / 16 を使っている箇所を更新する。更新対象は次のとおり
   - `tests/test_boxes_cenc.rs`: `TencBox` の `default_is_protected == 0` / per-sample IV 8 / 16 の拒否テスト、`SinfBox` の `cbcs` constant IV 8 の拒否と 16 の受理テストを追加する
-  - `tests/test_mux_fmp4_segment.rs`: `muxer_rejects_encryption_info_for_clear_track` の `tenc` を `default_is_protected = 0` / IV 0 に更新する。`cbcs` の 8 バイト constant IV を使うテストを 16 バイトに更新し、8 バイトの `tenc` / サンプル constant IV の拒否テストを追加する。`muxer_writes_sgpd_and_sbgp_for_constant_iv_rotation` は両方 16 バイトにすると `sgpd.default_length` が `Some(37)` になるため、`sgpd` エントリーの内容と `sbgp` の分割の検証を残したまま `muxer_writes_fixed_default_length_for_constant_iv_rotation` に統合する。固定長テストの `default_length` は `Some(37)` に更新し、コメントの `8 バイトの constant IV なので 29` も合わせて更新する
+  - `tests/test_mux_fmp4_segment.rs`: `muxer_rejects_encryption_info_for_clear_track` の `tenc` を `default_is_protected = 0` / IV 0 に更新する。`cbcs` の 8 バイト constant IV を使うテストを 16 バイトに更新し、8 バイトの `tenc` / サンプル constant IV の拒否テストを追加する。`muxer_writes_fixed_default_length_for_constant_iv_rotation` を削除し、`muxer_writes_sgpd_and_sbgp_for_constant_iv_rotation` に `sgpd` エントリーの内容と `sbgp` の分割の検証を残したまま統合する。`muxer_writes_sgpd_and_sbgp_for_constant_iv_rotation` の `default_length` は `Some(37)` に更新する
   - `tests/test_demux_fmp4_segment.rs`: `cbcs` の 8 バイト constant IV を使うテストを 16 バイトに更新する。`clear_track_without_sai_returns_no_encryption_info` の `tenc` を `default_is_protected = 0` / IV 0 に更新する。`selective_encryption_sai_with_clear_default_is_invalid_data` の `tenc` の書き換えで IV も 0 にする。`seig` の `cbcs` 8 バイト拒否テストを追加する
   - `pbt/tests/prop_boxes_cenc.rs`: `arb_tenc_box` を `default_is_protected == 0` なら IV 0 にする。`arb_tenc_box_for_scheme` の `cbcs` の constant IV は 16 に固定し、`arb_sinf_box` も同様に更新する
   - `pbt/tests/prop_additional_boxes.rs`: `arb_tenc_box` / `arb_cenc_sinf_box` を同様に更新する
@@ -54,3 +54,27 @@ ISO/IEC 23001-7:2023 9.1 と 10.4.1 に合わせて、`tenc` の `default_isProt
 - `TencBox` / `SinfBox` / `EncvBox` / `EncaBox` / `SampleEncryptionInfo::constant_iv` / `TrackEncryption` / `check_seig_entry_against_tenc` の doc と `skills/shiguredo-mp4/SKILL.md` が更新されている
 - `CHANGES.md` の `## develop` に `[FIX]` がある
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する
+
+## 解決方法
+
+- `src/boxes_cenc.rs`
+  - `TencBox` の decode / encode で、`default_is_protected == 0` で `default_per_sample_iv_size != 0` の入力を拒否するようにした (decode は `InvalidData`、encode は `InvalidInput`)
+  - `check_tenc_for_scheme` と `SinfBox::decode` で、`cbcs` で `tenc.default_constant_iv` が存在し 16 バイトでない入力を拒否するようにした (encode は `InvalidInput`、decode は `InvalidData`)
+  - 根拠 (ISO/IEC 23001-7:2023 9.1 と 10.4.1) と将来改訂の注記を doc / コメントに書いた
+  - `TencBox` / `SinfBox` / `EncvBox` / `EncaBox` / `SampleEncryptionInfo::constant_iv` / `SeigEntry::constant_iv` の doc を更新した
+- `src/demux_fmp4_segment.rs`
+  - `check_seig_entry_against_tenc` で、`cbcs` の `seig.constant_iv` が 16 バイトでない入力を `DemuxError::DecodeError(ErrorKind::InvalidData)` で拒否するようにした (`cbcs` 判定と既存の 8 / 16 検査の後)
+- `src/mux_fmp4_segment.rs`
+  - `TrackEncryption::validate_sample_encryption` で、`cbcs` の `SampleEncryptionInfo::constant_iv` が 16 バイトでない入力を `MuxError::EncodeError(ErrorKind::InvalidInput)` で拒否するようにした (`cbcs` 判定と既存の 8 / 16 検査の後)
+  - `build_seig_sample_groups` の可変長 `default_length = 0` 分岐を削除し、`seig` エントリーの長さを常に `default_length` に設定するようにした
+- `wasm/src/sample_entry/cenc_entry.rs`
+  - `parse_tenc` で `default_is_protected == 0` で `default_per_sample_iv_size != 0` の JSON を拒否するようにした
+- `tests/test_boxes_cenc.rs` / `tests/test_mux_fmp4_segment.rs` / `tests/test_demux_fmp4_segment.rs`
+  - 既存の `cbcs` の 8 バイト constant IV を 16 バイトに更新し、`tenc` の 0 / 8・0 / 16 の拒否、`SinfBox` の `cbcs` 8 バイト拒否と 16 バイト受理、`seig` の `cbcs` 8 バイト拒否、`SampleEncryptionInfo::constant_iv` の `cbcs` 8 バイト拒否、`InsufficientBuffer` のテストを追加した
+  - `muxer_writes_fixed_default_length_for_constant_iv_rotation` を削除し、`muxer_writes_sgpd_and_sbgp_for_constant_iv_rotation` に統合した
+- `pbt/tests/prop_boxes_cenc.rs` / `pbt/tests/prop_additional_boxes.rs` / `pbt/tests/prop_fmp4_segment_mux_demux.rs`
+  - 生成器を更新し、`cbcs` の constant IV を 16 バイトに固定し、`default_is_protected == 0` なら per-sample IV を 0 にした
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、既存の `[ADD]` の `sgpd` の `default_length` の記述を最終状態に更新した
+- `skills/shiguredo-mp4/SKILL.md`
+  - `seig` と `constant_iv` の記述を 16 バイトに更新した

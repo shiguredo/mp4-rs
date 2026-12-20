@@ -393,6 +393,10 @@
 - [FIX] `Fmp4SegmentMuxer` が字幕トラックでハンドラー種別とメディアヘッダーの組が異なるサンプルエントリーを同じトラックに入れていたのを修正する
   - 別セグメントで既存の先頭サンプルエントリーと組が異なるサンプルエントリーを追加しようとすると `MuxError::MixedSampleEntries` を返し、`stsd` とトラック属性が食い違う init セグメントを生成しない
   - @voluntas
+- [FIX] `Mp4FileDemuxer` のエラー状態が 1 回の呼び出しで解除されていたのを修正する
+  - エラー状態のあいだ `required_input` は `None` のままで、`tracks`・`next_sample`・`prev_sample`・`seek` は呼び出すたびに同じエラーを返す
+  - エラー状態の `handle_input` は入力を処理せず、保存済みのエラーを新しいエラーで上書きしない
+  - @voluntas
 
 ### misc
 

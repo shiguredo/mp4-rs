@@ -388,7 +388,8 @@ impl Mp4FileDemuxer {
     ///
     /// [`Self::handle_input`] はエラーを返さず内部に保持するため、
     /// 呼び出し側が早期に検出したい場合に使う。
-    /// エラーは [`Self::tracks`] などの呼び出しで消費される。
+    /// エラーは消費されず保持され、[`Self::tracks`] などの呼び出しは
+    /// エラー状態のあいだ同じエラーを返し続ける。
     pub fn last_error(&self) -> Option<&DemuxError> {
         self.handle_input_error.as_ref()
     }
@@ -396,6 +397,7 @@ impl Mp4FileDemuxer {
     /// 次の処理を進めるために必要な I/O の位置とサイズを返す
     ///
     /// デマルチプレックス処理が初期化済みの場合は `None` を返す。
+    /// また、エラー状態の場合は初期化済みでなくても `None` を返す。
     /// それ以外の場合は、必要なファイルデータの情報を返す。
     pub fn required_input(&self) -> Option<RequiredInput> {
         if self.handle_input_error.is_some() {
@@ -429,14 +431,21 @@ impl Mp4FileDemuxer {
     /// もし、異なる範囲や、不十分なデータサイズの入力（つまり [`RequiredInput::is_satisfied_by()`] が `false` になる入力）が渡された場合には、
     /// [`Mp4FileDemuxer`] はエラー状態に遷移する
     ///
-    /// エラー状態に遷移した後は、 [`Mp4FileDemuxer::required_input()`] は常に `None` を返し、
-    /// [`Mp4FileDemuxer::tracks()] や [`Mp4FileDemuxer::next_sample()] の次の呼び出しはエラーを返すようになる
+    /// エラー状態に遷移した後は、[`Mp4FileDemuxer::required_input()`] は常に `None` を返し、
+    /// [`Mp4FileDemuxer::tracks()`]・[`Mp4FileDemuxer::next_sample()`]・
+    /// [`Mp4FileDemuxer::prev_sample()`]・[`Mp4FileDemuxer::seek()`] は呼び出すたびに同じエラーを返す。
+    /// エラー状態のあいだの [`Mp4FileDemuxer::handle_input()`] 呼び出しは入力を処理せず、保存済みのエラーも上書きしない。
     ///
     /// なお [`Mp4FileDemuxer::required_input()`] で指定された範囲よりも多くのデータを渡す分には問題はない
     /// （極端なケースでは、入力ファイル全体のデータを一度に渡してしまっても構わない）
     pub fn handle_input(&mut self, input: Input) {
-        if self.handle_input_error.is_none()
-            && let Some(required) = self.required_input()
+        // エラー状態では入力を処理しない。処理するとフェーズが進み、
+        // 保存済みのエラーが新しいエラーで上書きされるおそれがある
+        if self.handle_input_error.is_some() {
+            return;
+        }
+
+        if let Some(required) = self.required_input()
             && !required.is_satisfied_by(input)
         {
             let size_desc = required
@@ -766,9 +775,9 @@ impl Mp4FileDemuxer {
         }
     }
 
-    fn ensure_initialized(&mut self) -> Result<(), DemuxError> {
-        if let Some(e) = self.handle_input_error.take() {
-            Err(e)
+    fn ensure_initialized(&self) -> Result<(), DemuxError> {
+        if let Some(e) = &self.handle_input_error {
+            Err(e.clone())
         } else if let Some(required) = self.required_input() {
             Err(DemuxError::InputRequired(required))
         } else {
@@ -875,5 +884,41 @@ mod tests {
 
         assert_eq!(tracks.len(), 1);
         assert!(matches!(tracks[0].kind, TrackKind::Video));
+    }
+
+    /// エラー状態の `handle_input` がフェーズを進めないこと
+    ///
+    /// `phase` は private なため、公開 API ではフェーズの前進を直接観測できない。
+    /// 公開 API の契約は `tests/test_demux_mp4_file.rs` で確認し、
+    /// ここではエラー状態でファイル全体の入力を渡してもフェーズが変わらないことを確認する。
+    #[test]
+    fn handle_input_does_not_advance_phase_in_error_state() {
+        let file_data = include_bytes!("../tests/testdata/beep-aac-audio.mp4");
+        let mut demuxer = Mp4FileDemuxer::new();
+        demuxer.handle_input(Input {
+            position: 0,
+            data: &file_data[..4],
+        });
+        assert!(
+            matches!(demuxer.phase, Phase::ReadFtypBoxHeader),
+            "エラー直後のフェーズが ReadFtypBoxHeader ではない"
+        );
+        assert!(
+            demuxer.handle_input_error.is_some(),
+            "エラー状態になっていない"
+        );
+
+        demuxer.handle_input(Input {
+            position: 0,
+            data: file_data,
+        });
+        assert!(
+            matches!(demuxer.phase, Phase::ReadFtypBoxHeader),
+            "エラー状態の handle_input でフェーズが進んだ"
+        );
+        assert!(
+            demuxer.handle_input_error.is_some(),
+            "エラー状態の handle_input でエラーが解除された"
+        );
     }
 }

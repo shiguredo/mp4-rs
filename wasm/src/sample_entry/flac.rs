@@ -49,8 +49,8 @@ pub(crate) fn fmt_json(f: &mut nojson::JsonFormatter<'_, '_>, data: &FlacBox) ->
 /// `dfLa` のメタデータブロック列を検証する
 ///
 /// Xiph の FLAC 仕様では、先頭ブロックは STREAMINFO でなければならず、
-/// 最後のブロックだけが `last` フラグを持つ。コアの `DflaBox::decode` と同じ制約を
-/// 入力側でも検査し、読み戻せない MP4 を生成しないようにする。
+/// 最後のブロックだけが `last` フラグを持つ。コアの `DflaBox::encode` と同じ制約を
+/// 入力側でも検査し、不正な MP4 を生成しないようにする。
 fn validate_metadata_blocks(
     member: nojson::RawJsonValue<'_, '_>,
     blocks: &[FlacMetadataBlock],

@@ -1,7 +1,7 @@
 # `MfraBox` の decode で未知の子ボックスを捨てずに保持する
 
 - Created: 2026-11-24
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-mfra-unknown-boxes
 - Polished: 2026-12-20
 - Deps-Closed: 0125
@@ -110,3 +110,24 @@ develop で次のことを確認した。
 - `MfraBox` の型 doc、`unknown_boxes` の field doc、`MfraBox::encode` と `MfraBox::decode` のコメントが新しい契約を記載している
 - `CHANGES.md` の `## develop` に `[CHANGE]` を追加し、0125 の `[FIX]` エントリの説明を最終状態に合わせて書き換える
 - `cargo fmt --all --check`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する
+
+## 解決方法
+
+- `src/boxes_fmp4.rs`
+  - `MfraBox` に `unknown_boxes: Vec<UnknownBox>` を追加した。field doc は「`tfra` と `mfro` 以外の子ボックス群（未知の box_type を含む）。対応しないバージョンの `tfra` は含まない」とし、型 doc に `tfra_boxes` にも `unknown_boxes` にも含めないことと、size=0 の未知の子ボックスを `InvalidData` で拒否することを記載した
+  - `MfraBox::decode` で、`tfra`（対応するバージョンのもの）と `mfro` 以外の子ボックスを `UnknownBox::decode_at` で読んで `unknown_boxes` に入れるようにした。未対応バージョンの `tfra` の読み飛ばしと、`mfro` が複数ある場合に後のものを採る扱いは変えていない
+  - `MfraBox::encode` を通常ヘッダー、`tfra_boxes`、`unknown_boxes`、`mfro` の順に変更し、`mfro.size` の末尾上書きは維持した。`MfraBox::encode` のコメントの短縮理由から未知の子ボックスの読み飛ばしを外し、未対応バージョンの `tfra` の読み飛ばし、複数ある `mfro` の先頭の破棄、64 ビットヘッダーの 32 ビット化に置き換えた
+  - `BaseBox::children` を `tfra_boxes`、`unknown_boxes`、`mfro` の順に変更した
+- `src/mux_fmp4_segment.rs`
+  - `Fmp4SegmentMuxer::mfra_bytes` の `MfraBox` の構造体リテラルに `unknown_boxes: Vec::new()` を追加した。出力のバイト列は変わらない
+- `pbt/tests/prop_fmp4_boxes.rs`
+  - `mfra_box_decode_encode_rewrites_mfro_size` を、`free` が `unknown_boxes` に保持され、出力が `tfra` 列、`free`、`mfro` の順になり、出力の長さが入力と同じになることを確認する内容に書き換えた。入力の `mfro.size` は free の有無にかかわらず出力のバイト数と異なる値にし、書き換えを検証できるようにした
+  - `mfra_box_preserves_unknown_children` を追加した。`tfra` 列の任意の位置に `tfra` / `mfro` / `uuid` 以外の種別の子ボックスを 0〜3 個挟み、32 ビットと largesize の両方のヘッダーを混ぜて、入力順の保持と encode → decode の等価性を確認する
+  - `mfra_box_skips_unsupported_version_tfra` に `decoded.unknown_boxes.is_empty()` の assert を追加した
+- `tests/test_boxes_fmp4.rs`
+  - `wrap_box` テストヘルパーを親モジュールへ移し、`tfdt_tfra_unsupported_version` と `mfra_unknown_boxes` で共有した
+  - `mfro` の後ろにある未知の子ボックスの decode での保持、encode での `mfro` の前への移動、`mfro.size` の書き換えを確認するテストを追加した
+  - `mfro` の後ろにある 32 ビットの size=0 の未知の子ボックスが `InvalidData` になること、`mfro` を 2 つ含む場合に後のものが採用され `unknown_boxes` に `mfro` が入らないこと、`children` の順序と `is_unknown_box()` を確認するテストを追加した
+- `CHANGES.md`
+  - `## develop` に `MfraBox` の `unknown_boxes` 追加の `[CHANGE]` を追加し、構造体リテラルへの `unknown_boxes: Vec::new()` の追加、未知の子ボックスの保持、size=0 の未知の子ボックスの拒否、encode の順序と `children` の変更を記載した
+  - 0125 の `[FIX]` エントリの説明を、未知の子ボックスの読み飛ばしを原因としない内容に書き換えた

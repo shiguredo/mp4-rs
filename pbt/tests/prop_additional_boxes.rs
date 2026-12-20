@@ -132,9 +132,10 @@ fn arb_flac_streaminfo_block(ctx: &mut TestCaseContext, is_last: bool) -> FlacMe
 /// DflaBox を生成する
 ///
 /// 先頭は STREAMINFO にし、その後に STREAMINFO 以外の種別のブロックを 0-3 個続ける。
-/// encode は先頭のブロックの種別だけを検査し、後続のブロックの種別では拒否しないことを確かめるため。
-/// 最終ブロックフラグは末尾のブロックだけに立てる。途中のブロックに立てると、decode がそこで列を打ち切り、
-/// 残りのデータがあるとして `InvalidData` を返すため
+/// encode は先頭のブロックの種別と最終ブロックフラグの位置を検査し、後続のブロックの種別では
+/// 拒否しないことを確かめるため。
+/// 最終ブロックフラグは末尾のブロックだけに立てる。途中のブロックに立てると encode が拒否し、
+/// decode もそこで列を打ち切って残りのデータがあるとして `InvalidData` を返すため
 fn arb_dfla_box(ctx: &mut TestCaseContext) -> DflaBox {
     let following_count = noprop::sample_usize_in(ctx, 0..4);
     let mut metadata_blocks = vec![arb_flac_streaminfo_block(ctx, following_count == 0)];

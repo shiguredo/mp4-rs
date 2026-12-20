@@ -1807,8 +1807,11 @@ pub struct DflaBox {
     /// 最初のブロックは必ず STREAMINFO (block_type=0) でなければならない。
     /// 空の場合と、最初のブロックが STREAMINFO でない場合、
     /// [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
-    /// 仕様上、最終ブロックフラグは末尾のブロックだけに立てるが、
-    /// [`Encode::encode`] はフラグの位置を検査せず、指定された値のまま書き出す。
+    /// 最終ブロックフラグは末尾のブロックだけに 1 を立て、それ以外のブロックは 0 でなければならず、
+    /// 満たさない場合（末尾のブロックのフラグが 1 でない場合や、
+    /// 末尾以外のブロックのフラグが 0 でない場合）は
+    /// [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
+    /// [`Decode::decode`] はフラグが立っていない列も受理する。
     pub metadata_blocks: Vec<FlacMetadataBlock>,
 }
 
@@ -1822,11 +1825,11 @@ impl DflaBox {
 impl Encode for DflaBox {
     fn encode(&self, buf: &mut [u8]) -> Result<usize> {
         // Encapsulation of FLAC in ISO Base Media File Format（バージョン 0.0.4）の 3.3.2 は、
-        // `dfLa` に最低 1 個のメタデータブロックがあり、先頭が STREAMINFO であることを求める。
-        // `DflaBox::decode` が列を拒否する条件のうち、この 2 つを検査する。
-        // 同節は最終ブロックフラグを末尾のブロックだけに立てることも定めているが、フラグの位置は検査せず、
-        // 指定された値のまま書き出す（途中のブロックにフラグが立った列は decode が拒否し、
-        // どのブロックにもフラグが立っていない列は decode も受理する）。
+        // `dfLa` に最低 1 個のメタデータブロックがあり、先頭が STREAMINFO であることと、
+        // 最終ブロックフラグを末尾のブロックだけに立てることを求める。
+        // ここではこの 3 つを検査し、満たさない列は `InvalidInput` を返す。
+        // 最終ブロックフラグの位置を直して書き出すことはしない。
+        // `DflaBox::decode` はフラグが立っていない列も受理する。
         // バッファの長さによってエラー種別が変わらないよう、ヘッダーを書き込む前に検査する。
         // なお、ここでの扱いはこの文書のバージョン 0.0.4 に基づくものであり、将来の改訂で変わる可能性がある。
         let Some(first_block) = self.metadata_blocks.first() else {
@@ -1839,6 +1842,20 @@ impl Encode for DflaBox {
                 "First metadata block in dfLa must be STREAMINFO (block_type=0), got {}",
                 first_block.block_type.get()
             )));
+        }
+        // `Uint::new` は範囲を検証しないため、`as_bool()` ではなく `get()` で期待値と比較する
+        for (index, block) in self.metadata_blocks.iter().enumerate() {
+            let expected = if index + 1 == self.metadata_blocks.len() {
+                1
+            } else {
+                0
+            };
+            let actual = block.last_metadata_block_flag.get();
+            if actual != expected {
+                return Err(Error::invalid_input(format!(
+                    "Last metadata block flag must be 1 on the last metadata block and 0 on all others (index={index}, last_metadata_block_flag={actual})"
+                )));
+            }
         }
 
         let header = BoxHeader::new_variable_size(Self::TYPE);

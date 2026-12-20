@@ -2571,6 +2571,19 @@ mod dfla_error_tests {
         }
     }
 
+    /// `block_type` と最終ブロックフラグの値（0 と 1 以外も指定できる）を指定した
+    /// メタデータブロックを組み立てる
+    fn make_metadata_block_with_last_flag(
+        block_type: Uint<u8, 7>,
+        last_metadata_block_flag: u8,
+    ) -> FlacMetadataBlock {
+        FlacMetadataBlock {
+            last_metadata_block_flag: Uint::new(last_metadata_block_flag),
+            block_type,
+            block_data: vec![0; 34],
+        }
+    }
+
     /// `encode_to_vec` と空のバッファへの `encode` の両方が `InvalidInput` を返すことを確認する
     ///
     /// 空のバッファでも `InvalidInput` になることで、ヘッダーを書き込む前に検査していることを確かめる
@@ -2630,6 +2643,95 @@ mod dfla_error_tests {
                 &dfla,
                 &format!("先頭の block_type={block_type} の後に STREAMINFO"),
             );
+        }
+    }
+
+    /// DflaBox: 最終ブロックフラグが末尾のブロックだけに立っていない列の encode は
+    /// `InvalidInput` になる
+    ///
+    /// 末尾以外のブロックにフラグが立った列、複数のブロックにフラグが立った列、
+    /// どのブロックにもフラグが立っていない列、範囲外のフラグ値の列を確認する。
+    /// すべての列の先頭は STREAMINFO にして、先頭種別の検査ではなく最終ブロックフラグの検査で
+    /// 拒否されることを確かめる。
+    /// 末尾のフラグが 2 の列は `as_bool()` を使っていないことを確かめ、非末尾のフラグが 2 や 3 の列は
+    /// 非末尾のフラグを `get() == 1` で判定していないことを確かめる。
+    #[test]
+    fn dfla_box_encode_rejects_invalid_last_metadata_block_flags() {
+        let streaminfo = |is_last: bool| {
+            make_metadata_block(FlacMetadataBlock::BLOCK_TYPE_STREAMINFO.get(), is_last)
+        };
+        let padding = |is_last: bool| {
+            make_metadata_block(FlacMetadataBlock::BLOCK_TYPE_PADDING.get(), is_last)
+        };
+
+        let cases: [(&str, DflaBox); 8] = [
+            (
+                "先頭だけにフラグが立った 2 ブロック列",
+                DflaBox {
+                    metadata_blocks: vec![streaminfo(true), padding(false)],
+                },
+            ),
+            (
+                "中間ブロックにフラグが立った 3 ブロック列",
+                DflaBox {
+                    metadata_blocks: vec![streaminfo(false), padding(true), padding(false)],
+                },
+            ),
+            (
+                "末尾と中間の両方にフラグが立った 3 ブロック列",
+                DflaBox {
+                    metadata_blocks: vec![streaminfo(false), padding(true), padding(true)],
+                },
+            ),
+            (
+                "どのブロックにもフラグが立っていない STREAMINFO 1 個の列",
+                DflaBox {
+                    metadata_blocks: vec![streaminfo(false)],
+                },
+            ),
+            (
+                "どのブロックにもフラグが立っていない 2 ブロック列",
+                DflaBox {
+                    metadata_blocks: vec![streaminfo(false), padding(false)],
+                },
+            ),
+            (
+                "末尾のブロックのフラグが 2 の列",
+                DflaBox {
+                    metadata_blocks: vec![make_metadata_block_with_last_flag(
+                        FlacMetadataBlock::BLOCK_TYPE_STREAMINFO,
+                        2,
+                    )],
+                },
+            ),
+            (
+                "先頭のブロックのフラグが 2 の 2 ブロック列",
+                DflaBox {
+                    metadata_blocks: vec![
+                        make_metadata_block_with_last_flag(
+                            FlacMetadataBlock::BLOCK_TYPE_STREAMINFO,
+                            2,
+                        ),
+                        padding(true),
+                    ],
+                },
+            ),
+            (
+                "中間のブロックのフラグが 3 の 3 ブロック列",
+                DflaBox {
+                    metadata_blocks: vec![
+                        streaminfo(false),
+                        make_metadata_block_with_last_flag(
+                            FlacMetadataBlock::BLOCK_TYPE_PADDING,
+                            3,
+                        ),
+                        padding(true),
+                    ],
+                },
+            ),
+        ];
+        for (label, dfla) in cases {
+            assert_encode_rejected(&dfla, label);
         }
     }
 

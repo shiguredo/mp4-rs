@@ -1,7 +1,7 @@
 # `DecoderSpecificInfo::decode` で入力が宣言サイズに足りない場合に `InsufficientBuffer` を返す
 
 - Created: 2026-11-24
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-decoder-specific-info-insufficient-buffer
 - Polished: 2026-12-20
 - Deps-Closed: 0128
@@ -78,3 +78,16 @@
   - 理由文字列の変化は 0146 では検証せず、0143 で扱う
 - `CHANGES.md` の `## develop` に `[FIX]` を追加する。`DecoderSpecificInfo::decode` が、入力が宣言されたペイロードの終端に達しない場合に `ErrorKind::InsufficientBuffer` を返すようになり、`DecoderConfigDescriptor` 経由では理由が変わることを記載する
 - `cargo test --workspace` が成功する
+
+## 解決方法
+
+- `src/descriptors.rs`
+  - `DecoderSpecificInfo::decode` を `decode_descriptor_payload` を使う形に書き直した。入力が宣言されたペイロードの終端に達しない場合に `ErrorKind::InsufficientBuffer` を返すようになり、タグ不一致とサイズ欄が `usize` に収まらない場合の `InvalidData` は従来どおり
+  - 旧挙動を維持する理由の冒頭コメントを削除した
+  - `descriptor_payload_end_overflow_is_insufficient_buffer` の対象に `DecoderSpecificInfo` を追加し、doc コメントを 4 型に更新した。`decoder_specific_info_payload_exceeds_boundary_with_usize_max_size` を削除した
+  - `esds_fuzz_input_with_short_decoder_config_descriptor` の doc コメントを、かつての `offset + size` による境界検査がオーバーフローしてパニックした入力であることが分かる内容に更新した
+- `tests/test_descriptors.rs`
+  - `decoder_specific_info_payload_exceeds_boundary` を `ErrorKind::InsufficientBuffer` まで照合する形にし、doc コメントとインラインコメントを新しい挙動に合わせた
+  - `decoder_config_descriptor_child_exceeds_declared_payload` の入力のコメントを、子の `DecoderSpecificInfo` が `InsufficientBuffer` を返し、親の `within_declared_payload` が `InvalidData` に置き換えることを説明する内容に更新した。テストは変更なしで成功する
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、`DecoderSpecificInfo::decode` のエラー種別の変更、単体 decode の理由と位置の変化、`DecoderConfigDescriptor` 経由の理由と位置の変化を記載した

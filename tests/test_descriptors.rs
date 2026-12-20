@@ -220,16 +220,22 @@ mod descriptor_error_tests {
         assert!(result.is_err());
     }
 
-    /// DecoderSpecificInfo: ペイロードがバッファ境界を超過
+    /// DecoderSpecificInfo: 入力が宣言されたペイロードの終端に達しない
     #[test]
     fn decoder_specific_info_payload_exceeds_boundary() {
         let data = [
             0x05, // tag = 5
-            0xFF, 0x01, // size = 16257 (境界超過)
+            0xFF, 0x01, // size = 16257 (入力の残りより大きい)
             0x11, 0x90, // 2 バイトしかない
         ];
-        let result = DecoderSpecificInfo::decode(&data);
-        assert!(result.is_err());
+        let err = DecoderSpecificInfo::decode(&data)
+            .expect_err("宣言サイズが入力の残りより大きい DecoderSpecificInfo はエラーになる");
+        assert_eq!(
+            err.kind,
+            ErrorKind::InsufficientBuffer,
+            "エラー種別が InsufficientBuffer ではない (reason={})",
+            err.reason
+        );
     }
 
     /// DecoderSpecificInfo: サイズ欄の値が `usize` に収まらない
@@ -412,7 +418,8 @@ mod descriptor_declared_payload_tests {
             .expect_err("入力が宣言されたペイロードの終端に達しない場合はエラーになる");
         assert_eq!(err.kind, ErrorKind::InsufficientBuffer);
 
-        // 中身を読むと子の DecoderSpecificInfo が `InvalidData` になる入力
+        // 中身を読むと子の DecoderSpecificInfo が `InsufficientBuffer` を返し、
+        // 親の `within_declared_payload` が `InvalidData` に置き換える入力
         // （終端を確かめる前に中身を読む実装を検出する）
         let broken = [
             0x04, // tag = 4

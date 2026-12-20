@@ -1,7 +1,7 @@
 # `Fmp4SegmentDemuxer` が件数だけの `trun` から入力のバイト数を超える数のサンプルを展開する
 
 - Created: 2026-11-24
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-20
 - Branch: feature/fix-fmp4-segment-demuxer-count-only-expansion
 - Polished: 2026-12-20
 - Deps-Closed: 0126, 0176
@@ -167,3 +167,28 @@ shiguredo-rust の規約は、入力バイナリのデコードで、サイズ�
 - 既存の単体テストと PBT が成功する
   - 件数だけの `trun` を扱う `count_only_trun_matches_explicit_rows_on_supported_track` と `count_only_trun_data_end_is_used_by_next_traf_on_skipped_track` を含む
 - `cargo fmt --all --check`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する
+
+## 解決方法
+
+- `src/demux_fmp4_segment.rs`
+  - `handle_media_segment_inner` の `for trun` の内側で、`resolve_trun_data_start` の後、`trun_sample_rows` のループの直前に、`pending_samples.len()` と `trun_sample_count(trun)` の和を `checked_add` で計算し、`data.len()` を超える場合は `ErrorKind::InvalidData` の `DemuxError::DecodeError`（理由 `"total sample count exceeds data size"`）を返す判定を追加した。`pending_samples.len()` は `traf` をまたいで累積し、読み飛ばすトラックの `traf` は判定の前に `continue` する
+  - 判定は `checked_traf_sample_count` と `resolve_traf_encryption` の後なので、既存のサンプル数オーバーフローと暗号化情報の件数上限の検査が先に評価される
+  - `handle_media_segment` の doc の「次の入力もエラーになる」に、返すサンプルの総数が `data` のバイト数を超える場合を追加し、`handle_media_segment_with_file_offset` の doc に同じ上限とエラー条件を受けることを追記した
+- `src/boxes_fmp4.rs`
+  - `MAX_SAMPLES_WITHOUT_DATA` のコメントを、`trun` 1 つあたりの受理範囲であり、デマルチプレクサーは別途、1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限する内容に更新した
+  - `TrunSamples` の doc に、この上限が `Fmp4SegmentDemuxer` の上限とは別であることを追記した
+- `tests/test_demux_fmp4_segment.rs`
+  - `count_only_trun_with_huge_sample_count_is_invalid_data`: サイズ 0 の `CountOnly(16_777_216)` を持つメディアセグメントが `InvalidData` になることを確認する
+  - `count_only_trun_sample_count_boundary_matches_data_size`: サンプル総数が `data` のバイト数と等しい場合は成功し、1 多い場合はエラーになることを確認する
+  - `multiple_count_only_truns_sharing_mdat_range_exceed_data_size`: 64 個の `CountOnly(65_536)` の `trun` が同じ範囲を指す入力がエラーになることを確認する
+  - `multiple_trafs_count_only_truns_exceed_data_size`: 対応トラックの `traf` を 2 つ持ち、`traf` をまたいだ総数が上限を超えるとエラーになることを確認する
+  - `skipped_track_count_only_trun_is_not_counted`: 読み飛ばすトラックの `CountOnly(16_777_216)` は件数に数えず、対応トラックのサンプルが成功することを確認する
+  - `count_only_trun_error_does_not_change_state`: 2 つの `traf` のうち 1 つ目を正常に完了させてから 2 つ目でエラーにし、`tfdt` の無い正当なセグメントの `timestamp` が control と同じになることを確認する
+  - `constant_iv_with_huge_sample_count_is_invalid_data` の期待理由、doc、テスト内のコメント、アサーションメッセージを新しい上限のエラーに更新した
+  - `assert_demux_decode_error` ヘルパーを使い、65,536 バイトのセグメントを組み立てる `build_large_payload_segments` ヘルパーを追加した
+  - モジュール doc のエラー一覧に新しいエラー条件を追加した
+- `tests/test_demux_fmp4_file.rs`
+  - `count_only_trun_exceeding_data_size_is_decode_error`: 1 つ目の条件のメディアセグメントを含むファイルで `next_sample` が `InvalidData` の `DecodeError` を返すことを確認する
+  - モジュール doc のエラー一覧を「次の 5 つ」に更新し、新しいテストのセクション見出しを追加した
+- `CHANGES.md`
+  - `## develop` に `[FIX]` を追加し、`Fmp4SegmentDemuxer` が 1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限すること、上限を超える場合は `ErrorKind::InvalidData` の `DemuxError::DecodeError` を返して内部状態を変更しないことを記載した

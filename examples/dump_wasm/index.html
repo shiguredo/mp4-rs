@@ -20,7 +20,9 @@
     </small>
 
     <h3>入力 MP4 ファイル</h3>
+    <p>入力できる MP4 ファイルのサイズは 64 MiB (67,108,864 バイト) までです。</p>
     <input id="input" type="file" accept="video/mp4" onchange="dump()" />
+    <p id="error" style="color: red;"></p>
 
     <h3>出力 JSON</h3>
     <textarea id="output" cols="80" rows="30" style="font-family:monospace, serif;"></textarea>
@@ -28,13 +30,21 @@
     <script>
       let wasmInstance;
       let wasmMemory;
+      let wasmLoadError;
       (async () => {
-          wasmInstance = (await WebAssembly.instantiateStreaming(fetch("dump_wasm.wasm"))).instance;
-          wasmMemory = wasmInstance.exports.memory;
+          try {
+              wasmInstance = (await WebAssembly.instantiateStreaming(fetch("dump_wasm.wasm"))).instance;
+              wasmMemory = wasmInstance.exports.memory;
+          } catch (e) {
+              wasmLoadError = `WebAssembly モジュールの読み込みに失敗しました: ${e}`;
+              document.getElementById("error").textContent = wasmLoadError;
+          }
       })();
 
       async function dump() {
           const input = document.getElementById("input");
+          const output = document.getElementById("output");
+          const error = document.getElementById("error");
 
           const files = input.files;
           if (files === null || files.length === 0) {
@@ -42,18 +52,71 @@
           }
           const file = files[0];
 
-          const inputBytes = new Uint8Array(await file.arrayBuffer());
-          const buffer = wasmInstance.exports.allocate_vec(inputBytes.length);
-          const bufferOffset = wasmInstance.exports.vec_offset(buffer);
-          new Uint8Array(wasmMemory.buffer, bufferOffset, inputBytes.length).set(inputBytes);
+          // 同じファイルを続けて選択できるよう、入力要素の値を先にリセットする。
+          // `file` はこの時点で取得済みなので、リセット後もファイルを読み込める。
+          input.value = "";
+          output.value = "";
+          error.textContent = "";
 
-          const output = wasmInstance.exports.dump(bufferOffset, inputBytes.length);
-          const outputOffset = wasmInstance.exports.vec_offset(output);
-          const outputLen = wasmInstance.exports.vec_len(output);
-          const outputText = new TextDecoder('utf-8').decode(
-              new Uint8Array(wasmMemory.buffer, outputOffset, outputLen));
-          wasmInstance.exports.free_vec(output);
-          document.getElementById("output").value = outputText;
+          if (wasmInstance === undefined) {
+              error.textContent = wasmLoadError ?? "WebAssembly モジュールの読み込みが完了していません。";
+              return;
+          }
+
+          // ファイル全体を読み込む前に、Wasm が返す上限とファイルサイズを比較する。
+          if (typeof wasmInstance.exports.max_input_bytes !== "function") {
+              error.textContent = "WebAssembly モジュールが上限値を返す関数を持っていません。";
+              return;
+          }
+          const maxInputBytes = wasmInstance.exports.max_input_bytes();
+          if (file.size > maxInputBytes) {
+              error.textContent =
+                  `ファイルサイズ (${file.size} バイト) が上限 (${maxInputBytes} バイト) を超えています。`;
+              return;
+          }
+
+          // 取得済みの非 NULL ハンドルは、成功・途中終了のどちらでも finally で
+          // 出力、入力の順に 1 回ずつ解放する。
+          let inputBuffer = 0;
+          let outputBuffer = 0;
+          try {
+              const inputBytes = new Uint8Array(await file.arrayBuffer());
+
+              inputBuffer = wasmInstance.exports.allocate_vec(inputBytes.length);
+              if (inputBuffer === 0) {
+                  error.textContent = "入力バッファーの確保に失敗しました。";
+                  return;
+              }
+              const inputOffset = wasmInstance.exports.vec_offset(inputBuffer);
+              if (inputOffset === 0) {
+                  error.textContent = "入力バッファーの先頭アドレスを取得できませんでした。";
+                  return;
+              }
+              new Uint8Array(wasmMemory.buffer, inputOffset, inputBytes.length).set(inputBytes);
+
+              outputBuffer = wasmInstance.exports.dump(inputOffset, inputBytes.length);
+              if (outputBuffer === 0) {
+                  error.textContent = "入力の解析結果を取得できませんでした。";
+                  return;
+              }
+              const outputOffset = wasmInstance.exports.vec_offset(outputBuffer);
+              const outputLen = wasmInstance.exports.vec_len(outputBuffer);
+              if (outputOffset === 0 || outputLen < 0) {
+                  error.textContent = "出力バッファーのアドレスまたは長さを取得できませんでした。";
+                  return;
+              }
+              output.value = new TextDecoder("utf-8").decode(
+                  new Uint8Array(wasmMemory.buffer, outputOffset, outputLen));
+          } catch (e) {
+              error.textContent = `処理中にエラーが発生しました: ${e}`;
+          } finally {
+              if (outputBuffer !== 0) {
+                  wasmInstance.exports.free_vec(outputBuffer);
+              }
+              if (inputBuffer !== 0) {
+                  wasmInstance.exports.free_vec(inputBuffer);
+              }
+          }
       }
     </script>
   </body>

@@ -332,6 +332,31 @@ impl Fmp4SegmentDemuxer {
     /// `sample_entry` は各トラックの最初のサンプル、または
     /// sample description index が変わったサンプルでのみ `Some` になる。
     ///
+    /// # `senc` と `saiz` / `saio` の整合
+    ///
+    /// 同じ `traf` に `senc` と `saiz` が併存する場合は、`saiz.sample_count` が `senc` の件数と
+    /// 一致し、`saiz` の各サンプルの SAI 長が `senc` の SAI 長と一致しなければならない。
+    /// `saiz.default_sample_info_size` が 0 でなければ全サンプルの SAI 長を既定長と比較し、
+    /// 0 なら `saiz.sample_info_sizes` の各値と比較する。`senc` が
+    /// [`SencSamples::CountOnly`] の場合は各サンプルの SAI 長を 0 として扱う。
+    ///
+    /// 同じ `traf` に `senc` と `saio` が併存する場合は、`saio` の offset が `senc` の SAI の
+    /// 位置を指さなければならない。offset が 1 個なら `senc` の SAI 先頭と照合し、それ以外は
+    /// `trun` の数と同数を要求して、各 `trun` の offset を `senc` の SAI 先頭に先行する
+    /// すべての `trun` の SAI 長を加えた位置と照合する。`trun` が無い場合は offset が 0 個、
+    /// または `senc` の SAI 先頭を指す 1 個でなければならない。
+    ///
+    /// `saiz` だけ、または `saio` だけが併存する場合は、存在する箱だけを照合する。
+    /// これらの不一致、`senc` の SAI の範囲外を指す offset、`trun` のサンプル数の合計と
+    /// `senc` の件数の不一致は `ErrorKind::InvalidData` の [`DemuxError::DecodeError`] になる。
+    /// `senc` と `saio` が併存する場合に限り、入力の `moof` の生バイト列を走査して `senc` の
+    /// 位置を求める。この走査では `moof` と `traf` の直下に size=0 のボックスがあると
+    /// `InvalidData` になる。`senc` 単独の入力と `senc` の無い入力の扱いは変えない。
+    /// `senc` + `saiz` のみの場合は生バイト列を走査せず、存在する `saiz` の整合検査だけを行う。
+    ///
+    /// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.7.8 / 8.7.9 / 8.8.14 と
+    /// ISO/IEC 23001-7:2023 の 7.2.1 に基づくものであり、将来の改訂で変わる可能性がある。
+    ///
     /// 返す各サンプルの `timestamp` は、`tfdt` のあるトラックフラグメントではその
     /// `base_media_decode_time` を、`tfdt` の無いトラックフラグメントでは、同じトラックの
     /// 先行する `tfdt` が無ければ 0 から、あればその値から数えた累積 DTS を先頭 DTS とする。
@@ -512,6 +537,9 @@ impl Fmp4SegmentDemuxer {
     /// `map_sample` は 1 サンプルにつき 1 回だけ呼ばれ、出力の要素数とサンプル数は一致する。
     /// サンプルを `Vec<T>` へ積んだ後、`mdat` の後ろのトップレベルボックスの検証が成功した場合だけ
     /// `track_runtimes` を書き戻し、`styp` とともに返す。
+    /// `senc` と `saio` が併存する場合の整合検査では、入力の `moof` の生バイト列を走査して
+    /// 求めた `senc` の位置を使う。`senc` 単独、`senc` + `saiz` のみ、`senc` なしの入力では
+    /// 生バイト列を走査しない。
     fn handle_media_segment_into<T>(
         track_infos: &[TrackInfo],
         sample_entries: &[Vec<SampleEntry>],
@@ -637,6 +665,25 @@ impl Fmp4SegmentDemuxer {
                 "Init segment has not been processed yet",
             ))?;
 
+            // 各 `traf` 直下の `senc` の位置を、入力の生バイト列から出現順に求める。
+            // `TrafBox` は子ボックスの入力順を保持せず、再エンコードすると `tfhd` / `tfdt` /
+            // `trun` が `unknown_boxes` より前に並び替わるため、`moof` を再エンコードした結果や
+            // mux 側の位置計算から `senc` の位置を推定してはいけない。
+            // 位置は `senc` の整合検査で `saio` の offset と照合するために使う。
+            // `senc` と `saio` の両方を持つ `traf` がある場合だけ走査する。
+            // `senc` 単独、`senc` + `saiz` のみ、`senc` なしの入力の扱いは変えない。
+            let senc_locations = if moof_has_senc_and_saio(&moof) {
+                let locations = scan_traf_senc_locations(data, moof_offset, moof_size)?;
+                if locations.len() != moof.traf_boxes.len() {
+                    return Err(DemuxError::DecodeError(Error::invalid_data(
+                        "traf count in moof does not match the raw moof scan",
+                    )));
+                }
+                Some(locations)
+            } else {
+                None
+            };
+
             // エラーを返した場合に内部状態を変えないように、各トラックの直前の sample description index を
             // 作業用に複製し、このメディアセグメントの処理中はこちらだけを読み書きする。
             // `track_runtimes` へは、すべての検証が通った後にまとめて書き戻す。
@@ -659,8 +706,16 @@ impl Fmp4SegmentDemuxer {
 
             let mut output_samples = Vec::new();
             let mut prev_traf_data_end: Option<usize> = None;
+            let encryption_input = EncryptionInput {
+                data,
+                moof_offset,
+                file_offset,
+            };
 
-            for traf in &moof.traf_boxes {
+            for (traf_index, traf) in moof.traf_boxes.iter().enumerate() {
+                let senc_location = senc_locations
+                    .as_ref()
+                    .and_then(|locations| locations.get(traf_index).copied().flatten());
                 let track_index = track_infos
                     .iter()
                     .position(|track_info| track_info.track_id == traf.tfhd_box.track_id);
@@ -728,12 +783,11 @@ impl Fmp4SegmentDemuxer {
                 // から解決する。`tenc` は `stsd` のサンプルエントリーから取る
                 let encryption_infos = resolve_traf_encryption(
                     traf,
-                    data,
-                    moof_offset,
-                    file_offset,
+                    &encryption_input,
                     &sample_entries[track_index][sample_entry_index],
                     traf_sample_count,
                     track_runtime.seig_sgpd.as_ref(),
+                    senc_location,
                 )?;
 
                 // `tfdt` がある場合はその値を先頭 DTS にし、無い場合はこのトラックの累積 DTS を使う。
@@ -1614,6 +1668,147 @@ fn find_single_unknown_box(
     Ok(found)
 }
 
+/// `traf` の `unknown_boxes` に指定された種別のボックスがあるかを返す
+fn traf_has_unknown_box(traf: &TrafBox, box_type: BoxType) -> bool {
+    traf.unknown_boxes
+        .iter()
+        .any(|unknown_box| unknown_box.box_type == box_type)
+}
+
+/// `moof` のいずれかの `traf` が `senc` と `saio` の両方を持つかを返す
+///
+/// `senc` と `saio` が併存する場合だけ、入力の生バイト列から `senc` の位置を求める
+/// 必要がある。`senc` 単独、`senc` + `saiz` のみ、`senc` なしの入力では走査しない。
+fn moof_has_senc_and_saio(moof: &MoofBox) -> bool {
+    moof.traf_boxes.iter().any(|traf| {
+        traf_has_unknown_box(traf, SencBox::TYPE) && traf_has_unknown_box(traf, SaioBox::TYPE)
+    })
+}
+
+/// 入力スライス上の `senc` ボックスの位置
+///
+/// `senc` の SAI の位置は、実際の入力のボックスヘッダー長で決まる。再エンコードした
+/// ボックスの位置や、`senc` のボックスヘッダー長を固定値として扱う計算からは求めない。
+#[derive(Debug, Clone, Copy)]
+struct SencLocation {
+    /// 入力スライス先頭からの `senc` ボックスの先頭位置
+    offset: usize,
+
+    /// 入力の `senc` の実際のボックスヘッダー長 (8 または 16 バイト)
+    header_size: usize,
+}
+
+/// `moof` の生バイト列から、各 `traf` 直下の `senc` の位置を出現順に求める
+///
+/// 返り値は `moof` の `traf` と同じ並びで、`senc` を持たない `traf` も `None` として含む。
+/// 初期化セグメントで読み飛ばすトラックの `traf` も含めて対応付ける。
+///
+/// 各ボックスの境界は `checked_add` で計算し、範囲外またはオーバーフローは
+/// [`crate::ErrorKind::InvalidData`] を返す。`senc` が同じ `traf` に複数ある場合は、
+/// 位置の照合より前に [`find_single_unknown_box()`] が拒否するため、最初の 1 個だけを記録する。
+fn scan_traf_senc_locations(
+    data: &[u8],
+    moof_offset: usize,
+    moof_size: usize,
+) -> Result<Vec<Option<SencLocation>>, DemuxError> {
+    let moof_end = moof_offset
+        .checked_add(moof_size)
+        .ok_or_else(|| DemuxError::DecodeError(Error::invalid_data("moof end offset overflow")))?;
+    if moof_end > data.len() {
+        return Err(DemuxError::DecodeError(Error::invalid_data(
+            "moof exceeds media segment boundary",
+        )));
+    }
+    let moof_bytes = &data[moof_offset..moof_end];
+    let (moof_header, moof_header_size) = BoxHeader::decode(moof_bytes)?;
+    if moof_header.box_type != MoofBox::TYPE {
+        return Err(DemuxError::DecodeError(Error::invalid_data(
+            "moof box not found at the moof offset",
+        )));
+    }
+
+    let mut locations = Vec::new();
+    let mut offset = moof_header_size;
+    while offset < moof_bytes.len() {
+        let (header, header_size) = BoxHeader::decode(&moof_bytes[offset..])?;
+        let box_end = checked_scan_box_end(&header, offset, header_size, moof_bytes.len(), "moof")?;
+        if header.box_type == TrafBox::TYPE {
+            let mut senc_location = None;
+            let mut child_offset = offset.checked_add(header_size).ok_or_else(|| {
+                DemuxError::DecodeError(Error::invalid_data("traf payload offset overflow"))
+            })?;
+            while child_offset < box_end {
+                let (child_header, child_header_size) =
+                    BoxHeader::decode(&moof_bytes[child_offset..box_end])?;
+                let child_end = checked_scan_box_end(
+                    &child_header,
+                    child_offset,
+                    child_header_size,
+                    box_end,
+                    "traf",
+                )?;
+                if child_header.box_type == SencBox::TYPE && senc_location.is_none() {
+                    let absolute_offset =
+                        moof_offset.checked_add(child_offset).ok_or_else(|| {
+                            DemuxError::DecodeError(Error::invalid_data(
+                                "senc absolute offset overflow",
+                            ))
+                        })?;
+                    senc_location = Some(SencLocation {
+                        offset: absolute_offset,
+                        header_size: child_header.external_size(),
+                    });
+                }
+                child_offset = child_end;
+            }
+            locations.push(senc_location);
+        }
+        offset = box_end;
+    }
+    Ok(locations)
+}
+
+/// 生バイト列を走査するときのボックス終端を計算する
+///
+/// `container_name` のコンテナ内にあるボックスについて、サイズ 0 の拒否と、
+/// ヘッダー長・コンテナ境界に対する範囲の検査を行う。
+fn checked_scan_box_end(
+    header: &BoxHeader,
+    box_start: usize,
+    header_size: usize,
+    container_end: usize,
+    container_name: &str,
+) -> Result<usize, DemuxError> {
+    let box_size = usize::try_from(header.box_size.get()).map_err(|_| {
+        DemuxError::DecodeError(Error::invalid_data(format!(
+            "box size exceeds usize::MAX in {container_name}"
+        )))
+    })?;
+    // 32 ビットの size=0 と size=1 + largesize=0 はどちらもサイズ 0 になる。
+    // コンテナ内のボックスでは読み飛ばし先を決められないため拒否する。
+    if box_size == 0 {
+        return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+            "found box with size=0 in {container_name}"
+        ))));
+    }
+    if box_size < header_size {
+        return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+            "box size is smaller than its header in {container_name}"
+        ))));
+    }
+    let box_end = box_start.checked_add(box_size).ok_or_else(|| {
+        DemuxError::DecodeError(Error::invalid_data(format!(
+            "box end offset overflow in {container_name}"
+        )))
+    })?;
+    if box_end > container_end {
+        return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+            "box exceeds {container_name} boundary"
+        ))));
+    }
+    Ok(box_end)
+}
+
 /// サンプルエントリーから取り出した CENC のトラック暗号化情報
 #[derive(Debug)]
 struct TrackEncryption {
@@ -1750,6 +1945,19 @@ enum TrafEncryptionInfos {
     PerSample(Vec<SampleEncryptionInfo>),
 }
 
+/// `traf` の暗号化情報を解決するときの入力スライスと基準位置
+#[derive(Debug, Clone, Copy)]
+struct EncryptionInput<'a> {
+    /// メディアセグメントの入力スライス
+    data: &'a [u8],
+
+    /// 入力スライス先頭からの `moof` の先頭位置
+    moof_offset: usize,
+
+    /// `data` の先頭がファイル先頭から何バイト目か
+    file_offset: Option<u64>,
+}
+
 /// `traf` のサンプルごとの暗号化情報を、`senc` または `saiz` / `saio` から解決する
 ///
 /// - `senc` があれば `tenc` の IV サイズを使って [`SencBox::decode_with_iv_size()`] で読む
@@ -1757,6 +1965,13 @@ enum TrafEncryptionInfos {
 ///   サブサンプルを持つ [`TrafEncryptionInfos::Constant`] を作り、`seig` の run を適用する。
 ///   KID や constant IV が切り替わる場合は件数分の配列に展開せず
 ///   [`TrafEncryptionInfos::Runs`] にする
+/// - `senc` と `saiz` が併存する場合は、`saiz` の件数と各サンプルの SAI 長が `senc` と一致する
+///   ことを確認する。`saiz` の SAI 長は `saiz.default_sample_info_size` が 0 でなければ既定長、
+///   0 なら `saiz.sample_info_sizes` の各値と比較する
+/// - `senc` と `saio` が併存する場合は、`saio` の offset が `senc` の SAI の位置を指すことを
+///   確認する。1 個の offset は `senc` の SAI 先頭を指し、それ以外は `trun` ごとに 1 個の
+///   offset が、`senc` の SAI 先頭に先行する `trun` の SAI 長を加えた位置を指す
+///   `trun` が無い場合は offset が 0 個または `senc` の SAI 先頭を指す 1 個でなければならない
 /// - `senc` が無く `saiz` / `saio` があれば、SAI を CENC の SampleAuxiliaryDataFormat として読む
 /// - `tenc.default_is_protected = 1` かつ `default_per_sample_iv_size = 0` のトラックは、
 ///   SAI が無ければ constant IV のサンプル全体暗号化として扱う
@@ -1771,13 +1986,15 @@ enum TrafEncryptionInfos {
 /// 復元する場合は、[`TrafEncryptionInfos::PerSample`] を返す前にサンプル数の上限を検査する。
 fn resolve_traf_encryption(
     traf: &TrafBox,
-    data: &[u8],
-    moof_offset: usize,
-    file_offset: Option<u64>,
+    input: &EncryptionInput<'_>,
     sample_entry: &SampleEntry,
     sample_count: usize,
     track_seig_sgpd: Option<&SgpdBox>,
+    senc_location: Option<SencLocation>,
 ) -> Result<TrafEncryptionInfos, DemuxError> {
+    let data = input.data;
+    let moof_offset = input.moof_offset;
+    let file_offset = input.file_offset;
     let senc_unknown_box = find_single_unknown_box(traf, SencBox::TYPE)?;
     let saiz_unknown_box = find_single_unknown_box(traf, SaizBox::TYPE)?;
     let saio_unknown_box = find_single_unknown_box(traf, SaioBox::TYPE)?;
@@ -1852,11 +2069,12 @@ fn resolve_traf_encryption(
     if let Some(saiz_box) = &saiz_box {
         check_aux_info_type("saiz", saiz_box.aux_info_type, track_encryption.scheme_type)?;
     }
+    let mut saio_base = None;
     if let Some(saio_box) = &saio_box {
         check_aux_info_type("saio", saio_box.aux_info_type, track_encryption.scheme_type)?;
         // `saiz` / `saio` を持つ `traf` は、SAI の位置を解決するための基準が必須である
         // (ISO/IEC 14496-12:2022 8.8.14)。`senc` を優先する場合も、base の無い入力は不正とする
-        saio_base_offset(traf, moof_offset, file_offset)?;
+        saio_base = Some(saio_base_offset(traf, moof_offset, file_offset)?);
     }
 
     let iv_size = usize::from(track_encryption.tenc_box.default_per_sample_iv_size);
@@ -1873,6 +2091,20 @@ fn resolve_traf_encryption(
                 "senc sample count {} does not match the number of samples in traf ({sample_count})",
                 senc_sample_count
             ))));
+        }
+        // 暗号化情報へ変換する前に、併存する `saiz` / `saio` が `senc` の SAI と整合することを
+        // 確認する。片方だけが存在する場合は、存在する箱だけを照合し、対の欠落自体の扱いは
+        // 変えない。
+        if saiz_box.is_some() || saio_box.is_some() {
+            check_senc_saiz_saio_consistency(
+                &senc_box,
+                saiz_box.as_ref(),
+                saio_box.as_ref(),
+                senc_location,
+                traf,
+                saio_base,
+                data.len(),
+            )?;
         }
         let mut encryption_infos = match &senc_box.samples {
             // サンプルごとの SAI がない場合は、すべてのサンプルが空の IV と
@@ -1943,7 +2175,11 @@ fn resolve_traf_encryption(
 
     // `saio` の offset は `tfhd` の base data offset と同じ基準で解決する
     // (ISO/IEC 14496-12:2022 8.8.14)
-    let base = saio_base_offset(traf, moof_offset, file_offset)?;
+    let Some(base) = saio_base else {
+        return Err(DemuxError::DecodeError(Error::invalid_data(
+            "saio base offset is not available for the traf",
+        )));
+    };
     let mut sample_starts: Vec<usize> = Vec::new();
     if saio_box.offsets.len() == 1 {
         // 1 個の offset は「全 trun の SAI が連続している」ことを意味する
@@ -2015,6 +2251,235 @@ fn resolve_traf_encryption(
         seig_sample_runs.as_deref().unwrap_or_default(),
     )?;
     Ok(encryption_infos)
+}
+
+/// `senc` と併存する `saiz` の 1 サンプル分の SAI 長が一致することを検査する
+///
+/// `saiz.default_sample_info_size` が 0 でなければ既定長、0 なら
+/// `saiz.sample_info_sizes` の値と `usize` で比較する。[`SencSamples::CountOnly`] の
+/// 各サンプルの SAI 長は 0 として扱う。
+///
+/// 不一致は [`crate::ErrorKind::InvalidData`] を返す。
+fn check_senc_saiz_sample_size(
+    saiz_box: &SaizBox,
+    sample_index: usize,
+    size: usize,
+) -> Result<(), DemuxError> {
+    if saiz_box.default_sample_info_size != 0 {
+        let default_size = usize::from(saiz_box.default_sample_info_size);
+        if size != default_size {
+            return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+                "senc sample {sample_index} auxiliary information size {size} does not match saiz default_sample_info_size {default_size}"
+            ))));
+        }
+    } else {
+        let Some(saiz_size) = saiz_box.sample_info_sizes.get(sample_index) else {
+            return Err(DemuxError::DecodeError(Error::invalid_data(
+                "saiz sample_info_sizes is shorter than the number of samples in senc",
+            )));
+        };
+        let saiz_size = usize::from(*saiz_size);
+        if size != saiz_size {
+            return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+                "senc sample {sample_index} auxiliary information size {size} does not match saiz sample_info_sizes value {saiz_size}"
+            ))));
+        }
+    }
+    Ok(())
+}
+
+/// `senc` と併存する `saiz` / `saio` が `senc` の SAI と整合することを検査する
+///
+/// `saiz` がある場合は、`saiz.sample_count` が `senc` の件数と一致し、各サンプルの SAI 長が
+/// `senc` の SAI 長と一致することを確認する。`saio` がある場合は、`saio` の offset が
+/// `senc` の SAI の位置を指すことを確認する。`saio` の offset は `saio_base_offset()` と
+/// 同じ基準で、入力スライス先頭からの位置に直す。
+///
+/// 期待位置は入力の `senc` 先頭に、実際のボックスヘッダー長、FullBox の 4 バイト、
+/// `sample_count` の 4 バイトを加えた位置 P である。
+///
+/// - offset が 1 個なら、その位置が P と一致しなければならない
+/// - offset が 1 個でなければ `trun` の数と同数を要求し、各 `trun` の offset は P に先行する
+///   すべての `trun` の SAI 長を加えた位置と一致しなければならない。空の `trun` や
+///   SAI 長が 0 のサンプルでも位置を進めない
+/// - `trun` が無い場合は offset が 0 個、または P を指す 1 個でなければならない
+///
+/// `saiz` と `saio` が両方ある場合は、`SencBox::aux_info_sizes()` を 1 回の走査で消費し、
+/// SAI 長の比較と `trun` ごとの位置の累積を同時に行う。サンプルごとの長さの配列や
+/// 開始位置の配列は確保しない。`saiz` だけがある場合は `saiz` の照合だけを行い、
+/// `saio` だけがある場合は位置の照合だけを行う。
+///
+/// `trun` のサンプル数の合計が `senc` の件数と一致しない場合、offset の位置が SAI の位置と
+/// 一致しない場合、範囲外や算術オーバーフローが生じる場合は
+/// [`crate::ErrorKind::InvalidData`] を返す。
+///
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 の 8.7.8 / 8.7.9.3 / 8.8.14 と
+/// ISO/IEC 23001-7:2023 の 7.2.1 に基づくものであり、将来の改訂で変わる可能性がある。
+fn check_senc_saiz_saio_consistency(
+    senc_box: &SencBox,
+    saiz_box: Option<&SaizBox>,
+    saio_box: Option<&SaioBox>,
+    senc_location: Option<SencLocation>,
+    traf: &TrafBox,
+    saio_base: Option<usize>,
+    data_len: usize,
+) -> Result<(), DemuxError> {
+    let senc_sample_count = senc_box.sample_count();
+
+    if let Some(saiz_box) = saiz_box {
+        let saiz_sample_count = usize::try_from(saiz_box.sample_count).map_err(|_| {
+            DemuxError::DecodeError(Error::invalid_data("saiz sample count exceeds usize::MAX"))
+        })?;
+        if saiz_sample_count != senc_sample_count {
+            return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+                "saiz sample count {saiz_sample_count} does not match senc sample count {senc_sample_count}"
+            ))));
+        }
+        if saiz_box.default_sample_info_size == 0 {
+            if saiz_box.sample_info_sizes.len() != senc_sample_count {
+                return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+                    "saiz sample_info_sizes length {} does not match senc sample count {senc_sample_count}",
+                    saiz_box.sample_info_sizes.len()
+                ))));
+            }
+        } else if !saiz_box.sample_info_sizes.is_empty() {
+            return Err(DemuxError::DecodeError(Error::invalid_data(
+                "saiz sample_info_sizes must be empty when default_sample_info_size is non-zero",
+            )));
+        }
+    }
+
+    let Some(saio_box) = saio_box else {
+        // `saio` がない場合は `saiz` の各サンプルの SAI 長だけを照合する。
+        // `senc` の SAI 長の走査は 1 回だけ行う。
+        if let Some(saiz_box) = saiz_box {
+            for (sample_index, size) in senc_box.aux_info_sizes().enumerate() {
+                check_senc_saiz_sample_size(saiz_box, sample_index, size)?;
+            }
+        }
+        return Ok(());
+    };
+
+    // `saio` の位置照合には `senc` の入力スライス上の位置と基準位置が必要である
+    let senc_location = senc_location.ok_or_else(|| {
+        DemuxError::DecodeError(Error::invalid_data(
+            "senc position is not available for the traf",
+        ))
+    })?;
+    let saio_base = saio_base.ok_or_else(|| {
+        DemuxError::DecodeError(Error::invalid_data(
+            "saio base offset is not available for the traf",
+        ))
+    })?;
+
+    let sai_start = senc_location
+        .offset
+        .checked_add(senc_location.header_size)
+        .and_then(|offset| offset.checked_add(4))
+        .and_then(|offset| offset.checked_add(4))
+        .ok_or_else(|| {
+            DemuxError::DecodeError(Error::invalid_data(
+                "senc sample auxiliary information position overflow",
+            ))
+        })?;
+    if sai_start > data_len {
+        return Err(DemuxError::DecodeError(Error::invalid_data(
+            "senc sample auxiliary information starts outside the media segment",
+        )));
+    }
+
+    let offsets = &saio_box.offsets;
+    let single_offset = offsets.len() == 1;
+    if !single_offset && offsets.len() != traf.trun_boxes.len() {
+        return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+            "saio offset count {} must be 1 or equal to the number of trun boxes ({})",
+            offsets.len(),
+            traf.trun_boxes.len()
+        ))));
+    }
+
+    // `senc` の SAI 長を 1 回の走査で消費し、`saiz` の長さ比較と `saio` の位置の累積を
+    // 同時に行う。サンプルごとの長さの配列や開始位置の配列は確保しない。
+    let mut aux_info_sizes = senc_box.aux_info_sizes();
+    let mut trun_sample_total = 0usize;
+    let mut preceding_sai_size = 0usize;
+    let mut sample_index = 0usize;
+    for (trun_index, trun) in traf.trun_boxes.iter().enumerate() {
+        let trun_sample_count = trun_sample_count(trun);
+        trun_sample_total = trun_sample_total
+            .checked_add(trun_sample_count)
+            .ok_or_else(|| {
+                DemuxError::DecodeError(Error::invalid_data(
+                    "trun sample count total overflow while checking senc",
+                ))
+            })?;
+        let mut trun_sai_size = 0usize;
+        for _ in 0..trun_sample_count {
+            let size = aux_info_sizes.next().ok_or_else(|| {
+                DemuxError::DecodeError(Error::invalid_data(format!(
+                    "senc sample count {senc_sample_count} is less than the number of samples in trun boxes"
+                )))
+            })?;
+            if let Some(saiz_box) = saiz_box {
+                check_senc_saiz_sample_size(saiz_box, sample_index, size)?;
+            }
+            sample_index += 1;
+            trun_sai_size = trun_sai_size.checked_add(size).ok_or_else(|| {
+                DemuxError::DecodeError(Error::invalid_data(
+                    "senc sample auxiliary information length overflow",
+                ))
+            })?;
+        }
+        if !single_offset {
+            let expected_position = sai_start.checked_add(preceding_sai_size).ok_or_else(|| {
+                DemuxError::DecodeError(Error::invalid_data(
+                    "senc sample auxiliary information position overflow",
+                ))
+            })?;
+            let actual_position = saio_offset_position(saio_base, offsets[trun_index])?;
+            if actual_position != expected_position {
+                return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+                    "saio offset {trun_index} points to {actual_position} but senc sample auxiliary information starts at {expected_position}"
+                ))));
+            }
+        }
+        preceding_sai_size = preceding_sai_size
+            .checked_add(trun_sai_size)
+            .ok_or_else(|| {
+                DemuxError::DecodeError(Error::invalid_data(
+                    "senc sample auxiliary information length overflow",
+                ))
+            })?;
+    }
+    if aux_info_sizes.next().is_some() {
+        return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+            "senc sample count {senc_sample_count} exceeds the number of samples in trun boxes ({trun_sample_total})"
+        ))));
+    }
+    if trun_sample_total != senc_sample_count {
+        return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+            "trun sample count total {trun_sample_total} does not match senc sample count {senc_sample_count}"
+        ))));
+    }
+    let sai_end = sai_start.checked_add(preceding_sai_size).ok_or_else(|| {
+        DemuxError::DecodeError(Error::invalid_data(
+            "senc sample auxiliary information end overflow",
+        ))
+    })?;
+    if sai_end > data_len {
+        return Err(DemuxError::DecodeError(Error::invalid_data(
+            "senc sample auxiliary information exceeds the media segment",
+        )));
+    }
+    if single_offset {
+        let actual_position = saio_offset_position(saio_base, offsets[0])?;
+        if actual_position != sai_start {
+            return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+                "saio offset 0 points to {actual_position} but senc sample auxiliary information starts at {sai_start}"
+            ))));
+        }
+    }
+    Ok(())
 }
 
 /// `saiz` / `saio` を持つ `traf` の SAI の基準位置を返す

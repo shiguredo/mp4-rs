@@ -1,7 +1,7 @@
 # `senc` と `saiz` / `saio` の共存時の整合検査を追加する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/fix-senc-saiz-consistency
 - Polished: 2026-12-22
 - Deps-Closed: 0179, 0190, 0199
@@ -34,3 +34,13 @@ ISO/IEC 14496-12:2022 8.7.8.1 は `saiz` に対応する `saio` を要求する�
 - `moof` より前に別のボックスがある場合、複数の `traf`、子の順番が mux と異なる場合、`largesize` の `senc`、明示的な `base_data_offset` と非ゼロの `file_offset` でも、整合する入力から従来どおり暗号化情報が返る。`senc` のない経路と `seig` 適用の既存テストも成功する。
 - `CHANGES.md` の `## develop` に `[FIX]` がある。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
+
+## 解決方法
+
+- `src/demux_fmp4_segment.rs` の `handle_media_segment_into` で、いずれかの `traf` が `senc` と `saio` の両方を持つ場合だけ、`moof_offset` から `moof_size` バイトの生バイト列を `BoxHeader` で走査する `scan_traf_senc_locations` を呼ぶようにした。各 `traf` 直下の `senc` の入力スライス先頭基準の位置と実際のボックスヘッダー長 (8 または 16 バイト) を出現順に `Vec<Option<SencLocation>>` へ記録し、`senc` のない `traf` と読み飛ばすトラックも順番に含める。境界は `checked_add` で計算し、生走査では size=0 のボックス、範囲外、オーバーフローを `InvalidData` とする。`senc` 単独、`senc` + `saiz` のみ、`senc` のない入力では生走査を行わない。
+- `resolve_traf_encryption` に `EncryptionInput { data, moof_offset, file_offset }` と `senc_location` を渡し、既存の重複・型・基準位置の検査、`senc` のデコードと `SencBox::sample_count()` による `traf` との件数照合の後、暗号化情報へ変換する前に `saiz` / `saio` の整合を検査するようにした。`senc` 単独と `senc` のない経路の扱いは変えていない。片方だけ併存する場合は存在する箱だけを照合する。
+- `saiz` がある場合は、`saiz.sample_count` と `senc` の件数の一致、`default_sample_info_size` が 0 なら `sample_info_sizes` の長さと各値、非 0 なら全サンプルの SAI 長と既定長の一致を確認する。`senc` が `CountOnly` の場合は全サンプル 0 バイトとして扱う。
+- `saio` がある場合は、`saio_base_offset` と `saio_offset_position` で各 offset を入力スライス先頭基準に直し、`senc` 先頭 + 実ヘッダー長 + FullBox 4 バイト + `sample_count` 4 バイトを SAI 先頭 P として照合する。offset が 1 個なら P、それ以外は `trun` 数と同数を要求して、各 `trun` の offset を P に先行する全 `trun` の SAI 長を加えた位置と照合する。`trun` がなければ offset は 0 個または P を指す 1 個とする。空の `trun` や全件 0 バイトでも位置を進めず、`trun` のサンプル数合計と `senc` 件数の不一致やサンプル長・位置の不足・オーバーフロー、`senc` の SAI 範囲を指さない offset は `InvalidData` にする。`saiz` と `saio` が両方ある場合も `SencBox::aux_info_sizes()` は 1 回だけ走査し、サンプルごとの配列や開始位置の `Vec` は追加しない。
+- `tests/test_demux_fmp4_segment/senc_consistency.rs` を追加して `tests/test_demux_fmp4_segment.rs` から読み込み、IV 16 バイト・サブサンプル数 `[1, 0]` の 2 件で `saiz` の件数 1、既定長 24、個別長 `[18, 24]` を `InvalidData` とし、正しい `[24, 18]`、既定長 16、フラグありで全件空の `[18, 18]` が成功することを確認した。`[24, 18]` を各 1 件の 2 つの `trun` に分け、`[P]` と `[P, P + 24]` で成功し、個数違い、先頭・後続の 1 バイトのずれ、空 `trun`、`CountOnly`、0 件の位置規則も確認した。
+- 同じテストで、`moof` より前の `free`、複数の `traf`、`senc` を持たない `traf`、生バイト列で子ボックスの順番が mux と異なる入力、`largesize` の `senc`、明示的な `base_data_offset` と非ゼロの `file_offset`、読み飛ばすトラックが暗号化トラックより前にある入力、`senc` 単独、`senc` + `saiz` のみ、`senc` + `saio` のみ、`CountOnly` + 非 0 既定長の不一致を確認した。`senc` + `saio` の生走査では size=0 の `trun` を拒否し、`senc` 単独と `senc` + `saiz` のみでは従来どおり受理することも確認した。`tests/test_demux_fmp4_segment/sample_budget.rs` などの既存テストの `saio` 位置を整合する入力に更新した。
+- `Fmp4SegmentDemuxer::handle_media_segment` / `resolve_traf_encryption` の doc、`skills/shiguredo-mp4/SKILL.md`、`CHANGES.md` の `## develop` に `senc` と `saiz` / `saio` の整合検査、生走査の条件、size=0 の拒否、`senc` 単独と `senc` のない入力の扱いを記載した。

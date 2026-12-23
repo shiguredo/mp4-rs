@@ -463,6 +463,9 @@ fn count_only_senc_does_not_allocate_per_sample_encryption_infos() {
                 .encode_to_vec()
                 .expect("saiz のエンコードに失敗した"),
         );
+        // `trun` を `CountOnly` に変えて `senc` の位置がずれるため、`saio` の offset を
+        // `senc` の SAI 先頭に合わせる
+        point_saio_to_senc_sai(moof_box, 0);
     });
     let segment = extend_mdat_to_len(&rewritten, SEGMENT_LEN);
     assert_eq!(segment.len(), SEGMENT_LEN, "入力の長さが 262,144 バイト");

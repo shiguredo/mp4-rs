@@ -1,7 +1,7 @@
 # `Fmp4SegmentDemuxer` の件数上限後もサンプルごとの固定費がメモリを増幅する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/fix-fmp4-demuxer-per-sample-allocation
 - Polished: 2026-12-22
 - Deps-Closed: 0177, 0179
@@ -34,3 +34,10 @@ issue 0140 は 1 回の呼び出しで返すサンプル総数を `data.len()` �
 - 65,536 件の境界、複数の `trun` / `traf`、読み飛ばし、従来の `L` 超過の理由とエラー時の内部状態を検証する。0179 の SAI 上限を単独で検査する入力は `L` を 1,048,577 × 4 = 4,194,308 バイト以上とする。
 - 取り出し順、オフセット、エントリー変更の通知、暗号化情報が従来どおりであることを既存テストで確認する。両セグメント処理メソッドとファイル側の公開 doc、`CHANGES.md` の `## develop` の総数制限に関する `[FIX]` に、追加の上限と受理範囲の変更を明記する。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
+
+## 解決方法
+
+- `src/demux_fmp4_segment.rs` に `sample_budget()` を追加し、`L = data.len()` に対して `min(L, max(65_536, L / 4))` 件の予算を導入した。0179 の累積サンプル数検査で、加算失敗と `L` 超過を先に判定し、予算超過だけの場合は `resolve_traf_encryption` と展開より前に `total sample count exceeds sample budget` の `InvalidData` を返す。`Fmp4FileDemuxer` では基準を `moof` 先頭から `mdat` 末尾までの長さとする。
+- 読み取り専用の `sample_entries` を `TrackRuntime` から分離し、共通の `handle_media_segment_into` が `map_sample` で変換した値を `Vec` に直接格納するようにした。`Fmp4SegmentDemuxer` は公開 `Sample`、`Fmp4FileDemuxer` は解決済み添字を持つ保留サンプルを直接構築し、暗号化情報を複製せず移動する。ファイル側はソート後の `Vec` を `VecDeque::from` で移し、既存の取り出し順と状態不変を維持した。
+- `tests/test_demux_fmp4_segment/sample_budget.rs` と `tests/test_demux_fmp4_file/sample_budget.rs` を追加し、1 MiB の 262,144 件成功と 262,145 / 1,048,576 件拒否、65,536 件、整数除算、複数 `trun` / `traf`、暗号化解決より前の判定、`L` の定義、`last_error` / `next_sample`、単一 `traf` の未展開、出力配列の容量とピーク割り当てを確認する。テスト用の割り当て計測と `mdat` 長調整は `tests/helpers/` に共有し、0179 の SAI / `SencBox` 上限テストの入力長を `SAMPLE_COUNT * 4` にした。
+- `handle_media_segment`、`handle_media_segment_with_file_offset`、`Fmp4FileDemuxer` の公開 doc、`TrunSamples` の doc、`CHANGES.md` の総数制限の `[FIX]` に、上限、受理範囲の変更、固定費の免責、ファイル側のエラー返却を記載した。

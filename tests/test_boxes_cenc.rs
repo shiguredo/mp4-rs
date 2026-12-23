@@ -1211,7 +1211,7 @@ mod sinf_tests {
 mod sample_aux_info_known_bytes_tests {
     use shiguredo_mp4::{
         Encode,
-        boxes::{SaioBox, SaizBox, SencBox, SencSample, Subsample},
+        boxes::{SaioBox, SaizBox, SencBox, SencSample, SencSamples, Subsample},
     };
 
     /// SencBox: サブサンプル暗号化フラグとサンプルごとの SAI が仕様どおりに並ぶこと
@@ -1222,7 +1222,7 @@ mod sample_aux_info_known_bytes_tests {
     fn senc_box_encode_known_bytes() {
         let senc = SencBox {
             subsample_encryption: true,
-            samples: vec![
+            samples: SencSamples::PerSample(vec![
                 SencSample {
                     iv: vec![0x01; 8],
                     subsamples: vec![Subsample {
@@ -1234,7 +1234,7 @@ mod sample_aux_info_known_bytes_tests {
                     iv: vec![0x02; 8],
                     subsamples: Vec::new(),
                 },
-            ],
+            ]),
         };
         let encoded = senc.encode_to_vec().expect("Vec への書き込みは失敗しない");
 
@@ -1329,9 +1329,15 @@ mod sample_aux_info_known_bytes_tests {
                 !decoded_zero.subsample_encryption,
                 "flags 0 の箱のフラグが false になっていない (iv_size={iv_size})"
             );
-            assert!(
-                decoded_zero.samples.is_empty(),
-                "sample_count 0 の箱にサンプルが入っている (iv_size={iv_size})"
+            // IV サイズ 0 かつ flags 0 の場合だけ、sample_count 0 の箱も CountOnly になる
+            let expected_zero_samples = if iv_size == 0 {
+                SencSamples::CountOnly(0)
+            } else {
+                SencSamples::PerSample(Vec::new())
+            };
+            assert_eq!(
+                decoded_zero.samples, expected_zero_samples,
+                "sample_count 0 の箱のサンプル形式が一致しない (iv_size={iv_size})"
             );
             assert_eq!(
                 decoded_zero
@@ -1352,9 +1358,11 @@ mod sample_aux_info_known_bytes_tests {
                 decoded_subsample.subsample_encryption,
                 "flags 0x000002 の箱のフラグが true になっていない (iv_size={iv_size})"
             );
-            assert!(
-                decoded_subsample.samples.is_empty(),
-                "sample_count 0 の箱にサンプルが入っている (iv_size={iv_size})"
+            // サブサンプル暗号化フラグが立つ場合は IV サイズにかかわらず PerSample になる
+            assert_eq!(
+                decoded_subsample.samples,
+                SencSamples::PerSample(Vec::new()),
+                "sample_count 0 で flags 0x000002 の箱のサンプル形式が一致しない (iv_size={iv_size})"
             );
             assert_eq!(
                 decoded_subsample
@@ -1381,7 +1389,7 @@ mod sample_aux_info_known_bytes_tests {
             {
                 let senc = SencBox {
                     subsample_encryption,
-                    samples: vec![
+                    samples: SencSamples::PerSample(vec![
                         SencSample {
                             iv: vec![0x11; iv_size],
                             subsamples: Vec::new(),
@@ -1390,7 +1398,7 @@ mod sample_aux_info_known_bytes_tests {
                             iv: vec![0x22; iv_size],
                             subsamples: Vec::new(),
                         },
-                    ],
+                    ]),
                 };
                 let encoded = senc.encode_to_vec().expect("Vec への書き込みは失敗しない");
                 assert_eq!(
@@ -1407,10 +1415,24 @@ mod sample_aux_info_known_bytes_tests {
                     encoded.len(),
                     "デコードで消費したサイズが一致しない (iv_size={iv_size}, subsample_encryption={subsample_encryption})"
                 );
-                assert_eq!(
-                    decoded, senc,
-                    "ラウンドトリップでフラグとサンプルが一致しない (iv_size={iv_size}, subsample_encryption={subsample_encryption})"
-                );
+                if iv_size == 0 && !subsample_encryption {
+                    // IV サイズ 0 かつ flags 0 ではサンプルごとのデータがないため、
+                    // デコードは CountOnly に正規化される
+                    assert!(
+                        !decoded.subsample_encryption,
+                        "ラウンドトリップでフラグが一致しない (iv_size={iv_size}, subsample_encryption={subsample_encryption})"
+                    );
+                    assert_eq!(
+                        decoded.samples,
+                        SencSamples::CountOnly(2),
+                        "サンプルごとの SAI がない箱が CountOnly に正規化されていない (iv_size={iv_size}, subsample_encryption={subsample_encryption})"
+                    );
+                } else {
+                    assert_eq!(
+                        decoded, senc,
+                        "ラウンドトリップでフラグとサンプルが一致しない (iv_size={iv_size}, subsample_encryption={subsample_encryption})"
+                    );
+                }
                 assert_eq!(
                     decoded
                         .encode_to_vec()
@@ -1420,6 +1442,83 @@ mod sample_aux_info_known_bytes_tests {
                 );
             }
         }
+    }
+
+    /// SencBox: サンプルごとの SAI がない 16 バイトの箱が件数だけの形式になり、
+    /// 再エンコードで元のバイト列と一致すること
+    ///
+    /// IV サイズ 0、flags 0 で件数 0 / 1 / 1,048,576 の箱をデコードし、
+    /// `SencSamples::CountOnly` になることと、再エンコード結果の全バイトを確認する。
+    #[test]
+    fn senc_box_count_only_roundtrip_within_limit() {
+        for sample_count in [0u32, 1, 1_048_576] {
+            let mut expected = Vec::new();
+            // size = 8 (ヘッダー) + 4 (FullBox) + 4 (sample_count)
+            expected.extend_from_slice(&16u32.to_be_bytes());
+            expected.extend_from_slice(b"senc");
+            // version 0, flags 0
+            expected.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+            expected.extend_from_slice(&sample_count.to_be_bytes());
+
+            let (decoded, size) = SencBox::decode_with_iv_size(&expected, 0)
+                .expect("サンプルごとの SAI がない SencBox をデコードできなかった");
+            assert_eq!(
+                size, 16,
+                "デコードで消費したサイズが一致しない (sample_count={sample_count})"
+            );
+            assert!(
+                !decoded.subsample_encryption,
+                "flags 0 の箱のフラグが false になっていない (sample_count={sample_count})"
+            );
+            assert_eq!(
+                decoded.samples,
+                SencSamples::CountOnly(sample_count),
+                "サンプルごとの SAI がない箱が CountOnly にならない (sample_count={sample_count})"
+            );
+            assert_eq!(
+                decoded.samples.len(),
+                usize::try_from(sample_count).expect("テスト用のサンプル数は usize に収まる"),
+                "CountOnly のサンプル数が一致しない (sample_count={sample_count})"
+            );
+            assert_eq!(
+                decoded.samples.is_empty(),
+                sample_count == 0,
+                "CountOnly の空判定が件数と一致しない (sample_count={sample_count})"
+            );
+            assert_eq!(
+                decoded
+                    .encode_to_vec()
+                    .expect("Vec への書き込みは失敗しない"),
+                expected,
+                "CountOnly の再エンコード結果が既知のバイト列と一致しない (sample_count={sample_count})"
+            );
+        }
+    }
+
+    /// SencBox: `CountOnly` のエンコードはデコード専用の件数上限を検査しないこと
+    ///
+    /// 1,048,577 件の `CountOnly` をエンコードすると 16 バイトの箱になる。
+    #[test]
+    fn senc_box_count_only_encode_accepts_count_above_decode_limit() {
+        const SAMPLE_COUNT: u32 = 1_048_577;
+
+        let senc = SencBox {
+            subsample_encryption: false,
+            samples: SencSamples::CountOnly(SAMPLE_COUNT),
+        };
+        let encoded = senc.encode_to_vec().expect("Vec への書き込みは失敗しない");
+
+        let mut expected = Vec::new();
+        // size = 8 (ヘッダー) + 4 (FullBox) + 4 (sample_count)
+        expected.extend_from_slice(&16u32.to_be_bytes());
+        expected.extend_from_slice(b"senc");
+        // version 0, flags 0
+        expected.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        expected.extend_from_slice(&SAMPLE_COUNT.to_be_bytes());
+        assert_eq!(
+            encoded, expected,
+            "CountOnly のエンコード結果が既知のバイト列と一致しない"
+        );
     }
 
     /// SaizBox: サンプルごとの SAI 長が `default_sample_info_size` の後ろに並ぶこと
@@ -1511,7 +1610,7 @@ mod sample_aux_info_known_bytes_tests {
 mod senc_error_tests {
     use shiguredo_mp4::{
         Decode, Encode, ErrorKind,
-        boxes::{SencBox, SencSample, Subsample},
+        boxes::{SencBox, SencSample, SencSamples, Subsample},
     };
 
     use super::build_box;
@@ -1521,10 +1620,10 @@ mod senc_error_tests {
     fn senc_box_decode_is_unsupported() {
         let senc = SencBox {
             subsample_encryption: false,
-            samples: vec![SencSample {
+            samples: SencSamples::PerSample(vec![SencSample {
                 iv: vec![0x11; 8],
                 subsamples: Vec::new(),
-            }],
+            }]),
         };
         let encoded = senc.encode_to_vec().expect("Vec への書き込みは失敗しない");
         let err = SencBox::decode(&encoded)
@@ -1702,7 +1801,7 @@ mod senc_error_tests {
     fn senc_box_mixed_iv_sizes_encode_is_invalid_input() {
         let senc = SencBox {
             subsample_encryption: false,
-            samples: vec![
+            samples: SencSamples::PerSample(vec![
                 SencSample {
                     iv: vec![0x11; 8],
                     subsamples: Vec::new(),
@@ -1711,7 +1810,7 @@ mod senc_error_tests {
                     iv: vec![0x22; 16],
                     subsamples: Vec::new(),
                 },
-            ],
+            ]),
         };
         let err = senc
             .encode_to_vec()
@@ -1735,10 +1834,10 @@ mod senc_error_tests {
     fn senc_box_invalid_iv_size_encode_is_invalid_input() {
         let senc = SencBox {
             subsample_encryption: false,
-            samples: vec![SencSample {
+            samples: SencSamples::PerSample(vec![SencSample {
                 iv: vec![0x11; 4],
                 subsamples: Vec::new(),
-            }],
+            }]),
         };
         let err = senc
             .encode_to_vec()
@@ -1768,10 +1867,10 @@ mod senc_error_tests {
         ];
         let senc = SencBox {
             subsample_encryption: true,
-            samples: vec![SencSample {
+            samples: SencSamples::PerSample(vec![SencSample {
                 iv: vec![0x11; 8],
                 subsamples,
-            }],
+            }]),
         };
         let err = senc
             .encode_to_vec()
@@ -1797,13 +1896,13 @@ mod senc_error_tests {
     fn senc_box_subsamples_without_flag_encode_is_invalid_input() {
         let senc = SencBox {
             subsample_encryption: false,
-            samples: vec![SencSample {
+            samples: SencSamples::PerSample(vec![SencSample {
                 iv: vec![0x11; 8],
                 subsamples: vec![Subsample {
                     bytes_of_clear_data: 5,
                     bytes_of_protected_data: 10,
                 }],
-            }],
+            }]),
         };
         let err = senc.encode_to_vec().expect_err(
             "サブサンプル暗号化フラグが false なのにサブサンプル表を持つ SencBox をエンコードできてしまった",
@@ -1817,6 +1916,61 @@ mod senc_error_tests {
         assert!(
             err.reason
                 .contains("subsamples but subsample_encryption is false"),
+            "サブサンプル表とフラグの検査とは別のエラーである (reason={})",
+            err.reason,
+        );
+    }
+
+    /// SencBox: サンプルごとの SAI がない形式で末尾に余分なバイトがある入力のデコードが
+    /// InvalidData になること
+    #[test]
+    fn senc_box_count_only_trailing_bytes_decode_is_invalid_data() {
+        let mut payload = Vec::new();
+        // version 0, flags 0
+        payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        // サンプルごとの SAI を持たない形式なのに、後ろに余分なバイトがある
+        payload.push(0xFF);
+        let buf = build_box(*b"senc", &payload);
+
+        let err = SencBox::decode_with_iv_size(&buf, 0)
+            .expect_err("サンプルごとの SAI がない形式で末尾に余分なバイトがある SencBox をデコードしてしまった");
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidData,
+            "エラー種別が InvalidData ではない (reason={})",
+            err.reason,
+        );
+        assert!(
+            err.reason.contains("trailing bytes"),
+            "末尾バイトの検査とは別のエラーである (reason={})",
+            err.reason,
+        );
+    }
+
+    /// SencBox: サブサンプル暗号化フラグを立てた `CountOnly` のエンコードが
+    /// InvalidInput になること
+    ///
+    /// サンプルごとのデータを持たない `CountOnly` はサブサンプル表を表現できないため、
+    /// 書き込み前に拒否する。
+    #[test]
+    fn senc_box_count_only_with_flag_encode_is_invalid_input() {
+        let senc = SencBox {
+            subsample_encryption: true,
+            samples: SencSamples::CountOnly(1),
+        };
+        let err = senc.encode_to_vec().expect_err(
+            "サブサンプル暗号化フラグを立てた CountOnly の SencBox をエンコードできてしまった",
+        );
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidInput,
+            "エラー種別が InvalidInput ではない (reason={})",
+            err.reason,
+        );
+        assert!(
+            err.reason
+                .contains("CountOnly samples must not have subsample_encryption enabled"),
             "サブサンプル表とフラグの検査とは別のエラーである (reason={})",
             err.reason,
         );
@@ -2218,8 +2372,8 @@ mod senc_sample_count_limit_tests {
     /// InvalidData になること
     ///
     /// IV サイズ 0 かつサブサンプル暗号化でない場合、各サンプルはペイロードを持たないため、
-    /// `sample_count` は入力サイズから制約されない。上限がないと、小さな入力で巨大な
-    /// `Vec` を確保できてしまう。
+    /// `sample_count` は入力サイズから制約されない。この上限は従来の受理範囲を維持し、
+    /// 宣言件数だけが過大な入力を拒否するためのものである。
     #[test]
     fn senc_box_excessive_sample_count_without_aux_info_is_invalid_data() {
         let mut payload = Vec::new();

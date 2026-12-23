@@ -43,9 +43,9 @@ use crate::{
     BoxHeader, BoxSize, BoxType, Decode, Encode, Error, TrackKind,
     boxes::{
         FtypBox, HdlrBox, MdatBox, MoofBox, MoovBox, PsshBox, SaioBox, SaizBox,
-        SampleEncryptionInfo, SampleEntry, SbgpBox, SeigEntry, SencBox, SencSample, SgpdBox,
-        SgpdEntry, StypBox, Subsample, TencBox, TfhdBox, TrafBox, TrexBox, TrunBox, TrunSample,
-        TrunSamples, UnknownBox,
+        SampleEncryptionInfo, SampleEntry, SbgpBox, SeigEntry, SencBox, SencSample, SencSamples,
+        SgpdBox, SgpdEntry, StypBox, Subsample, TencBox, TfhdBox, TrafBox, TrexBox, TrunBox,
+        TrunSample, TrunSamples, UnknownBox,
     },
     boxes_cenc::SEIG_GROUPING_TYPE,
     demux_mp4_file::{DemuxError, Sample, TrackInfo},
@@ -1730,7 +1730,8 @@ enum TrafEncryptionInfos {
     /// 暗号化されていない (すべてのサンプルの `encryption_info` が `None`)
     None,
 
-    /// すべてのサンプルが同じ暗号化情報を持つ (constant IV によるサンプル全体暗号化)
+    /// すべてのサンプルが同じ暗号化情報を持つ (`senc` が `SencSamples::CountOnly` の場合や
+    /// constant IV によるサンプル全体暗号化)
     Constant(SampleEncryptionInfo),
 
     /// `seig` サンプルグループの run ごとに異なる暗号化情報を持つ
@@ -1752,6 +1753,10 @@ enum TrafEncryptionInfos {
 /// `traf` のサンプルごとの暗号化情報を、`senc` または `saiz` / `saio` から解決する
 ///
 /// - `senc` があれば `tenc` の IV サイズを使って [`SencBox::decode_with_iv_size()`] で読む
+/// - `senc` が [`SencSamples::CountOnly`] の場合はサンプルごとの SAI がないため、空の IV と
+///   サブサンプルを持つ [`TrafEncryptionInfos::Constant`] を作り、`seig` の run を適用する。
+///   KID や constant IV が切り替わる場合は件数分の配列に展開せず
+///   [`TrafEncryptionInfos::Runs`] にする
 /// - `senc` が無く `saiz` / `saio` があれば、SAI を CENC の SampleAuxiliaryDataFormat として読む
 /// - `tenc.default_is_protected = 1` かつ `default_per_sample_iv_size = 0` のトラックは、
 ///   SAI が無ければ constant IV のサンプル全体暗号化として扱う
@@ -1862,24 +1867,37 @@ fn resolve_traf_encryption(
             &senc_bytes,
             track_encryption.tenc_box.default_per_sample_iv_size,
         )?;
-        if senc_box.samples.len() != sample_count {
+        let senc_sample_count = senc_box.samples.len();
+        if senc_sample_count != sample_count {
             return Err(DemuxError::DecodeError(Error::invalid_data(format!(
                 "senc sample count {} does not match the number of samples in traf ({sample_count})",
-                senc_box.samples.len()
+                senc_sample_count
             ))));
         }
-        // `senc` は KID を持たないため、解決済みの実効 KID を後から付ける
-        let samples: Vec<SampleEncryptionInfo> = senc_box
-            .samples
-            .into_iter()
-            .map(|sample| SampleEncryptionInfo {
-                iv: sample.iv,
-                subsamples: sample.subsamples,
+        let mut encryption_infos = match senc_box.samples {
+            // サンプルごとの SAI がない場合は、すべてのサンプルが空の IV と
+            // サブサンプルを持つ暗号化情報として扱う。件数分の
+            // `SampleEncryptionInfo` を確保しない
+            SencSamples::CountOnly(_) => TrafEncryptionInfos::Constant(SampleEncryptionInfo {
+                iv: Vec::new(),
+                subsamples: Vec::new(),
                 kid: None,
                 constant_iv: None,
-            })
-            .collect();
-        let mut encryption_infos = TrafEncryptionInfos::PerSample(samples);
+            }),
+            SencSamples::PerSample(samples) => {
+                // `senc` は KID を持たないため、解決済みの実効 KID を後から付ける
+                let samples: Vec<SampleEncryptionInfo> = samples
+                    .into_iter()
+                    .map(|sample| SampleEncryptionInfo {
+                        iv: sample.iv,
+                        subsamples: sample.subsamples,
+                        kid: None,
+                        constant_iv: None,
+                    })
+                    .collect();
+                TrafEncryptionInfos::PerSample(samples)
+            }
+        };
         apply_seig_sample_runs(
             &mut encryption_infos,
             seig_sample_runs.as_deref().unwrap_or_default(),

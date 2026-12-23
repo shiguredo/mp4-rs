@@ -6,7 +6,7 @@ use crate::{BaseBox, BoxHeader, BoxSize, BoxType, Decode, Encode, Error, Result}
 pub use crate::box_validation::{validate_box, validate_top_level_boxes};
 pub use crate::boxes_cenc::{
     FrmaBox, PsshBox, SaioBox, SaizBox, SampleEncryptionInfo, SbgpBox, SbgpEntry, SchiBox, SchmBox,
-    SeigEntry, SencBox, SencSample, SgpdBox, SgpdEntry, SinfBox, Subsample, TencBox,
+    SeigEntry, SencBox, SencSample, SencSamples, SgpdBox, SgpdEntry, SinfBox, Subsample, TencBox,
 };
 pub use crate::boxes_fmp4::{
     MfhdBox, MfraBox, MfroBox, MoofBox, PrftBox, SidxBox, SidxReference, SsixBox, SsixRange,

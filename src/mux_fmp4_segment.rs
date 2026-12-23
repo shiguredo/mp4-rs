@@ -64,10 +64,10 @@ use crate::{
         Brand, DinfBox, FtypBox, HdlrBox, MdatBox, MdhdBox, MdiaBox, MediaHeader, MfhdBox, MfraBox,
         MfroBox, MinfBox, MoofBox, MoovBox, MvexBox, MvhdBox, NmhdBox, PsshBox, SaioBox, SaizBox,
         SampleEncryptionInfo, SampleEntry, SbgpBox, SbgpEntry, SeigEntry, SencBox, SencSample,
-        SgpdBox, SgpdEntry, SidxBox, SidxReference, SmhdBox, StblBox, StcoBox, SthdBox, StscBox,
-        StsdBox, StssBox, StszBox, SttsBox, StypBox, TencBox, TfdtBox, TfhdBox, TfraBox, TfraEntry,
-        TkhdBox, TrafBox, TrakBox, TrexBox, TrunBox, TrunSampleColumns, TrunSamples, UnknownBox,
-        VmhdBox,
+        SencSamples, SgpdBox, SgpdEntry, SidxBox, SidxReference, SmhdBox, StblBox, StcoBox,
+        SthdBox, StscBox, StsdBox, StssBox, StszBox, SttsBox, StypBox, TencBox, TfdtBox, TfhdBox,
+        TfraBox, TfraEntry, TkhdBox, TrafBox, TrakBox, TrexBox, TrunBox, TrunSampleColumns,
+        TrunSamples, UnknownBox, VmhdBox,
     },
     boxes_cenc::SEIG_GROUPING_TYPE,
     boxes_moov_tree::EdtsBox,
@@ -1736,49 +1736,63 @@ impl Fmp4SegmentMuxer {
             // 3 つを常に揃えて書く。
             let mut unknown_boxes = Vec::new();
             if let Some(encryption_samples) = &resolved_track.encryption_samples {
-                // `senc` は KID を持たないため、`SampleEncryptionInfo` から
-                // `SencSample` に変換して書き出す
-                let senc_samples: Vec<SencSample> =
-                    encryption_samples.iter().map(SencSample::from).collect();
-                // 空でないサブサンプル表を持つサンプルが 1 件でもある場合だけ
-                // サブサンプル暗号化フラグを立てる。同じ値を `senc` の flags と
-                // `saiz` の SAI 長の計算に使う
-                let subsample_encryption = senc_samples
-                    .iter()
-                    .any(|sample| !sample.subsamples.is_empty());
-                let senc_box = SencBox {
-                    subsample_encryption,
-                    samples: senc_samples,
-                };
-
-                // `saiz` は `default_sample_info_size` を使わず、サンプルごとの SAI 長を並べる。
-                // 長さが u8 に収まらない場合は `saiz` で表現できないためエラーにする
-                let mut sample_info_sizes = Vec::new();
-                for sample in &senc_box.samples {
-                    let size = sample
-                        .aux_info_size(subsample_encryption)
-                        .ok_or(MuxError::Overflow)?;
-                    sample_info_sizes.push(u8::try_from(size).map_err(|_| {
-                        MuxError::EncodeError(Error::invalid_input(
-                            "sample auxiliary information size exceeds u8::MAX",
-                        ))
-                    })?);
-                }
-                // SAI を 1 バイトも持たない場合、デコード側は入力サイズからサンプル数を
-                // 制約できないため上限を設けている。デコードできない `senc` を書き出さないよう、
-                // ここでも同じ上限を検査する
-                if sample_info_sizes.iter().all(|size| *size == 0)
-                    && senc_box.samples.len() > crate::boxes_cenc::MAX_SAMPLES_WITHOUT_AUX_INFO
-                {
-                    return Err(MuxError::EncodeError(Error::invalid_input(
-                        "sample count exceeds maximum allowed when samples have no auxiliary information",
-                    )));
-                }
-                let sample_count = u32::try_from(senc_box.samples.len()).map_err(|_| {
+                let sample_count = u32::try_from(encryption_samples.len()).map_err(|_| {
                     MuxError::EncodeError(Error::invalid_input(
                         "sample auxiliary information sample count exceeds u32::MAX",
                     ))
                 })?;
+                // サンプルごとの SAI (IV とサブサンプル) を 1 件でも持つかどうかで、
+                // `senc` の保持形式と `saiz` の SAI 長の求め方を切り替える
+                let has_aux_info = encryption_samples
+                    .iter()
+                    .any(|sample| !sample.iv.is_empty() || !sample.subsamples.is_empty());
+                let (senc_box, sample_info_sizes) = if has_aux_info {
+                    // `senc` は KID を持たないため、`SampleEncryptionInfo` から
+                    // `SencSample` に変換して書き出す
+                    let senc_samples: Vec<SencSample> =
+                        encryption_samples.iter().map(SencSample::from).collect();
+                    // 空でないサブサンプル表を持つサンプルが 1 件でもある場合だけ
+                    // サブサンプル暗号化フラグを立てる。同じ値を `senc` の flags と
+                    // `saiz` の SAI 長の計算に使う
+                    let subsample_encryption = senc_samples
+                        .iter()
+                        .any(|sample| !sample.subsamples.is_empty());
+                    // `saiz` は `default_sample_info_size` を使わず、サンプルごとの SAI 長を並べる。
+                    // 長さが u8 に収まらない場合は `saiz` で表現できないためエラーにする
+                    let mut sample_info_sizes = Vec::new();
+                    for sample in &senc_samples {
+                        let size = sample
+                            .aux_info_size(subsample_encryption)
+                            .ok_or(MuxError::Overflow)?;
+                        sample_info_sizes.push(u8::try_from(size).map_err(|_| {
+                            MuxError::EncodeError(Error::invalid_input(
+                                "sample auxiliary information size exceeds u8::MAX",
+                            ))
+                        })?);
+                    }
+                    (
+                        SencBox {
+                            subsample_encryption,
+                            samples: SencSamples::PerSample(senc_samples),
+                        },
+                        sample_info_sizes,
+                    )
+                } else {
+                    // サンプルごとの SAI がない場合は `senc` に件数だけを書き、
+                    // サンプル数分の `SencSample` を確保しない。`saiz` は
+                    // `default_sample_info_size` を使わず、各サンプルの長さ 0 を件数分並べる
+                    // (ISO/IEC 14496-12:2022 8.7.8.2)
+                    // デコードできない `CountOnly` の `senc` を書き出さないよう、
+                    // デコード側と同じ上限を検査する
+                    check_count_only_sample_count(encryption_samples.len())?;
+                    (
+                        SencBox {
+                            subsample_encryption: false,
+                            samples: SencSamples::CountOnly(sample_count),
+                        },
+                        vec![0u8; encryption_samples.len()],
+                    )
+                };
                 let saiz_box = SaizBox {
                     // 省略時はトラックの保護スキームの 4CC が既定値になるため、mux では省略する
                     aux_info_type: None,
@@ -2750,5 +2764,48 @@ fn build_sample_flags(keyframe: bool) -> SampleFlags {
     } else {
         // sample_depends_on=1 (他に依存している), sample_is_non_sync_sample=true
         SampleFlags::from_fields(0, 1, 0, 0, 0, true, 0)
+    }
+}
+
+/// `CountOnly` の `senc` に書くサンプル数の上限を検査する
+fn check_count_only_sample_count(sample_count: usize) -> Result<(), MuxError> {
+    if sample_count > crate::boxes_cenc::MAX_SAMPLES_WITHOUT_AUX_INFO {
+        return Err(MuxError::EncodeError(Error::invalid_input(
+            "sample count exceeds maximum allowed when samples have no auxiliary information",
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod count_only_sample_count_tests {
+    use alloc::format;
+
+    use crate::mux_mp4_file::MuxError;
+
+    use super::check_count_only_sample_count;
+
+    /// `CountOnly` の件数上限ちょうどは受理され、1 件超過は EncodeError になること
+    #[test]
+    fn count_only_sample_count_limit_boundary() {
+        assert!(
+            check_count_only_sample_count(1_048_576).is_ok(),
+            "上限ちょうどの CountOnly のサンプル数は受理されるはず"
+        );
+        let err = check_count_only_sample_count(1_048_577)
+            .expect_err("上限を 1 件超える CountOnly のサンプル数は拒否されるはず");
+        let MuxError::EncodeError(error) = &err else {
+            panic!("上限超過のエラーが EncodeError ではない");
+        };
+        assert_eq!(
+            error.kind,
+            crate::ErrorKind::InvalidInput,
+            "上限超過のエラー種別が InvalidInput ではない"
+        );
+        let message = format!("{err}");
+        assert!(
+            message.contains("exceeds maximum allowed when samples have no auxiliary information"),
+            "CountOnly の上限のエラー理由が異なる: {message}"
+        );
     }
 }

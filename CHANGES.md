@@ -340,11 +340,13 @@
   - `Mp4FileMuxer::append_sample()` は `encryption_info: Some` を `MuxError::EncodeError` で拒否する。あわせて `encv` / `enca` のサンプルエントリー (同じ 4CC の `Unknown` を含む) も `encryption_info` が `None` でも、`tenc.default_is_protected` の値にかかわらず拒否し、平文のサンプルエントリー (`avc1` / `mp4a` など) を使用する。非 fragmented MP4 の CENC には対応しない
   - @voluntas
 - [ADD] fMP4 の暗号化メディアセグメントのサンプル補助情報 (senc / saiz / saio) と鍵ローテーション (sbgp / sgpd / seig) に対応する
-  - `SencBox` / `SencSample` / `SaizBox` / `SaioBox` / `Subsample` / `SampleEncryptionInfo` を追加する
+  - `SencBox` / `SencSamples` / `SencSample` / `SaizBox` / `SaioBox` / `Subsample` / `SampleEncryptionInfo` を追加する
   - `SbgpBox` / `SbgpEntry` / `SgpdBox` / `SgpdEntry` / `SeigEntry` を追加する
-  - `SencBox::samples` の要素型は `SencSample` になる。`senc` は KID を持たないため、実効 KID は `SampleEncryptionInfo::kid` で扱う
+  - `SencBox::samples` の型は `SencSamples` になる。`SencSamples::CountOnly(u32)` は IV もサブサンプルも持たないサンプルの件数だけを保持し、`SencSamples::PerSample(Vec<SencSample>)` はサンプルごとの SAI を保持する。`senc` は KID を持たないため、実効 KID は `SampleEncryptionInfo::kid` で扱う
   - `SencBox` に `subsample_encryption` を追加し、`senc` の flags `0x000002` を保持する。`true` の場合は各サンプルに `subsample_count` を書き、サブサンプル表が空でも 0 を書く。`false` の場合は `subsample_count` を書かず、空でないサブサンプル表を持つサンプルのエンコードは `ErrorKind::InvalidInput` を返す
+  - `SencBox::decode_with_iv_size()` は IV サイズ 0 かつサブサンプル暗号化フラグが立っていない場合、`sample_count` が 0 の箱も含めて `SencSamples::CountOnly` を返す。この形式の件数が 1,048,576 を超える入力と、末尾に余分なバイトがある入力は `ErrorKind::InvalidData` を返す。`SencSamples::CountOnly` のエンコードはサンプル数だけを書き、サブサンプル暗号化フラグが立っている場合は `ErrorKind::InvalidInput` を返す
   - `Fmp4SegmentMuxer` は、空でないサブサンプル表を持つサンプルが 1 件でもある場合だけ `senc` のサブサンプル暗号化フラグを立て、同じ値を `saiz` の SAI 長の計算に使う
+  - `Fmp4SegmentMuxer` はサンプルごとの SAI がない場合に `senc` を `SencSamples::CountOnly` で書き出し、`saiz` は各サンプルの長さ 0 を件数分並べる。`Fmp4SegmentDemuxer` / `Fmp4FileDemuxer` は `SencSamples::CountOnly` の `senc` で件数分の `Vec<SampleEncryptionInfo>` (中間配列) を確保せず、`seig` の run を適用して実効 KID / constant IV を解決する
   - `SampleEncryptionInfo` に `kid` を追加する。`kid: None` は `tenc.default_kid` を使うことを表し、実効 KID が既定 KID と同じ場合は `None` に正規化する
   - `SeigEntry` に `crypt_byte_block` / `skip_byte_block` を追加し、`seig` のパターン暗号化パラメーターを保持できるようにする。`seig` のパターン値は `tenc` と一致することを要求し、異なる場合は対象外として拒否する
   - `SampleEncryptionInfo` に `constant_iv` を追加する。`constant_iv: None` は `tenc.default_constant_iv` を使うことを表し、実効 constant IV が既定値と同じ場合は `None` に正規化する

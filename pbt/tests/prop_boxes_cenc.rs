@@ -8,7 +8,8 @@ use shiguredo_mp4::{
     BoxSize, BoxType, Decode, Encode, Uint, Utf8String,
     boxes::{
         FrmaBox, PsshBox, SaioBox, SaizBox, SbgpBox, SbgpEntry, SchiBox, SchmBox, SeigEntry,
-        SencBox, SencSample, SgpdBox, SgpdEntry, SinfBox, Subsample, TencBox, UnknownBox,
+        SencBox, SencSample, SencSamples, SgpdBox, SgpdEntry, SinfBox, Subsample, TencBox,
+        UnknownBox,
     },
 };
 
@@ -406,7 +407,9 @@ fn arb_senc_sample(ctx: &mut TestCaseContext, iv_size: usize) -> SencSample {
 /// `SencBox` と、そのサンプルに使った IV サイズを生成する
 ///
 /// `senc` は IV サイズを保持しないため、encode に使った IV サイズを
-/// `decode_with_iv_size()` に渡せるように一緒に返す。
+/// `decode_with_iv_size()` に渡せるように一緒に返す。生成する `samples` の形式は
+/// デコードと同じ規則に揃える。IV サイズ 0 かつサブサンプル暗号化フラグが false の
+/// 場合は `SencSamples::CountOnly`、それ以外は `SencSamples::PerSample` にする。
 fn arb_senc_box(ctx: &mut TestCaseContext) -> (SencBox, u8) {
     let iv_size = match noprop::sample_u64_in(ctx, 0..=2) {
         0 => 0u8,
@@ -425,6 +428,15 @@ fn arb_senc_box(ctx: &mut TestCaseContext) -> (SencBox, u8) {
         true
     } else {
         noprop::sample_bool(ctx)
+    };
+    // デコードは IV サイズ 0 かつサブサンプル暗号化フラグが false の場合だけ
+    // `CountOnly` を返すため、生成する形式もデコードと同じ形式に揃える
+    let samples = if iv_size == 0 && !subsample_encryption {
+        SencSamples::CountOnly(
+            u32::try_from(sample_count).expect("テスト用のサンプル数は u32 に収まる"),
+        )
+    } else {
+        SencSamples::PerSample(samples)
     };
     (
         SencBox {
@@ -502,7 +514,8 @@ fn arb_saio_box(ctx: &mut TestCaseContext) -> SaioBox {
 ///
 /// サブサンプルあり・なしと、constant IV (IV サイズ 0) と per-sample IV (8 / 16) の
 /// 組み合わせ、`subsample_encryption` が `true` / `false` の場合と、`true` で
-/// サブサンプル表が空の場合も含めて検証する。
+/// サブサンプル表が空の場合も含めて検証する。`SencSamples::CountOnly` と
+/// `SencSamples::PerSample` の形式も roundtrip で一致することを確認する。
 #[test]
 fn senc_box_roundtrip() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;

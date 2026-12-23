@@ -69,9 +69,9 @@ use shiguredo_mp4::{
         ElstEntry, EncaBox, EncvBox, FlacBox, FrmaBox, FtabBox, FtypBox, HdlrBox, MediaHeader,
         MfraBox, MoofBox, MoovBox, NmhdBox, OpusBox, PsshBox, SaioBox, SaizBox,
         SampleEncryptionInfo, SampleEntry, SbgpBox, SbgpEntry, SchiBox, SchmBox, SeigEntry,
-        SencBox, SencSample, SgpdBox, SgpdEntry, SidxBox, SinfBox, SthdBox, StppBox, StyleRecord,
-        StypBox, Subsample, TencBox, Tx3gBox, UnknownBox, VisualSampleEntryFields, VttCBox,
-        WvttBox,
+        SencBox, SencSample, SencSamples, SgpdBox, SgpdEntry, SidxBox, SinfBox, SthdBox, StppBox,
+        StyleRecord, StypBox, Subsample, TencBox, Tx3gBox, UnknownBox, VisualSampleEntryFields,
+        VttCBox, WvttBox,
     },
     demux::Fmp4SegmentDemuxer,
     mux::{
@@ -2103,7 +2103,7 @@ fn muxer_writes_senc_saiz_saio_for_encrypted_track() {
     assert_eq!(senc_size, senc_bytes.len());
     assert_eq!(
         senc_box.samples,
-        vec![
+        SencSamples::PerSample(vec![
             SencSample {
                 iv: iv16(0x11),
                 subsamples: vec![Subsample {
@@ -2115,7 +2115,7 @@ fn muxer_writes_senc_saiz_saio_for_encrypted_track() {
                 iv: iv16(0x22),
                 subsamples: Vec::new(),
             },
-        ],
+        ]),
         "senc に書き出された暗号化情報が入力と一致しない"
     );
     assert!(
@@ -2287,6 +2287,183 @@ fn muxer_writes_senc_without_subsample_flag_for_empty_subsamples() {
         saiz_box.sample_info_sizes,
         vec![16, 16],
         "サブサンプル表が空の場合の SAI 長が IV 長だけになっていない"
+    );
+}
+
+/// サンプルごとの SAI を持たない constant IV のトラックでは、`senc` が件数だけの
+/// 16 バイトの箱になり、`saiz` が各サンプルの長さ 0 を件数分並べること
+#[test]
+fn muxer_writes_count_only_senc_for_constant_iv_track() {
+    let sample_entry = create_cbcs_constant_iv_encv_sample_entry(vec![0x77; 16]);
+    let samples = [
+        encrypted_video_sample(
+            sample_entry.clone(),
+            Some(constant_iv_encryption_info(None, None)),
+            0,
+            16,
+        ),
+        encrypted_video_sample(
+            sample_entry,
+            Some(constant_iv_encryption_info(None, None)),
+            16,
+            16,
+        ),
+    ];
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let media_segment = muxer
+        .create_media_segment_metadata(&samples)
+        .expect("constant IV のメディアセグメントの作成に失敗した");
+    let (moof_box, _) =
+        MoofBox::decode(&media_segment).expect("メディアセグメントからの moof デコードに失敗した");
+    assert_eq!(moof_box.traf_boxes.len(), 1, "テストは 1 traf を前提にする");
+    let traf_box = &moof_box.traf_boxes[0];
+
+    let senc_bytes = find_traf_unknown_box(traf_box, *b"senc");
+    let mut expected_senc = Vec::new();
+    // size = 8 (ヘッダー) + 4 (FullBox) + 4 (sample_count)
+    expected_senc.extend_from_slice(&16u32.to_be_bytes());
+    expected_senc.extend_from_slice(b"senc");
+    // version 0, flags 0
+    expected_senc.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    expected_senc.extend_from_slice(&2u32.to_be_bytes());
+    assert_eq!(
+        senc_bytes, expected_senc,
+        "サンプルごとの SAI がない senc が件数だけの 16 バイトの箱になっていない"
+    );
+    let (senc_box, senc_size) =
+        SencBox::decode_with_iv_size(&senc_bytes, 0).expect("senc のデコードに失敗した");
+    assert_eq!(senc_size, senc_bytes.len());
+    assert_eq!(
+        senc_box.samples,
+        SencSamples::CountOnly(2),
+        "サンプルごとの SAI がない senc が CountOnly になっていない"
+    );
+    assert!(
+        !senc_box.subsample_encryption,
+        "サンプルごとの SAI がないのに senc のサブサンプル暗号化フラグが立っている"
+    );
+
+    let saiz_bytes = find_traf_unknown_box(traf_box, *b"saiz");
+    let (saiz_box, _) = SaizBox::decode(&saiz_bytes).expect("saiz のデコードに失敗した");
+    assert_eq!(
+        saiz_box.default_sample_info_size, 0,
+        "saiz の default_sample_info_size は使わない"
+    );
+    assert_eq!(
+        saiz_box.sample_count, 2,
+        "saiz の sample_count が一致しない"
+    );
+    assert_eq!(
+        saiz_box.sample_info_sizes,
+        vec![0, 0],
+        "SAI を持たないサンプルの saiz の長さが 0 になっていない"
+    );
+}
+
+/// constant IV のトラックでもサブサンプル表を持つ場合は `PerSample` で書き出し、
+/// `senc` のフラグと `saiz` の SAI 長にサブサンプル表を反映すること
+#[test]
+fn muxer_writes_per_sample_senc_for_constant_iv_track_with_subsamples() {
+    let sample_entry = create_cbcs_constant_iv_encv_sample_entry(vec![0x77; 16]);
+    let first_subsamples = vec![
+        Subsample {
+            bytes_of_clear_data: 2,
+            bytes_of_protected_data: 8,
+        },
+        Subsample {
+            bytes_of_clear_data: 1,
+            bytes_of_protected_data: 4,
+        },
+    ];
+    let samples = [
+        encrypted_video_sample(
+            sample_entry.clone(),
+            Some(SampleEncryptionInfo {
+                iv: Vec::new(),
+                subsamples: first_subsamples.clone(),
+                kid: None,
+                constant_iv: None,
+            }),
+            0,
+            16,
+        ),
+        encrypted_video_sample(
+            sample_entry,
+            Some(constant_iv_encryption_info(None, None)),
+            16,
+            16,
+        ),
+    ];
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let mut media_segment = muxer
+        .create_media_segment_metadata(&samples)
+        .expect("constant IV とサブサンプルのメディアセグメントの作成に失敗した");
+    let (moof_box, _) =
+        MoofBox::decode(&media_segment).expect("メディアセグメントからの moof デコードに失敗した");
+    let traf_box = &moof_box.traf_boxes[0];
+
+    let senc_bytes = find_traf_unknown_box(traf_box, *b"senc");
+    let (senc_box, _) =
+        SencBox::decode_with_iv_size(&senc_bytes, 0).expect("senc のデコードに失敗した");
+    assert!(
+        senc_box.subsample_encryption,
+        "サブサンプル表を持つ constant IV トラックの senc のフラグが立っていない"
+    );
+    assert_eq!(
+        senc_box.samples,
+        SencSamples::PerSample(vec![
+            SencSample {
+                iv: Vec::new(),
+                subsamples: first_subsamples.clone(),
+            },
+            SencSample {
+                iv: Vec::new(),
+                subsamples: Vec::new(),
+            },
+        ]),
+        "サブサンプル表を持つ constant IV トラックの senc が PerSample になっていない"
+    );
+
+    let saiz_bytes = find_traf_unknown_box(traf_box, *b"saiz");
+    let (saiz_box, _) = SaizBox::decode(&saiz_bytes).expect("saiz のデコードに失敗した");
+    assert_eq!(saiz_box.default_sample_info_size, 0);
+    assert_eq!(saiz_box.sample_count, 2);
+    assert_eq!(
+        saiz_box.sample_info_sizes,
+        vec![2 + 6 * 2, 2],
+        "サブサンプル表を持つサンプルの saiz の長さが 2 + 6 × 件数になっていない"
+    );
+
+    // mux → demux の往復でサブサンプル表が復元される
+    media_segment.extend_from_slice(&[0u8; 32]);
+    let init_segment = muxer
+        .init_segment_bytes()
+        .expect("init セグメントの作成に失敗した");
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let decoded_samples = demuxer
+        .handle_media_segment(&media_segment)
+        .expect("constant IV とサブサンプルのメディアセグメントの処理に失敗した");
+    assert_eq!(decoded_samples.len(), 2);
+    assert_eq!(
+        decoded_samples[0]
+            .encryption_info
+            .as_ref()
+            .expect("1 サンプル目に encryption_info が無い")
+            .subsamples,
+        first_subsamples,
+        "mux → demux の往復でサブサンプル表が一致しない"
+    );
+    assert!(
+        decoded_samples[1]
+            .encryption_info
+            .as_ref()
+            .expect("2 サンプル目に encryption_info が無い")
+            .subsamples
+            .is_empty(),
+        "mux → demux の往復で空のサブサンプル表が空のままになっていない"
     );
 }
 
@@ -2741,13 +2918,30 @@ fn muxer_writes_sgpd_and_sbgp_for_constant_iv_rotation() {
         "sbgp の group_description_index が KID と constant IV の並びと一致しない"
     );
 
-    // constant IV のトラックでは senc のサンプル IV は空になる
+    // constant IV のトラックではサンプルごとの SAI がないため、senc は件数だけの形式になる
     let senc_bytes = find_traf_unknown_box(traf_box, *b"senc");
     let (senc_box, _) =
         SencBox::decode_with_iv_size(&senc_bytes, 0).expect("senc のデコードに失敗した");
-    assert!(
-        senc_box.samples.iter().all(|sample| sample.iv.is_empty()),
-        "constant IV のトラックの senc にサンプル IV が書かれている"
+    assert_eq!(
+        senc_box.samples,
+        SencSamples::CountOnly(4),
+        "constant IV のトラックの senc が件数だけの形式になっていない"
+    );
+    // saiz は件数だけの senc でも各サンプルの長さ 0 を件数分並べる
+    let saiz_bytes = find_traf_unknown_box(traf_box, *b"saiz");
+    let (saiz_box, _) = SaizBox::decode(&saiz_bytes).expect("saiz のデコードに失敗した");
+    assert_eq!(
+        saiz_box.default_sample_info_size, 0,
+        "saiz の default_sample_info_size は使わない"
+    );
+    assert_eq!(
+        saiz_box.sample_count, 4,
+        "saiz の sample_count が senc の件数と一致しない"
+    );
+    assert_eq!(
+        saiz_box.sample_info_sizes,
+        vec![0, 0, 0, 0],
+        "SAI を持たないサンプルの saiz の長さが 0 になっていない"
     );
 
     // mux → demux の往復で、サンプルごとの実効 KID と constant IV が一致する

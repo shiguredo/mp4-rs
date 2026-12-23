@@ -609,7 +609,8 @@ impl FullBox for TencBox {
 /// SAI を 1 バイトも持たないサンプルを `senc` のデコードで受理する最大数
 ///
 /// `senc` は IV サイズ 0 かつサブサンプル暗号化でない場合、サンプルごとのデータを持たないため、
-/// `sample_count` が入力サイズから制約されない。入力サイズに比例しないメモリ確保を防ぐための
+/// `sample_count` が入力サイズから制約されない。`SencSamples::CountOnly` はサンプル数分の
+/// 領域を確保しないが、従来の受理範囲を維持し、宣言件数だけが過大な入力を拒否するための
 /// 上限であり、仕様から決まる値ではない。
 pub(crate) const MAX_SAMPLES_WITHOUT_AUX_INFO: usize = 1_048_576;
 
@@ -703,6 +704,63 @@ impl From<&SampleEncryptionInfo> for SencSample {
     }
 }
 
+/// [`SencBox`] に含まれるサンプルごとの SAI
+///
+/// `senc` (ISO/IEC 23001-7:2023 7.2.1) は、`Per_Sample_IV_Size` が 0 で
+/// `senc_use_subsamples` が立っていない場合にサンプルごとのデータを持たない。
+/// その場合はサンプル数だけを [`SencSamples::CountOnly`] で保持し、サンプル数分の
+/// [`SencSample`] を確保しない。
+///
+/// # エンコードとデコード
+///
+/// - デコードは、`per_sample_iv_size` が 0 かつ `subsample_encryption` が false の場合だけ、
+///   `sample_count` が 0 の箱も含めて [`SencSamples::CountOnly`] を返す。IV がある場合と
+///   フラグが立つ場合は [`SencSamples::PerSample`] を返す
+/// - デコードは、[`SencSamples::CountOnly`] になる形式の `sample_count` が
+///   1,048,576 を超える場合と、末尾に余分なバイトがある場合に
+///   [`crate::ErrorKind::InvalidData`] を返す。この上限は
+///   従来の受理範囲を維持し、宣言件数だけが過大な入力を拒否するための実装上の制限であり、
+///   仕様から決まる値ではない。エンコードはこの上限を検査しない
+/// - [`SencSamples::CountOnly`] をエンコードすると、サンプル数だけを書き、サンプル数分の
+///   走査や確保を行わない。[`SencBox::subsample_encryption`] が true の場合は
+///   書き込み前に [`crate::ErrorKind::InvalidInput`] を返す
+/// - [`SencSamples::PerSample`] をエンコードすると、[`SencBox::subsample_encryption`] に
+///   応じて各サンプルの IV とサブサンプル表を書く。false で空でない `subsamples` を持つ
+///   サンプルがある場合は [`crate::ErrorKind::InvalidInput`] を返す
+///
+/// なお、ここでの扱いは ISO/IEC 23001-7:2023 7.2.1〜7.2.3 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SencSamples {
+    /// サンプルごとの SAI を持たない `senc` のサンプル数
+    ///
+    /// 各サンプルの SAI は 0 バイトである。エンコードはサンプル数だけを書き、
+    /// サンプルごとの IV とサブサンプル表を書かない。
+    CountOnly(u32),
+
+    /// サンプルごとの SAI
+    ///
+    /// 要素数が `sample_count` になる。constant IV を使うサンプルは `iv` が空になる。
+    /// [`SencBox::subsample_encryption`] が false の場合、空でない `subsamples` を持つ
+    /// サンプルがあるとエンコードは [`crate::ErrorKind::InvalidInput`] を返す。
+    PerSample(Vec<SencSample>),
+}
+
+impl SencSamples {
+    /// サンプル数を返す
+    pub fn len(&self) -> usize {
+        match self {
+            Self::CountOnly(sample_count) => *sample_count as usize,
+            Self::PerSample(samples) => samples.len(),
+        }
+    }
+
+    /// サンプル数が 0 かどうかを返す
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// [ISO/IEC 23001-7] SampleEncryptionBox class
 ///
 /// CENC で暗号化されたサンプルごとの SAI (初期化ベクトルとサブサンプル範囲) を保持する。
@@ -731,6 +789,22 @@ impl From<&SampleEncryptionInfo> for SencSample {
 /// `subsample_count` を書かず、空でない `subsamples` を持つサンプルがあるとエンコードは
 /// [`crate::ErrorKind::InvalidInput`] を返す。
 ///
+/// # サンプルの保持形式
+///
+/// [`SencBox::samples`] は [`SencSamples::CountOnly`] と [`SencSamples::PerSample`] の
+/// 2 形式を持つ。IV サイズが 0 かつサブサンプル暗号化フラグが立っていない `senc` は
+/// サンプルごとのデータを持たないため、[`SencSamples::CountOnly`] でサンプル数だけを保持する。
+/// IV がある場合とフラグが立つ場合は [`SencSamples::PerSample`] を使う。
+///
+/// デコードは、IV サイズが 0 かつフラグが立っていない場合だけ、`sample_count` が 0 の箱も
+/// 含めて [`SencSamples::CountOnly`] を返す。この形式の `sample_count` が 1,048,576 を
+/// 超える入力は [`crate::ErrorKind::InvalidData`] を返す。この上限は従来の受理範囲を維持し、
+/// 宣言件数だけが過大な入力を拒否するための実装上の制限であり、仕様から決まる値ではない。
+///
+/// [`SencSamples::CountOnly`] のエンコードはサンプル数だけを書き、
+/// [`SencBox::subsample_encryption`] が true の場合は書き込み前に
+/// [`crate::ErrorKind::InvalidInput`] を返す。エンコードはこの上限を検査しない。
+///
 /// # サブサンプル数 0 の扱い
 ///
 /// ISO/IEC 23001-7:2023 9.1 は `subsample_count` に正の値を要求するが、このライブラリの
@@ -752,8 +826,10 @@ pub struct SencBox {
 
     /// サンプルごとの SAI
     ///
-    /// 要素数が `sample_count` になる。constant IV を使うサンプルは `iv` が空になる。
-    pub samples: Vec<SencSample>,
+    /// [`SencSamples::CountOnly`] はサンプルごとの SAI を持たない場合のサンプル数、
+    /// [`SencSamples::PerSample`] はサンプルごとの SAI を表す。
+    /// [`SencSamples::PerSample`] の要素数が `sample_count` になる。
+    pub samples: SencSamples,
 }
 
 impl SencBox {
@@ -770,9 +846,13 @@ impl SencBox {
     ///
     /// `per_sample_iv_size` が 0 / 8 / 16 以外の場合は [`crate::ErrorKind::InvalidData`] を返す。
     /// version 0 以外、未知の flags、SAI がペイロードを超える入力、サブサンプル表が
-    /// ペイロードの残りに収まらない入力も [`crate::ErrorKind::InvalidData`] を返す。
-    /// `per_sample_iv_size` が 0 かつサブサンプル暗号化でない場合、`sample_count` は
-    /// 入力サイズから制約されないため、実装上の上限を超えると [`crate::ErrorKind::InvalidData`] を返す。
+    /// ペイロードの残りに収まらない入力、末尾に余分なバイトがある入力も
+    /// [`crate::ErrorKind::InvalidData`] を返す。
+    /// `per_sample_iv_size` が 0 かつサブサンプル暗号化でない場合は、`sample_count` が 0 の
+    /// 箱も含めて [`SencSamples::CountOnly`] を返す。この場合、`sample_count` は入力サイズから
+    /// 制約されないため、実装上の上限 (1,048,576) を超えると
+    /// [`crate::ErrorKind::InvalidData`] を返す。それ以外の場合は
+    /// [`SencSamples::PerSample`] を返す。
     ///
     /// なお、ここでの扱いは ISO/IEC 23001-7:2023 7.2.1 に基づくものであり、
     /// 将来の改訂で変わる可能性がある。
@@ -804,23 +884,36 @@ impl SencBox {
             let subsample_encryption =
                 full_header.flags.get() & Self::FLAG_SUBSAMPLE_ENCRYPTION != 0;
 
-            let sample_count = u32::decode_at(payload, &mut offset)?;
+            let raw_sample_count = u32::decode_at(payload, &mut offset)?;
             // サンプル 1 つあたりの最小バイト数。IV サイズ 0 かつサブサンプル暗号化でない場合は
             // 各サンプルがペイロードを持たないため、sample_count は入力サイズから制約されない。
-            // そのまま確保すると小さな入力で巨大なメモリを確保できてしまうため、上限を設ける
+            // 従来の受理範囲を維持し、宣言件数だけが過大な入力を拒否するため上限を設ける
             let bytes_per_sample =
                 usize::from(per_sample_iv_size) + if subsample_encryption { 2 } else { 0 };
-            let sample_count = usize::try_from(sample_count)
+            let sample_count = usize::try_from(raw_sample_count)
                 .map_err(|_| Error::invalid_data("SencBox sample count exceeds usize::MAX"))?;
             if bytes_per_sample == 0 {
-                // 入力によらず確保するメモリを抑えるための上限であり、
-                // 1 つの traf にこれ以上のサンプルを置く実用的なユースケースは想定していない
+                // CountOnly はサンプル数分の領域を確保しないが、従来の受理範囲を維持し、
+                // 宣言件数だけが過大な入力を拒否するための上限である
                 if sample_count > MAX_SAMPLES_WITHOUT_AUX_INFO {
                     return Err(Error::invalid_data(
                         "SencBox sample count exceeds maximum allowed when samples have no auxiliary information",
                     ));
                 }
-            } else if sample_count > payload.len().saturating_sub(offset) / bytes_per_sample {
+                // サンプルごとのデータがない場合は件数分の走査と確保を行わず、
+                // 件数だけを保持する。末尾の余分なバイトは従来どおり拒否する
+                if offset != payload.len() {
+                    return Err(Error::invalid_data("SencBox has trailing bytes"));
+                }
+                return Ok((
+                    Self {
+                        subsample_encryption,
+                        samples: SencSamples::CountOnly(raw_sample_count),
+                    },
+                    header.external_size() + payload.len(),
+                ));
+            }
+            if sample_count > payload.len().saturating_sub(offset) / bytes_per_sample {
                 return Err(Error::invalid_data(
                     "SencBox sample count exceeds available payload",
                 ));
@@ -871,7 +964,7 @@ impl SencBox {
             Ok((
                 Self {
                     subsample_encryption,
-                    samples,
+                    samples: SencSamples::PerSample(samples),
                 },
                 header.external_size() + payload.len(),
             ))
@@ -890,9 +983,9 @@ impl SencBox {
     /// `senc` はサンプルごとの IV サイズを持たないため、全サンプルの `iv` の長さが
     /// 同じでなければならない。0 / 8 / 16 以外は仕様上表現できないため
     /// [`crate::ErrorKind::InvalidInput`] を返す
-    fn resolve_iv_size(&self) -> Result<u8> {
+    fn resolve_iv_size(samples: &[SencSample]) -> Result<u8> {
         let mut iv_size = None;
-        for sample in &self.samples {
+        for sample in samples {
             match iv_size {
                 None => iv_size = Some(sample.iv.len()),
                 Some(current) if current == sample.iv.len() => {}
@@ -916,41 +1009,51 @@ impl SencBox {
 impl Encode for SencBox {
     fn encode(&self, buf: &mut [u8]) -> Result<usize> {
         let subsample_encryption = self.uses_subsample_encryption();
-        // サブサンプル暗号化フラグが立っていないのにサブサンプル表がある場合、
-        // その表を表現できないため書き込み前に拒否する
-        if !subsample_encryption
-            && self
-                .samples
-                .iter()
-                .any(|sample| !sample.subsamples.is_empty())
-        {
+        // サンプルごとのデータを持たない `CountOnly` にサブサンプル暗号化フラグを
+        // 立てた場合、サブサンプル表を表現できないため書き込み前に拒否する
+        if subsample_encryption && matches!(&self.samples, SencSamples::CountOnly(_)) {
             return Err(Error::invalid_input(
-                "SencBox has subsamples but subsample_encryption is false",
+                "SencBox with CountOnly samples must not have subsample_encryption enabled",
             ));
         }
-        // IV サイズは書き込みには使わないが、全サンプルで同じ長さかつ
-        // 0 / 8 / 16 であることを書き込み前に検査する
-        self.resolve_iv_size()?;
+        if let SencSamples::PerSample(samples) = &self.samples {
+            // サブサンプル暗号化フラグが立っていないのにサブサンプル表がある場合、
+            // その表を表現できないため書き込み前に拒否する
+            if !subsample_encryption && samples.iter().any(|sample| !sample.subsamples.is_empty()) {
+                return Err(Error::invalid_input(
+                    "SencBox has subsamples but subsample_encryption is false",
+                ));
+            }
+            // IV サイズは書き込みには使わないが、全サンプルで同じ長さかつ
+            // 0 / 8 / 16 であることを書き込み前に検査する
+            Self::resolve_iv_size(samples)?;
+        }
 
         let header = BoxHeader::new_variable_size(Self::TYPE);
         let mut offset = header.encode(buf)?;
         offset += FullBoxHeader::from_box(self).encode(&mut buf[offset..])?;
-        let sample_count = u32::try_from(self.samples.len())
-            .map_err(|_| Error::invalid_input("SencBox sample count exceeds u32::MAX"))?;
+        let sample_count = match &self.samples {
+            // `CountOnly` は件数をそのまま書く
+            SencSamples::CountOnly(sample_count) => *sample_count,
+            SencSamples::PerSample(samples) => u32::try_from(samples.len())
+                .map_err(|_| Error::invalid_input("SencBox sample count exceeds u32::MAX"))?,
+        };
         offset += sample_count.encode(&mut buf[offset..])?;
-        for sample in &self.samples {
-            // `resolve_iv_size()` で全サンプルの長さが同じであることを検査済み
-            offset += sample.iv.encode(&mut buf[offset..])?;
-            if subsample_encryption {
-                let subsample_count = u16::try_from(sample.subsamples.len()).map_err(|_| {
-                    Error::invalid_input("SencBox subsample count exceeds u16::MAX")
-                })?;
-                offset += subsample_count.encode(&mut buf[offset..])?;
-                for subsample in &sample.subsamples {
-                    offset += subsample.bytes_of_clear_data.encode(&mut buf[offset..])?;
-                    offset += subsample
-                        .bytes_of_protected_data
-                        .encode(&mut buf[offset..])?;
+        if let SencSamples::PerSample(samples) = &self.samples {
+            for sample in samples {
+                // `resolve_iv_size()` で全サンプルの長さが同じであることを検査済み
+                offset += sample.iv.encode(&mut buf[offset..])?;
+                if subsample_encryption {
+                    let subsample_count = u16::try_from(sample.subsamples.len()).map_err(|_| {
+                        Error::invalid_input("SencBox subsample count exceeds u16::MAX")
+                    })?;
+                    offset += subsample_count.encode(&mut buf[offset..])?;
+                    for subsample in &sample.subsamples {
+                        offset += subsample.bytes_of_clear_data.encode(&mut buf[offset..])?;
+                        offset += subsample
+                            .bytes_of_protected_data
+                            .encode(&mut buf[offset..])?;
+                    }
                 }
             }
         }

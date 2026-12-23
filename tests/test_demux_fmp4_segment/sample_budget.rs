@@ -414,3 +414,92 @@ fn sample_budget_rejects_before_expansion_and_keeps_one_output_array() {
         "予算超過の判定前に展開を始めている疑いがある: 割り当て最大={over_peak_bytes}"
     );
 }
+
+/// `senc` が `CountOnly` のとき、demux が件数分の暗号化情報を展開しないこと
+///
+/// constant IV のトラックで 65,536 件のサンプルを宣言する。`senc` は 16 バイトの
+/// `CountOnly` なので、サンプルごとの `SampleEncryptionInfo` を `Vec` に展開すると
+/// その要素サイズ分の追加領域が必要になる。割り当てのピークが出力配列と中間配列の
+/// 半分の和未満に収まることを確認し、件数分の中間配列を展開していないことを確認する。
+#[test]
+fn count_only_senc_does_not_allocate_per_sample_encryption_infos() {
+    const SAMPLE_COUNT: u32 = 65_536;
+    const SEGMENT_LEN: usize = 262_144;
+
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry_with_tenc(*b"cbc1", 1, 0, Some(vec![0x77; 8])),
+        vec![Some(SampleEncryptionInfo {
+            iv: Vec::new(),
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        traf_box.tfhd_box.default_sample_size = Some(1);
+        traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(SAMPLE_COUNT);
+        let senc_index = traf_box
+            .unknown_boxes
+            .iter()
+            .position(|unknown_box| unknown_box.box_type.as_bytes() == b"senc")
+            .expect("traf に senc が見つからない");
+        traf_box.unknown_boxes[senc_index] = build_count_only_senc_box(SAMPLE_COUNT);
+        let saiz_index = traf_box
+            .unknown_boxes
+            .iter()
+            .position(|unknown_box| unknown_box.box_type.as_bytes() == b"saiz")
+            .expect("traf に saiz が見つからない");
+        // `saiz` は件数だけの `senc` に合わせて、各サンプルの長さ 0 を件数分並べる
+        let saiz_box = SaizBox {
+            aux_info_type: None,
+            aux_info_type_parameter: 0,
+            default_sample_info_size: 0,
+            sample_count: SAMPLE_COUNT,
+            sample_info_sizes: vec![0; SAMPLE_COUNT as usize],
+        };
+        traf_box.unknown_boxes[saiz_index] = unknown_box_from_bytes(
+            saiz_box
+                .encode_to_vec()
+                .expect("saiz のエンコードに失敗した"),
+        );
+    });
+    let segment = extend_mdat_to_len(&rewritten, SEGMENT_LEN);
+    assert_eq!(segment.len(), SEGMENT_LEN, "入力の長さが 262,144 バイト");
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let (result, _, peak_bytes) =
+        measure_thread_allocations_and_peak(|| demuxer.handle_media_segment(&segment));
+    let samples = result.expect("CountOnly の senc を持つセグメントを処理できない");
+    assert_eq!(
+        samples.len(),
+        SAMPLE_COUNT as usize,
+        "展開したサンプル数が入力の宣言と一致しない"
+    );
+    assert!(
+        samples.iter().all(|sample| sample
+            .encryption_info
+            .as_ref()
+            .is_some_and(|info| info.iv.is_empty() && info.subsamples.is_empty())),
+        "CountOnly の senc から復元した暗号化情報が空の IV とサブサンプルを持たない"
+    );
+    let capacity = samples.capacity();
+    let sample_size = std::mem::size_of::<shiguredo_mp4::demux::Sample<'static>>();
+    let output_bytes = capacity
+        .checked_mul(sample_size)
+        .expect("出力配列のバイト数が usize に収まる");
+    // サンプルごとの `SampleEncryptionInfo` を件数分確保すると、その要素サイズ分の
+    // 追加領域が必要になる。中間配列の半分のサイズも下回ることで、件数分の中間配列を
+    // 展開していないことを確認する
+    let encryption_info_size = std::mem::size_of::<shiguredo_mp4::boxes::SampleEncryptionInfo>();
+    let expansion_bytes = capacity
+        .checked_mul(encryption_info_size)
+        .expect("中間配列のバイト数が usize に収まる");
+    assert!(
+        peak_bytes < output_bytes + expansion_bytes / 2,
+        "出力配列の容量={capacity}、要素サイズ={sample_size}、割り当て最大={peak_bytes} であり、件数分の暗号化情報を展開している疑いがある"
+    );
+}

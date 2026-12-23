@@ -1216,11 +1216,12 @@ mod sample_aux_info_known_bytes_tests {
 
     /// SencBox: サブサンプル暗号化フラグとサンプルごとの SAI が仕様どおりに並ぶこと
     ///
-    /// サブサンプルを 1 つでも持つサンプルがあれば flags の `0x000002` が立ち、
+    /// `subsample_encryption` を `true` にしているため flags の `0x000002` が立ち、
     /// サブサンプルを持たないサンプルにも `subsample_count = 0` が書かれる。
     #[test]
     fn senc_box_encode_known_bytes() {
         let senc = SencBox {
+            subsample_encryption: true,
             samples: vec![
                 SencSample {
                     iv: vec![0x01; 8],
@@ -1257,6 +1258,168 @@ mod sample_aux_info_known_bytes_tests {
             encoded, expected,
             "SencBox のエンコード結果が既知のバイト列と一致しない"
         );
+
+        // 既知のバイト列をデコードし、保持したフラグとサンプル、再エンコード結果を確認する
+        let (decoded, size) = SencBox::decode_with_iv_size(&expected, 8)
+            .expect("既知のバイト列の SencBox をデコードできなかった");
+        assert_eq!(size, expected.len(), "デコードで消費したサイズが一致しない");
+        assert!(
+            decoded.subsample_encryption,
+            "サブサンプル暗号化フラグが保持されていない"
+        );
+        assert_eq!(
+            decoded.samples, senc.samples,
+            "デコードしたサンプルが元のサンプルと一致しない"
+        );
+        assert_eq!(
+            decoded
+                .encode_to_vec()
+                .expect("Vec への書き込みは失敗しない"),
+            expected,
+            "SencBox の再エンコード結果が既知のバイト列と一致しない"
+        );
+    }
+
+    /// SencBox: sample_count が 0 の箱は 16 バイトでフラグを保持し、flags 0 と `0x000002` を
+    /// 区別すること
+    ///
+    /// 実サイズを 32 ビットで記した通常ヘッダーの既知バイト列を、IV サイズ 0 / 8 / 16 の
+    /// それぞれでデコードし、保持したフラグと再エンコード結果の全バイトを確認する。
+    #[test]
+    fn senc_box_zero_samples_preserves_flags() {
+        let mut flag_zero_bytes = Vec::new();
+        // size = 8 (ヘッダー) + 4 (FullBox) + 4 (sample_count)
+        flag_zero_bytes.extend_from_slice(&16u32.to_be_bytes());
+        flag_zero_bytes.extend_from_slice(b"senc");
+        // version 0, flags 0
+        flag_zero_bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        flag_zero_bytes.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut flag_subsample_bytes = Vec::new();
+        flag_subsample_bytes.extend_from_slice(&16u32.to_be_bytes());
+        flag_subsample_bytes.extend_from_slice(b"senc");
+        // version 0, flags 0x000002 (サブサンプル暗号化)
+        flag_subsample_bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x02]);
+        flag_subsample_bytes.extend_from_slice(&0u32.to_be_bytes());
+
+        assert_eq!(
+            flag_zero_bytes.len(),
+            16,
+            "flags 0 の sample_count 0 の箱が 16 バイトではない"
+        );
+        assert_eq!(
+            flag_subsample_bytes.len(),
+            16,
+            "flags 0x000002 の sample_count 0 の箱が 16 バイトではない"
+        );
+        assert_ne!(
+            flag_zero_bytes[8..12],
+            flag_subsample_bytes[8..12],
+            "flags 0 と 0x000002 の箱のフラグが区別できない"
+        );
+
+        for iv_size in [0u8, 8, 16] {
+            let (decoded_zero, size_zero) = SencBox::decode_with_iv_size(&flag_zero_bytes, iv_size)
+                .expect("sample_count 0 で flags 0 の SencBox をデコードできなかった");
+            assert_eq!(
+                size_zero, 16,
+                "flags 0 の箱のデコードサイズが一致しない (iv_size={iv_size})"
+            );
+            assert!(
+                !decoded_zero.subsample_encryption,
+                "flags 0 の箱のフラグが false になっていない (iv_size={iv_size})"
+            );
+            assert!(
+                decoded_zero.samples.is_empty(),
+                "sample_count 0 の箱にサンプルが入っている (iv_size={iv_size})"
+            );
+            assert_eq!(
+                decoded_zero
+                    .encode_to_vec()
+                    .expect("Vec への書き込みは失敗しない"),
+                flag_zero_bytes,
+                "flags 0 の箱の再エンコード結果が既知のバイト列と一致しない (iv_size={iv_size})"
+            );
+
+            let (decoded_subsample, size_subsample) =
+                SencBox::decode_with_iv_size(&flag_subsample_bytes, iv_size)
+                    .expect("sample_count 0 で flags 0x000002 の SencBox をデコードできなかった");
+            assert_eq!(
+                size_subsample, 16,
+                "flags 0x000002 の箱のデコードサイズが一致しない (iv_size={iv_size})"
+            );
+            assert!(
+                decoded_subsample.subsample_encryption,
+                "flags 0x000002 の箱のフラグが true になっていない (iv_size={iv_size})"
+            );
+            assert!(
+                decoded_subsample.samples.is_empty(),
+                "sample_count 0 の箱にサンプルが入っている (iv_size={iv_size})"
+            );
+            assert_eq!(
+                decoded_subsample
+                    .encode_to_vec()
+                    .expect("Vec への書き込みは失敗しない"),
+                flag_subsample_bytes,
+                "flags 0x000002 の箱の再エンコード結果が既知のバイト列と一致しない (iv_size={iv_size})"
+            );
+        }
+    }
+
+    /// SencBox: 全サンプルのサブサンプル表が空のとき、フラグで出力長が変わること
+    ///
+    /// サンプル 2 件で IV サイズ 0 / 8 / 16 のそれぞれについて、flags 0 では
+    /// 16 / 32 / 48 バイト、flags 0x000002 では各 IV の後に 0 の 2 バイトが加わり
+    /// 20 / 36 / 52 バイトになることを確認する。
+    #[test]
+    fn senc_box_empty_subsamples_lengths() {
+        // (IV サイズ, flags 0 の長さ, flags 0x000002 の長さ)
+        let cases = [(0usize, 16usize, 20usize), (8, 32, 36), (16, 48, 52)];
+        for (iv_size, flag_zero_len, flag_subsample_len) in cases {
+            for (subsample_encryption, expected_len) in
+                [(false, flag_zero_len), (true, flag_subsample_len)]
+            {
+                let senc = SencBox {
+                    subsample_encryption,
+                    samples: vec![
+                        SencSample {
+                            iv: vec![0x11; iv_size],
+                            subsamples: Vec::new(),
+                        },
+                        SencSample {
+                            iv: vec![0x22; iv_size],
+                            subsamples: Vec::new(),
+                        },
+                    ],
+                };
+                let encoded = senc.encode_to_vec().expect("Vec への書き込みは失敗しない");
+                assert_eq!(
+                    encoded.len(),
+                    expected_len,
+                    "SencBox の長さが一致しない (iv_size={iv_size}, subsample_encryption={subsample_encryption})"
+                );
+
+                let iv_size_u8 = u8::try_from(iv_size).expect("テストの IV サイズは u8 に収まる");
+                let (decoded, size) = SencBox::decode_with_iv_size(&encoded, iv_size_u8)
+                    .expect("直前にエンコードした SencBox をデコードできなかった");
+                assert_eq!(
+                    size,
+                    encoded.len(),
+                    "デコードで消費したサイズが一致しない (iv_size={iv_size}, subsample_encryption={subsample_encryption})"
+                );
+                assert_eq!(
+                    decoded, senc,
+                    "ラウンドトリップでフラグとサンプルが一致しない (iv_size={iv_size}, subsample_encryption={subsample_encryption})"
+                );
+                assert_eq!(
+                    decoded
+                        .encode_to_vec()
+                        .expect("Vec への書き込みは失敗しない"),
+                    encoded,
+                    "再エンコード結果が一致しない (iv_size={iv_size}, subsample_encryption={subsample_encryption})"
+                );
+            }
+        }
     }
 
     /// SaizBox: サンプルごとの SAI 長が `default_sample_info_size` の後ろに並ぶこと
@@ -1357,6 +1520,7 @@ mod senc_error_tests {
     #[test]
     fn senc_box_decode_is_unsupported() {
         let senc = SencBox {
+            subsample_encryption: false,
             samples: vec![SencSample {
                 iv: vec![0x11; 8],
                 subsamples: Vec::new(),
@@ -1537,6 +1701,7 @@ mod senc_error_tests {
     #[test]
     fn senc_box_mixed_iv_sizes_encode_is_invalid_input() {
         let senc = SencBox {
+            subsample_encryption: false,
             samples: vec![
                 SencSample {
                     iv: vec![0x11; 8],
@@ -1569,6 +1734,7 @@ mod senc_error_tests {
     #[test]
     fn senc_box_invalid_iv_size_encode_is_invalid_input() {
         let senc = SencBox {
+            subsample_encryption: false,
             samples: vec![SencSample {
                 iv: vec![0x11; 4],
                 subsamples: Vec::new(),
@@ -1601,6 +1767,7 @@ mod senc_error_tests {
             usize::from(u16::MAX) + 1
         ];
         let senc = SencBox {
+            subsample_encryption: true,
             samples: vec![SencSample {
                 iv: vec![0x11; 8],
                 subsamples,
@@ -1618,6 +1785,39 @@ mod senc_error_tests {
         assert!(
             err.reason.contains("subsample count exceeds u16::MAX"),
             "サブサンプル数の検査とは別のエラーである (reason={})",
+            err.reason,
+        );
+    }
+
+    /// SencBox: サブサンプル暗号化フラグが false で空でないサブサンプル表を持つ場合の
+    /// エンコードが InvalidInput になること
+    ///
+    /// フラグが false の `senc` はサブサンプル表を表現できないため、書き込み前に拒否する。
+    #[test]
+    fn senc_box_subsamples_without_flag_encode_is_invalid_input() {
+        let senc = SencBox {
+            subsample_encryption: false,
+            samples: vec![SencSample {
+                iv: vec![0x11; 8],
+                subsamples: vec![Subsample {
+                    bytes_of_clear_data: 5,
+                    bytes_of_protected_data: 10,
+                }],
+            }],
+        };
+        let err = senc.encode_to_vec().expect_err(
+            "サブサンプル暗号化フラグが false なのにサブサンプル表を持つ SencBox をエンコードできてしまった",
+        );
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidInput,
+            "エラー種別が InvalidInput ではない (reason={})",
+            err.reason,
+        );
+        assert!(
+            err.reason
+                .contains("subsamples but subsample_encryption is false"),
+            "サブサンプル表とフラグの検査とは別のエラーである (reason={})",
             err.reason,
         );
     }

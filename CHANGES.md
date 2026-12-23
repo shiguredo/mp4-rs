@@ -343,6 +343,8 @@
   - `SencBox` / `SencSample` / `SaizBox` / `SaioBox` / `Subsample` / `SampleEncryptionInfo` を追加する
   - `SbgpBox` / `SbgpEntry` / `SgpdBox` / `SgpdEntry` / `SeigEntry` を追加する
   - `SencBox::samples` の要素型は `SencSample` になる。`senc` は KID を持たないため、実効 KID は `SampleEncryptionInfo::kid` で扱う
+  - `SencBox` に `subsample_encryption` を追加し、`senc` の flags `0x000002` を保持する。`true` の場合は各サンプルに `subsample_count` を書き、サブサンプル表が空でも 0 を書く。`false` の場合は `subsample_count` を書かず、空でないサブサンプル表を持つサンプルのエンコードは `ErrorKind::InvalidInput` を返す
+  - `Fmp4SegmentMuxer` は、空でないサブサンプル表を持つサンプルが 1 件でもある場合だけ `senc` のサブサンプル暗号化フラグを立て、同じ値を `saiz` の SAI 長の計算に使う
   - `SampleEncryptionInfo` に `kid` を追加する。`kid: None` は `tenc.default_kid` を使うことを表し、実効 KID が既定 KID と同じ場合は `None` に正規化する
   - `SeigEntry` に `crypt_byte_block` / `skip_byte_block` を追加し、`seig` のパターン暗号化パラメーターを保持できるようにする。`seig` のパターン値は `tenc` と一致することを要求し、異なる場合は対象外として拒否する
   - `SampleEncryptionInfo` に `constant_iv` を追加する。`constant_iv: None` は `tenc.default_constant_iv` を使うことを表し、実効 constant IV が既定値と同じ場合は `None` に正規化する

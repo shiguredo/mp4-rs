@@ -2118,6 +2118,10 @@ fn muxer_writes_senc_saiz_saio_for_encrypted_track() {
         ],
         "senc に書き出された暗号化情報が入力と一致しない"
     );
+    assert!(
+        senc_box.subsample_encryption,
+        "空でないサブサンプルを持つサンプルがあるのに senc のサブサンプル暗号化フラグが保持されていない"
+    );
     // サブサンプルを持つサンプルがあるため、flags の 0x000002 が立つ
     assert_eq!(
         &senc_bytes[8..12],
@@ -2196,6 +2200,12 @@ fn muxer_writes_senc_without_subsample_flag_for_full_sample_encryption() {
     let (moof_box, _) =
         MoofBox::decode(&media_segment).expect("メディアセグメントからの moof デコードに失敗した");
     let senc_bytes = find_traf_unknown_box(&moof_box.traf_boxes[0], *b"senc");
+    let (senc_box, _) =
+        SencBox::decode_with_iv_size(&senc_bytes, 16).expect("senc のデコードに失敗した");
+    assert!(
+        !senc_box.subsample_encryption,
+        "サブサンプルがないのに senc のサブサンプル暗号化フラグが立っている"
+    );
     assert_eq!(
         &senc_bytes[8..12],
         &[0x00, 0x00, 0x00, 0x00],
@@ -2207,6 +2217,76 @@ fn muxer_writes_senc_without_subsample_flag_for_full_sample_encryption() {
         saiz_box.sample_info_sizes,
         vec![16],
         "サブサンプルがない場合の SAI 長は IV 長だけになる"
+    );
+}
+
+/// サブサンプル表が空のサンプル 2 件では `senc` の flags が 0 になり、
+/// `saiz` の SAI 長が `[16, 16]` になること
+///
+/// IV サイズ 16 バイトで、どちらのサンプルもサブサンプルを持たない。mux は空でない
+/// サブサンプル表を持つサンプルがある場合だけフラグを立てるため、flags は 0 になる。
+#[test]
+fn muxer_writes_senc_without_subsample_flag_for_empty_subsamples() {
+    let sample_entry = create_encv_sample_entry(320, 240);
+    let samples = [
+        encrypted_video_sample(
+            sample_entry.clone(),
+            Some(SampleEncryptionInfo {
+                iv: vec![0x44; 16],
+                subsamples: Vec::new(),
+                kid: None,
+                constant_iv: None,
+            }),
+            0,
+            16,
+        ),
+        encrypted_video_sample(
+            sample_entry,
+            Some(SampleEncryptionInfo {
+                iv: vec![0x55; 16],
+                subsamples: Vec::new(),
+                kid: None,
+                constant_iv: None,
+            }),
+            16,
+            16,
+        ),
+    ];
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let media_segment = muxer
+        .create_media_segment_metadata(&samples)
+        .expect("暗号化サンプルのメディアセグメントの作成に失敗した");
+    let (moof_box, _) =
+        MoofBox::decode(&media_segment).expect("メディアセグメントからの moof デコードに失敗した");
+    assert_eq!(moof_box.traf_boxes.len(), 1, "テストは 1 traf を前提にする");
+    let traf_box = &moof_box.traf_boxes[0];
+
+    let senc_bytes = find_traf_unknown_box(traf_box, *b"senc");
+    let (senc_box, senc_size) =
+        SencBox::decode_with_iv_size(&senc_bytes, 16).expect("senc のデコードに失敗した");
+    assert_eq!(senc_size, senc_bytes.len());
+    assert!(
+        !senc_box.subsample_encryption,
+        "サブサンプル表が空なのに senc のサブサンプル暗号化フラグが立っている"
+    );
+    assert_eq!(
+        &senc_bytes[8..12],
+        &[0x00, 0x00, 0x00, 0x00],
+        "サブサンプル表が空の場合は senc の flags が 0 になる"
+    );
+    assert_eq!(
+        senc_box.samples.len(),
+        2,
+        "senc のサンプル数が入力と一致しない"
+    );
+
+    let saiz_bytes = find_traf_unknown_box(traf_box, *b"saiz");
+    let (saiz_box, _) = SaizBox::decode(&saiz_bytes).expect("saiz のデコードに失敗した");
+    assert_eq!(saiz_box.sample_count, 2);
+    assert_eq!(
+        saiz_box.sample_info_sizes,
+        vec![16, 16],
+        "サブサンプル表が空の場合の SAI 長が IV 長だけになっていない"
     );
 }
 

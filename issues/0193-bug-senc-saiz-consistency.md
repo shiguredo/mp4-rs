@@ -4,8 +4,8 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-senc-saiz-consistency
 - Polished: 2026-12-22
-- Deps-Open: 0190, 0199
-- Deps-Closed: 0179
+- Deps-Open: 0190
+- Deps-Closed: 0179, 0199
 
 ## 目的
 

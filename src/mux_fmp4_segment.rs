@@ -1738,13 +1738,18 @@ impl Fmp4SegmentMuxer {
             if let Some(encryption_samples) = &resolved_track.encryption_samples {
                 // `senc` は KID を持たないため、`SampleEncryptionInfo` から
                 // `SencSample` に変換して書き出す
-                let senc_box = SencBox {
-                    samples: encryption_samples.iter().map(SencSample::from).collect(),
-                };
-                let subsample_encryption = senc_box
-                    .samples
+                let senc_samples: Vec<SencSample> =
+                    encryption_samples.iter().map(SencSample::from).collect();
+                // 空でないサブサンプル表を持つサンプルが 1 件でもある場合だけ
+                // サブサンプル暗号化フラグを立てる。同じ値を `senc` の flags と
+                // `saiz` の SAI 長の計算に使う
+                let subsample_encryption = senc_samples
                     .iter()
                     .any(|sample| !sample.subsamples.is_empty());
+                let senc_box = SencBox {
+                    subsample_encryption,
+                    samples: senc_samples,
+                };
 
                 // `saiz` は `default_sample_info_size` を使わず、サンプルごとの SAI 長を並べる。
                 // 長さが u8 に収まらない場合は `saiz` で表現できないためエラーにする

@@ -30,6 +30,8 @@ impl Fmp4FileDemuxer {
     /// 次に必要な入力データを JSON で返す
     ///
     /// これ以上入力が不要になった場合は `undefined` を返す。
+    /// 取り出せるサンプルが残っている間も `undefined` を返すため、
+    /// その場合は `nextSample()` でサンプルを取り出す。
     /// 返り値の形式は `{"position": 0, "size": 32}` であり、
     /// `size` が `null` の場合はファイル末尾までのデータが必要であることを表す。
     #[wasm_bindgen(js_name = requiredInput)]
@@ -44,6 +46,8 @@ impl Fmp4FileDemuxer {
     /// `position` はファイル先頭からのバイト位置である。
     /// 整数でない値や負の値を渡すと例外を投げる。
     /// 入力が不正な場合もその場で例外を投げる。
+    /// 取り出せるサンプルが残っている間は呼び出さず、`nextSample()` でサンプルを
+    /// 取り出してから次を処理する。
     #[wasm_bindgen(js_name = handleInput)]
     pub fn handle_input(&mut self, position: f64, data: &[u8]) -> Result<(), JsError> {
         let position = to_u64(position, "position").map_err(js_error)?;

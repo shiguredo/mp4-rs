@@ -173,7 +173,10 @@ validate_top_level_boxes(&chunk)?;
 | `next_sample()` | 次のサンプルを返す (全トラック時系列順) |
 | `pssh_boxes()` | 初期化セグメントの `pssh` ボックス群を `&[PsshBox]` で返す。処理前は空 |
 
-制限: `tfhd` の `base_data_offset` にファイル先頭からの絶対オフセットを記録した形式には非対応。
+制限: `tfhd` の `base_data_offset` がメディアセグメントの先頭より前を指す場合はエラーになる。
+
+取り出せるサンプルが残っている間は `required_input()` が `None` を返すため、`handle_input()` を呼ばずに `next_sample()` でサンプルを取り出す。
+`sample_entry` は同じトラックの直前のサンプルと値を比較し、変わったときだけ付く。
 
 ### `Mp4FileKindDetector` - MP4 / fMP4 の種別判定
 

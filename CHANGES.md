@@ -150,6 +150,10 @@
   - `PrftBox` と `SsixBox` / `SsixSubsegment` / `SsixRange` を追加する
   - `Fmp4SegmentDemuxer` の既定動作は変えない。`senc` は `tenc` の文脈が必要なため、単体の検証 API の対象外とする
   - @voluntas
+- [FIX] `Fmp4FileDemuxer` がメディアセグメントのサンプルごとにサンプルエントリーを複製していたのを修正する
+  - これまでは `build_pending_samples` が各サンプルに `SampleEntry` の実体を複製していたため、大きな未知サンプルエントリーと多数のサンプルでは、サンプル数とエントリー長の積に相当する領域を確保していた
+  - 内部の demuxer が解決したサンプルエントリーの添字だけを保留サンプルに保持し、トラックごとの最初のサンプルと、直前に取り出した同じトラックのサンプルから値が変わったときだけ、内部の demuxer が持つエントリーを参照して返すようになる
+  - @voluntas
 - [FIX] `Fmp4FileDemuxer` が `tfhd` の `base_data_offset` にファイル先頭からの絶対値を持つファイルを読めなかったのを修正する
   - これまでは絶対値の `base_data_offset` をエラーにしていた
   - メディアセグメントの先頭位置を基準に相対値へ変換して扱うようにする

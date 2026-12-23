@@ -3,11 +3,11 @@
 - Created: 2026-12-21
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-senc-subsample-flag-not-preserved
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-22
 
 ## 目的
 
-`senc` の flags `0x000002` を保持し、サブサンプルを持たないサンプルだけの入力でもデコードとエンコードでフラグとサブサンプル表を失わないようにする。
+`SencBox` 単体のデコードと再エンコードで、`senc` の flags `0x000002` と各サンプルの `subsample_count` 欄の有無を保持する。サンプルが 0 件の場合と、全サンプルのサブサンプル数が 0 の場合も区別して扱う。
 
 ## 現状
 
@@ -15,22 +15,22 @@
 
 そのため、flags `0x000002` が立っていて各サンプルの `subsample_count` が 0 の `senc` をデコードして再エンコードすると、flags は 0 になり、各サンプルの `subsample_count` の 2 バイトも書き出されない。`SencSample::aux_info_size` は呼び出し側が渡す `subsample_encryption` を必要とするが、`SencBox` はデコード時のフラグを返せない。
 
-open / pending の issue に重複はない。
+ISO/IEC 23001-7:2023 7.2.1〜7.2.3 では、version 0 の `senc` は `senc_use_subsamples` (`0x000002`) が立つ場合だけ、各サンプルの IV の後に 16 ビットの `subsample_count` を持つ。9.1 はこの欄があれば正の値を要求する。現行のデコーダーは 0 も受理し、`tests/test_boxes_cenc.rs` の `senc_box_encode_known_bytes` もサブサンプル数 `[1, 0]` を書き出す。0 の受理と再出力は既存の入出力との互換性のためであり、規格に適合する値として扱うものではない。
+
+本 issue はフラグの保持を扱う。サンプル列の格納形式は 0178 と 0190、`senc` と `saiz` / `saio` の照合は 0193 で扱う。
 
 ## 設計方針
 
-- `SencBox` に、読み取ったフラグを保持するフィールドを追加する。対応するフラグは `0x000002` だけなので `subsample_encryption: bool` とし、`FullBox::full_box_flags` と `Encode for SencBox` はこの値を使う。`SencBox::uses_subsample_encryption` はサブサンプル列から推測せず、保持したフラグを返す。
-- `decode_with_iv_size` はフラグを保存する。後続の 0178 と 0190 は、サンプル数だけの形式とサンプルごとの形式のどちらでもこのフィールドを保持する。`subsample_encryption` が true の場合、サブサンプルを持たないサンプルにも `subsample_count` の 2 バイトを保持する。
-- エンコードで、`subsample_encryption` が false なのに空でない `subsamples` を持つサンプルがある場合は、サブサンプルを黙って落とさないよう `InvalidInput` を返す。true で空の場合は、`subsample_count = 0` として書き出す。
-- `SencBox` を構築する mux やテストの構造体リテラルには、フラグを明示する。mux はサンプルに空でない `subsamples` がある場合に true とする。
-- 公開 API にフラグのフィールドを追加するため、`CHANGES.md` の `## develop` に `[CHANGE]` を記載する。
+- `SencBox` に `pub subsample_encryption: bool` を追加し、`decode_with_iv_size` で読み取った値を保存する。`uses_subsample_encryption()` はこの値を返し、`FullBox::full_box_flags` と `Encode for SencBox` で共用する。ここでは `samples: Vec<SencSample>` を維持する。0178 で導入する `CountOnly` は false の場合に限り、true なら 0 件でも `PerSample` を使う。
+- true なら各サンプルに件数欄を書き、`subsamples` が空なら 0 を書く。`sample_count` が 0 ならフラグだけを保持し、件数欄は書かない。false なら件数欄を省略し、空でない `subsamples` が 1 件でもあれば書き込み前に `InvalidInput` を返す。
+- `src/mux_fmp4_segment.rs` で新規に構築するときは、従来どおり空でない `subsamples` が 1 件でもある場合だけ true とする。この値を `SencBox` と `saiz` 用の `SencSample::aux_info_size` に共通で使う。`SampleEncryptionInfo` にフラグは追加せず、demux から mux への受け渡しで元のフラグを再現することは求めない。
+- テストの `SencBox` リテラルにフラグを指定する。`pbt/tests/prop_boxes_cenc.rs` の `arb_senc_box` は非空の表があれば true、全件空または 0 件なら true と false の両方を生成できるようにする。
+- 公開フィールドの指定方法と 0 の互換動作を型の doc と `skills/shiguredo-mp4/SKILL.md` に示す。`SencBox` は今回の開発サイクルで追加した型なので、`CHANGES.md` の `## develop` にある CENC の既存の `[ADD]` を更新する。
 
 ## 完了条件
 
-- flags `0x000002` が立ち、全サンプルの `subsample_count` が 0 の `senc` をデコードして再エンコードすると、フラグとバイト列が元の入力と一致する。
-- flags `0x000002` が立ち、空のサブサンプルだけを持つサンプルをエンコードすると、各サンプルに `subsample_count = 0` の 2 バイトが書き出される。
-- flags `0x000002` が立っていない `senc` に空でないサブサンプルをエンコードしようとすると `InvalidInput` になる。
-- flags `0x000002` が立っていない `senc` の往復でフラグとバイト列が変わらない。
-- `SencBox` を構築する既存の箇所が新しいフィールドに対応し、既存テストが成功する。
-- `CHANGES.md` の `## develop` に `[CHANGE]` がある。
+- `tests/test_boxes_cenc.rs` で、実サイズを 32 ビットで記した通常ヘッダーの既知バイト列を `decode_with_iv_size` で読み、保持したフラグと再エンコード結果の全バイトを確認する。`largesize` やサイズ 0 のヘッダー表現の保持は対象外とする。
+- IV サイズ 0 / 8 / 16 バイトのそれぞれで、サンプル 0 件なら flags 0 と `0x000002` のどちらも 16 バイトでフラグが区別される。2 件とも表が空なら、flags 0 では順に 16 / 32 / 48 バイト、`0x000002` では各 IV の後に 0 の 2 バイトがあり 20 / 36 / 52 バイトになる。
+- false で非空の表を持つ場合は `InvalidInput` になる。true で IV が 8 バイト、件数が `[1, 0]` の既知の 42 バイトは変わらず、`u16` を超える件数の拒否も維持する。`senc_box_roundtrip` はフラグを含めた値の一致を確認する。
+- `tests/test_mux_fmp4_segment.rs` で IV が 16 バイト、件数が `[1, 0]` なら flags `0x000002` と `saiz` の `[24, 18]`、両方空なら flags 0 と `[16, 16]` を確認する。型の doc、利用者向けスキル、既存の `[ADD]` が更新されている。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。

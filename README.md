@@ -32,6 +32,7 @@ Rust で実装された依存 0 かつ Sans I/O な MP4 ファイルの mux/demu
   - `cmfc` / `cmfs`
 - CENC の暗号化情報を扱う Fragmented MP4 の mux/demux
   - Widevine / FairPlay などの DRM 向け
+  - 非 fragmented MP4 の CENC には対応しない。`Mp4FileMuxer` は `tenc.default_is_protected` の値にかかわらず、`encryption_info: Some` と `encv` / `enca` (同じ 4CC の `Unknown` を含む) のサンプルエントリーを拒否する。利用側は平文のサンプルエントリー (`avc1` / `mp4a` など) を使用する
 - 高レベル API の提供
 - WebAssembly API の提供
 - Windows / macOS / Linux 対応

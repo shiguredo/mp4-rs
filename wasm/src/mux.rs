@@ -161,6 +161,10 @@ impl Mp4FileMuxer {
     /// サンプルデータを追記した位置とサイズを伝える
     ///
     /// サンプルデータをファイルへ書き込んだ後に呼び出す。
+    ///
+    /// `Mp4FileMuxer` は非 fragmented MP4 の暗号化に対応していない。
+    /// `encryption_info` に `null` 以外を指定したサンプルと、`sample_entry` に
+    /// `encv` / `enca` を指定したサンプルは例外になり、平文のサンプルエントリーを使用する。
     #[wasm_bindgen(js_name = appendSample)]
     pub fn append_sample(
         &mut self,

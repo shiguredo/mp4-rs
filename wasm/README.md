@@ -559,7 +559,7 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
 ```json
 {
   "track_id": 1,
-  "sample_entry": { "kind": "avc1", "width": 640, "height": 480, "..." : "..." },
+  "sample_entry": { "kind": "encv", "width": 640, "height": 480, "..." : "..." },
   "keyframe": true,
   "timestamp": 0,
   "duration": 512,
@@ -579,7 +579,7 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
 - `seek()` の直後と、2 個目以降のメディアセグメントの先頭では、同じトラックの直前のサンプルを返していないため `sample_entry` が省略されることがあります。ファイル先頭のサンプルや sample entry が変わるサンプルでは含まれます。その位置から mux を開始する場合は、それまでに受け取った `sample_entry` を保持して渡してください
 - `composition_time_offset` は `null` か整数です。`null` は `ctts` / `trun` にコンポジション時間オフセットが存在しないことを意味します
 - `data_offset` は file demuxer ではファイル先頭からの絶対位置、segment demuxer では渡したメディアセグメント先頭からの相対位置です
-- `encryption_info` は CENC で保護されたサンプルだけに含まれます。`kid` / `constantIv` が `null` の場合は `tenc` の既定値を使うことを表します
+- `encryption_info` は CENC で保護されたサンプルに含まれます。`Mp4FileDemuxer` のサンプルは `encv` / `enca` のサンプルエントリーでも `encryption_info` を含みません。`kid` / `constantIv` が `null` の場合は `tenc` の既定値を使うことを表します
 
 ### マルチプレックス用サンプル
 
@@ -594,21 +594,14 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
   "composition_time_offset": null,
   "data_offset": 0,
   "data_size": 12345,
-  "sample_entry": { "kind": "avc1", "width": 1920, "height": 1080, "..." : "..." },
-  "encryption_info": {
-    "iv": [1, 2, 3, 4, 5, 6, 7, 8],
-    "subsamples": [],
-    "kid": null,
-    "constantIv": null
-  }
+  "sample_entry": { "kind": "avc1", "width": 1920, "height": 1080, "..." : "..." }
 }
 ```
 
 - `sample_entry` は各トラックの最初のサンプルでは必須です。以降は省略可能で、省略した場合は同じトラックの直前のサンプルと同じ値が使われます
 - `composition_time_offset` は省略するか `null` を指定すると、コンポジション時間オフセットなしとして扱われます。値は i32 の最小値から u32 の最大値まで指定できます
 - 同じトラック内で負値と i32 の最大値を超える値を混在させることはできません。混在させると例外になります
-- `encryption_info` は CENC で保護されたサンプルの場合だけ指定します。`tenc` の `default_is_protected` と整合しない場合は例外になります
-- `Mp4FileMuxer` は暗号化サンプルに対応していません。CENC を扱う場合は `Fmp4SegmentMuxer` を使用してください
+- `Mp4FileMuxer` は非 fragmented MP4 の暗号化に対応していません。`encryption_info` に `null` 以外を指定した場合と、`encv` / `enca` のサンプルエントリーを `defaultIsProtected` の値にかかわらず指定した場合は例外になり、平文のサンプルエントリー (`avc1` / `opus` など) を使用します。CENC を扱う場合は `Fmp4SegmentMuxer` を使用してください
 
 ### fMP4 メディアセグメント用サンプル
 
@@ -623,7 +616,7 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
     "keyframe": true,
     "composition_time_offset": null,
     "data_size": 1024,
-    "sample_entry": { "kind": "avc1", "width": 1920, "height": 1080, "..." : "..." },
+    "sample_entry": { "kind": "encv", "width": 1920, "height": 1080, "..." : "..." },
     "encryption_info": {
       "iv": [1, 2, 3, 4, 5, 6, 7, 8],
       "subsamples": [],
@@ -636,6 +629,7 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
 
 `data_size` の合計は `sampleData` の長さと一致している必要があります。一致しない場合は例外になります。
 `sample_entry` は各トラックの最初のサンプルでは必須です。
+`encryption_info` は CENC で保護されたサンプルの場合だけ指定します。このとき有効なサンプルエントリー (省略時は直前の値) は `encv` / `enca` である必要があり、`Fmp4SegmentMuxer` は `tenc` の `defaultIsProtected` や `defaultPerSampleIvSize`、IV 長などと整合しない場合に例外になります。
 
 ### サンプルエントリー
 

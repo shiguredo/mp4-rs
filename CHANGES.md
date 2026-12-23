@@ -322,7 +322,7 @@
 - [CHANGE] `mux::Sample` と `demux::Sample` に `encryption_info` フィールドを追加する
   - 構造体リテラルで `Sample` を構築している箇所は `encryption_info: None` の追加が必要になる
   - `Fmp4SegmentMuxer` は `tenc` の `default_is_protected` と `encryption_info` の有無が一致しないサンプルを拒否する
-  - `Mp4FileMuxer::append_sample()` は `encryption_info: Some` を `MuxError::EncodeError` で拒否する
+  - `Mp4FileMuxer::append_sample()` は `encryption_info: Some` を `MuxError::EncodeError` で拒否する。あわせて `encv` / `enca` のサンプルエントリー (同じ 4CC の `Unknown` を含む) も `encryption_info` が `None` でも、`tenc.default_is_protected` の値にかかわらず拒否し、平文のサンプルエントリー (`avc1` / `mp4a` など) を使用する。非 fragmented MP4 の CENC には対応しない
   - @voluntas
 - [ADD] fMP4 の暗号化メディアセグメントのサンプル補助情報 (senc / saiz / saio) と鍵ローテーション (sbgp / sgpd / seig) に対応する
   - `SencBox` / `SencSample` / `SaizBox` / `SaioBox` / `Subsample` / `SampleEncryptionInfo` を追加する

@@ -217,6 +217,19 @@ const ENCV_ENTRY = {
     unknownBoxes: [],
 };
 
+/** テスト用の enca サンプルエントリー */
+const ENCA_ENTRY = {
+    kind: 'enca',
+    channelCount: 2,
+    sampleRate: 48000,
+    sampleSize: 16,
+    sinf: {
+        ...CENC_SINF,
+        originalFormat: 'opus',
+    },
+    unknownBoxes: [],
+};
+
 /** テスト用の Opus サンプルエントリー */
 const OPUS_ENTRY = {
     kind: 'opus',
@@ -748,17 +761,6 @@ test('encv とサンプル暗号化情報を mux して demux できる', () => 
 });
 
 test('enca とサンプル暗号化情報を mux して demux できる', () => {
-    const encaEntry = {
-        kind: 'enca',
-        channelCount: 2,
-        sampleRate: 48000,
-        sampleSize: 16,
-        sinf: {
-            ...CENC_SINF,
-            originalFormat: 'opus',
-        },
-        unknownBoxes: [],
-    };
     const encryptionInfo = {
         iv: [11, 12, 13, 14, 15, 16, 17, 18],
         subsamples: [],
@@ -773,7 +775,7 @@ test('enca とサンプル暗号化情報を mux して demux できる', () => 
             keyframe: true,
             composition_time_offset: null,
             data_size: AUDIO_FRAME.length,
-            sample_entry: encaEntry,
+            sample_entry: ENCA_ENTRY,
             encryption_info: encryptionInfo,
         },
     ];
@@ -828,6 +830,88 @@ test('Fmp4SegmentDemuxer はファイルオフセット付きでもメディア�
         assert.equal(samples.length, 1);
     } finally {
         demuxer.free();
+    }
+});
+
+test('Mp4FileMuxer は保護されたサンプルエントリーを拒否し平文で再投入できる', () => {
+    const cases = [
+        {
+            label: 'encv',
+            track_kind: 'video',
+            timescale: 90000,
+            duration: 3000,
+            protectedEntry: ENCV_ENTRY,
+            plainEntry: AVC1_ENTRY,
+        },
+        {
+            label: 'enca',
+            track_kind: 'audio',
+            timescale: 48000,
+            duration: 960,
+            protectedEntry: ENCA_ENTRY,
+            plainEntry: OPUS_ENTRY,
+        },
+    ];
+    for (const testCase of cases) {
+        const muxer = new wasm.Mp4FileMuxer(0);
+        try {
+            const dataOffset = muxer.initialBoxes().length;
+            const baseSample = {
+                track_kind: testCase.track_kind,
+                keyframe: true,
+                timescale: testCase.timescale,
+                duration: testCase.duration,
+                composition_time_offset: null,
+                data_offset: dataOffset,
+                data_size: 1,
+            };
+            // encryption_info がなくても保護されたサンプルエントリーは拒否する
+            assert.throws(
+                () =>
+                    muxer.appendSample(
+                        JSON.stringify({
+                            ...baseSample,
+                            sample_entry: testCase.protectedEntry,
+                        }),
+                    ),
+                /Mp4FileMuxer does not support protected sample entries/,
+                `${testCase.label} が保護されたサンプルエントリーとして拒否される`,
+            );
+            // 拒否したサンプルは追加済みサンプル数に数えられず、確定できない
+            assert.throws(
+                () => muxer.finalize(),
+                /no samples have been appended/,
+                `${testCase.label} の拒否が追加済みサンプル数を変えない`,
+            );
+            // encryption_info を指定した平文サンプルも拒否される
+            assert.throws(
+                () =>
+                    muxer.appendSample(
+                        JSON.stringify({
+                            ...baseSample,
+                            sample_entry: testCase.plainEntry,
+                            encryption_info: {
+                                iv: [1, 2, 3, 4, 5, 6, 7, 8],
+                                subsamples: [],
+                                kid: null,
+                                constantIv: null,
+                            },
+                        }),
+                    ),
+                /Mp4FileMuxer does not support encrypted samples/,
+                `${testCase.label} が暗号化情報付きサンプルとして拒否される`,
+            );
+            // 拒否後も同じ data_offset で平文のサンプルエントリーを再投入できる
+            muxer.appendSample(
+                JSON.stringify({
+                    ...baseSample,
+                    sample_entry: testCase.plainEntry,
+                }),
+            );
+            muxer.finalize();
+        } finally {
+            muxer.free();
+        }
     }
 });
 

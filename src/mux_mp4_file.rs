@@ -58,13 +58,13 @@ use alloc::{vec, vec::Vec};
 use core::{num::NonZeroU32, time::Duration};
 
 use crate::{
-    BoxHeader, BoxSize, Either, Encode, Error, FixedPointNumber, LanguageCode, Mp4FileTime,
-    TrackKind, Utf8String,
+    BaseBox, BoxHeader, BoxSize, Either, Encode, Error, FixedPointNumber, LanguageCode,
+    Mp4FileTime, TrackKind, Utf8String,
     boxes::{
-        Brand, Co64Box, CttsBox, CttsEntry, DinfBox, FreeBox, FtypBox, HdlrBox, MdatBox, MdhdBox,
-        MdiaBox, MediaHeader, MinfBox, MoovBox, MvhdBox, SampleEncryptionInfo, SampleEntry,
-        StblBox, StcoBox, StscBox, StscEntry, StsdBox, StssBox, StszBox, SttsBox, TkhdBox, TrakBox,
-        VmhdBox,
+        Brand, Co64Box, CttsBox, CttsEntry, DinfBox, EncaBox, EncvBox, FreeBox, FtypBox, HdlrBox,
+        MdatBox, MdhdBox, MdiaBox, MediaHeader, MinfBox, MoovBox, MvhdBox, SampleEncryptionInfo,
+        SampleEntry, StblBox, StcoBox, StscBox, StscEntry, StsdBox, StssBox, StszBox, SttsBox,
+        TkhdBox, TrakBox, VmhdBox,
     },
     boxes_moov_tree::{EdtsBox, ElstBox},
     mux_fmp4_segment::{TrakDerivation, derive_trak_attributes, subtitle_trak_attributes},
@@ -456,7 +456,10 @@ pub struct Sample {
     ///
     /// [`Mp4FileMuxer`] は非 fragmented MP4 の暗号化に対応していないため、
     /// [`Mp4FileMuxer::append_sample()`] に [`Some`] を渡すと
-    /// [`MuxError::EncodeError`] を返す。
+    /// [`MuxError::EncodeError`] を返す。また、`tenc.default_is_protected` の値に
+    /// かかわらず `Encv` / `Enca` のサンプルエントリー (同じ 4CC の `Unknown` を含む) は
+    /// `encryption_info` が [`None`] の場合も拒否する。平文トラックには `Avc1` / `Mp4a` など
+    /// 保護されていないサンプルエントリーを使う。
     pub encryption_info: Option<SampleEncryptionInfo>,
 }
 
@@ -798,6 +801,14 @@ impl Mp4FileMuxer {
     /// 新しいチャンクのサンプルエントリーをエンコードできない場合は
     /// [`MuxError::EncodeError`] を返す。
     ///
+    /// `encryption_info` が [`Some`] の場合は
+    /// `Mp4FileMuxer does not support encrypted samples`、`sample_entry` が
+    /// `encv` / `enca` (同じ 4CC の `Unknown` を含む) の場合は
+    /// `Mp4FileMuxer does not support protected sample entries` の理由で
+    /// [`MuxError::EncodeError`] を返す。保護されたサンプルエントリーは
+    /// `encryption_info` が [`None`] でも、`tenc.default_is_protected` の値に
+    /// かかわらず拒否する。平文のサンプルエントリー (`Avc1` / `Mp4a` など) を使用する。
+    ///
     /// # エラー返却時の内部状態
     ///
     /// エラーを返した場合も内部状態は変わらない。
@@ -806,12 +817,25 @@ impl Mp4FileMuxer {
         if self.finalized_boxes.is_some() {
             return Err(MuxError::AlreadyFinalized);
         }
-        // 非 fragmented MP4 にはサンプル単位の暗号化情報を格納できない。
-        // 黙って無視すると復号できないファイルを出力するため、拒否する
+        // この muxer は非 fragmented MP4 の CENC に対応していない。
+        // 黙って無視すると復号できないファイルを出力するため、拒否する。
         if sample.encryption_info.is_some() {
             return Err(MuxError::EncodeError(Error::invalid_input(
                 "Mp4FileMuxer does not support encrypted samples",
             )));
+        }
+        // ISO/IEC 14496-12:2022 8.12.1 の表 5 では encv / enca は保護サンプルエントリーであり、
+        // この muxer は非 fragmented MP4 の CENC に対応しない。tenc.default_is_protected == 0 でも
+        // IV が不要になるだけで保護トラックの書き出しは未対応のため拒否する (muxer の対応範囲に
+        // よるものであり、規格が一律拒否を要求しているわけではない。将来の改訂で変わる可能性がある)。
+        // encryption_info が None でも受理せず、同じ 4CC の Unknown も box_type で判定して拒否する。
+        if let Some(sample_entry) = &sample.sample_entry {
+            let box_type = sample_entry.box_type();
+            if box_type == EncvBox::TYPE || box_type == EncaBox::TYPE {
+                return Err(MuxError::EncodeError(Error::invalid_input(
+                    "Mp4FileMuxer does not support protected sample entries",
+                )));
+            }
         }
         if self.next_position != sample.data_offset {
             return Err(MuxError::PositionMismatch {

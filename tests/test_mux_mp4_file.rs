@@ -5,10 +5,12 @@
 use std::num::NonZeroU32;
 
 use shiguredo_mp4::{
-    BoxSize, BoxType, ErrorKind, FixedPointNumber, FullBox, TrackKind, Uint,
+    BaseBox, BoxSize, BoxType, Decode, Encode, ErrorKind, FixedPointNumber, FullBox, TrackKind,
+    Uint,
     boxes::{
-        AudioSampleEntryFields, Avc1Box, AvccBox, DflaBox, DopsBox, ElstBox, ElstEntry, FlacBox,
-        OpusBox, SampleEncryptionInfo, SampleEntry, UnknownBox, VisualSampleEntryFields,
+        AudioSampleEntryFields, Avc1Box, AvccBox, DflaBox, DopsBox, ElstBox, ElstEntry, EncaBox,
+        EncvBox, FlacBox, FrmaBox, OpusBox, SampleEncryptionInfo, SampleEntry, SchiBox, SchmBox,
+        SinfBox, TencBox, UnknownBox, VisualSampleEntryFields,
     },
     demux::{Input, Mp4FileDemuxer},
     mux::{
@@ -93,6 +95,84 @@ fn create_opus_sample_entry(channel_count: u8) -> SampleEntry {
         },
         unknown_boxes: vec![],
     })
+}
+
+/// テスト用の保護された Encv / Enca サンプルエントリーを作成する
+///
+/// `default_is_protected` と `default_per_sample_iv_size` は `tenc` に設定する。
+/// `cenc` はパターン暗号化を使わないため `default_crypt_byte_block` と
+/// `default_skip_byte_block` は `None` にする。
+fn create_protected_sample_entry(
+    track_kind: TrackKind,
+    default_is_protected: u8,
+    default_per_sample_iv_size: u8,
+) -> SampleEntry {
+    let tenc_box = TencBox {
+        default_is_protected,
+        default_per_sample_iv_size,
+        default_kid: [0x11; 16],
+        default_constant_iv: None,
+        default_crypt_byte_block: None,
+        default_skip_byte_block: None,
+    };
+    let sinf_box = |original_format: [u8; 4], tenc_box: TencBox| SinfBox {
+        frma_box: FrmaBox {
+            data_format: original_format,
+        },
+        schm_box: Some(SchmBox {
+            scheme_type: *b"cenc",
+            scheme_version: 0x0001_0000,
+            scheme_uri: None,
+        }),
+        schi_box: Some(SchiBox {
+            tenc_box: Some(tenc_box),
+            unknown_boxes: vec![],
+        }),
+        unknown_boxes: vec![],
+    };
+    match track_kind {
+        TrackKind::Video => SampleEntry::Encv(EncvBox {
+            visual: VisualSampleEntryFields {
+                data_reference_index: VisualSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
+                width: 640,
+                height: 480,
+                horizresolution: VisualSampleEntryFields::DEFAULT_HORIZRESOLUTION,
+                vertresolution: VisualSampleEntryFields::DEFAULT_VERTRESOLUTION,
+                frame_count: VisualSampleEntryFields::DEFAULT_FRAME_COUNT,
+                compressorname: VisualSampleEntryFields::NULL_COMPRESSORNAME,
+                depth: VisualSampleEntryFields::DEFAULT_DEPTH,
+            },
+            sinf_box: sinf_box(*b"avc1", tenc_box),
+            unknown_boxes: vec![],
+        }),
+        TrackKind::Audio => SampleEntry::Enca(EncaBox {
+            audio: AudioSampleEntryFields {
+                data_reference_index: AudioSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
+                channelcount: 2,
+                samplesize: AudioSampleEntryFields::DEFAULT_SAMPLESIZE,
+                samplerate: FixedPointNumber::new(48_000, 0),
+            },
+            sinf_box: sinf_box(*b"opus", tenc_box),
+            unknown_boxes: vec![],
+        }),
+        other => panic!("保護されたサンプルエントリーのテストで未対応のトラック種別: {other:?}"),
+    }
+}
+
+/// 保護されたサンプルエントリーをエンコードし、同じ 4CC の Unknown サンプルエントリーを作る
+fn create_unknown_variant(entry: &SampleEntry) -> SampleEntry {
+    let encoded = entry
+        .encode_to_vec()
+        .expect("テスト用の保護されたサンプルエントリーはエンコードできる");
+    let (unknown, size) =
+        UnknownBox::decode(&encoded).expect("エンコード結果は UnknownBox としてデコードできる");
+    assert_eq!(size, encoded.len());
+    assert_eq!(
+        unknown.box_type,
+        entry.box_type(),
+        "Unknown としてデコードした結果の 4CC が元のエントリーと異なる"
+    );
+    SampleEntry::Unknown(unknown)
 }
 
 /// FinalizedBoxes からファイルデータを構築する
@@ -184,7 +264,7 @@ mod mux_mp4_file_boundary_tests {
 
     /// `encryption_info: Some` を渡すと MuxError::EncodeError(InvalidInput) になること
     ///
-    /// 非 fragmented MP4 にはサンプル単位の暗号化情報を格納できないため、
+    /// Mp4FileMuxer は非 fragmented MP4 の暗号化に対応していないため、
     /// 黙って無視せずに拒否する。
     #[test]
     fn append_sample_with_encryption_info_is_rejected() {
@@ -1072,5 +1152,342 @@ mod edit_list_tests {
             .as_ref()
             .expect("elst が出力されていない");
         assert_eq!(elst_box.entries[0].edit_duration, 12800);
+    }
+}
+
+// ===== 保護されたサンプルエントリーの拒否テスト =====
+
+mod protected_sample_entry_tests {
+    use super::*;
+
+    /// 読み戻した 1 サンプルの位置、サイズ、エントリー
+    type ReadBackSample = (u64, usize, Option<SampleEntry>);
+
+    /// 読み戻したトラック種別とサンプル一覧
+    type ReadBack = (Vec<TrackKind>, Vec<ReadBackSample>);
+
+    /// 保護されたサンプルエントリーの検査用サンプルを作る
+    fn sample_for(
+        track_kind: TrackKind,
+        sample_entry: Option<SampleEntry>,
+        data_offset: u64,
+    ) -> Sample {
+        let (timescale, duration) = match track_kind {
+            TrackKind::Video => (30, 1),
+            TrackKind::Audio => (48_000, 960),
+            other => {
+                panic!("保護されたサンプルエントリーのテストで未対応のトラック種別: {other:?}")
+            }
+        };
+        Sample {
+            track_kind,
+            sample_entry,
+            keyframe: true,
+            timescale: NonZeroU32::new(timescale).expect("タイムスケールは非ゼロ"),
+            duration,
+            composition_time_offset: None,
+            data_offset,
+            data_size: 100,
+            encryption_info: None,
+        }
+    }
+
+    /// 保護されたサンプルエントリーが所定の種別と理由で拒否されることを確認する
+    fn assert_protected_entry_rejected(muxer: &mut Mp4FileMuxer, sample: &Sample, label: &str) {
+        let err = muxer
+            .append_sample(sample)
+            .expect_err("保護されたサンプルエントリーを追加できてしまった");
+        match err {
+            MuxError::EncodeError(error) => {
+                assert_eq!(
+                    error.kind,
+                    ErrorKind::InvalidInput,
+                    "{label} のエラー種別が InvalidInput ではない (reason={})",
+                    error.reason,
+                );
+                assert_eq!(
+                    error.reason, "Mp4FileMuxer does not support protected sample entries",
+                    "{label} のエラーの理由が期待と異なる",
+                );
+            }
+            other => panic!("{label}: EncodeError を期待したが {other:?} だった"),
+        }
+    }
+
+    /// 確定したファイルからトラック種別と各サンプルの位置、サイズ、エントリーを読み取る
+    fn read_back(
+        initial_bytes: &[u8],
+        finalized: &FinalizedBoxes,
+        sample_data_size: usize,
+    ) -> ReadBack {
+        let file_data = build_file_data(initial_bytes, finalized, sample_data_size);
+        let mut demuxer = Mp4FileDemuxer::new();
+        demuxer.handle_input(Input {
+            position: 0,
+            data: &file_data,
+        });
+        let track_kinds = demuxer
+            .tracks()
+            .expect("tracks の取得に失敗した")
+            .iter()
+            .map(|track| track.kind)
+            .collect();
+        let mut samples = Vec::new();
+        while let Some(sample) = demuxer.next_sample().expect("サンプルの読み取りに失敗した")
+        {
+            samples.push((
+                sample.data_offset,
+                sample.data_size,
+                sample.sample_entry.cloned(),
+            ));
+        }
+        (track_kinds, samples)
+    }
+
+    /// 拒否後の再投入結果が、拒否対象を渡さなかった場合と一致することを確認する
+    fn verify_retry_matches_control(
+        rejected_entry: &SampleEntry,
+        plain_entry: &SampleEntry,
+        track_kind: TrackKind,
+        replacement: bool,
+        label: &str,
+    ) {
+        let mut failing = Mp4FileMuxer::new().expect("muxer の作成に失敗した");
+        let mut control = Mp4FileMuxer::new().expect("muxer の作成に失敗した");
+        let failing_initial = failing.initial_boxes_bytes().to_vec();
+        let control_initial = control.initial_boxes_bytes().to_vec();
+        assert_eq!(failing_initial, control_initial);
+        let data_offset = failing_initial.len() as u64;
+
+        let (sample_data_size, expected_samples) = if replacement {
+            // 平文のサンプルを 1 件置いた後、2 件目として保護されたサンプルエントリーに
+            // 差し替える形で拒否させる
+            let first = sample_for(track_kind, Some(plain_entry.clone()), data_offset);
+            failing
+                .append_sample(&first)
+                .expect("平文の 1 件目を追加できなかった");
+            control
+                .append_sample(&first)
+                .expect("平文の 1 件目を追加できなかった");
+            let rejected = sample_for(track_kind, Some(rejected_entry.clone()), data_offset + 100);
+            assert_protected_entry_rejected(&mut failing, &rejected, label);
+            // 差し替えの再投入では sample_entry を省略して平文エントリーのまま追加する
+            let retry = sample_for(track_kind, None, data_offset + 100);
+            failing
+                .append_sample(&retry)
+                .expect("拒否後の 2 件目を再投入できなかった");
+            control
+                .append_sample(&retry)
+                .expect("平文の 2 件目を追加できなかった");
+            (200, 2)
+        } else {
+            // 初回のサンプルで保護されたサンプルエントリーを拒否させる
+            let rejected = sample_for(track_kind, Some(rejected_entry.clone()), data_offset);
+            assert_protected_entry_rejected(&mut failing, &rejected, label);
+            let retry = sample_for(track_kind, Some(plain_entry.clone()), data_offset);
+            failing
+                .append_sample(&retry)
+                .expect("拒否後の 1 件目を再投入できなかった");
+            control
+                .append_sample(&retry)
+                .expect("平文の 1 件目を追加できなかった");
+            (100, 1)
+        };
+
+        let failing_finalized = failing.finalize().expect("finalize に失敗した");
+        let control_finalized = control.finalize().expect("finalize に失敗した");
+        let failing_read = read_back(&failing_initial, failing_finalized, sample_data_size);
+        let control_read = read_back(&control_initial, control_finalized, sample_data_size);
+        assert_eq!(
+            failing_read, control_read,
+            "{label}: 拒否後の読み戻し結果が拒否対象を渡さなかった場合と異なる",
+        );
+        assert_eq!(failing_read.0, vec![track_kind], "{label}: トラック種別");
+        assert_eq!(
+            failing_read.1.len(),
+            expected_samples,
+            "{label}: サンプル数",
+        );
+        assert_eq!(
+            failing_read.1[0].2.as_ref(),
+            Some(plain_entry),
+            "{label}: 先頭サンプルのエントリーが平文ではない",
+        );
+    }
+
+    /// `cenc` の `tenc` の値と 4CC にかかわらず、保護されたサンプルエントリーを
+    /// 初回と差し替えの双方で拒否し、平文で再投入できることを確認する
+    #[test]
+    fn append_sample_rejects_protected_sample_entries() {
+        for (default_is_protected, default_per_sample_iv_size) in [(1, 8), (0, 0)] {
+            for (track_kind, plain_entry) in [
+                (TrackKind::Video, create_avc1_sample_entry(640, 480)),
+                (TrackKind::Audio, create_opus_sample_entry(2)),
+            ] {
+                let protected_entry = create_protected_sample_entry(
+                    track_kind,
+                    default_is_protected,
+                    default_per_sample_iv_size,
+                );
+                let unknown_entry = create_unknown_variant(&protected_entry);
+                for (entry_label, rejected_entry) in [
+                    ("Encv/Enca", &protected_entry),
+                    ("同じ 4CC の Unknown", &unknown_entry),
+                ] {
+                    for replacement in [false, true] {
+                        let label = format!(
+                            "{entry_label} (track_kind={track_kind:?}, default_is_protected={default_is_protected}, default_per_sample_iv_size={default_per_sample_iv_size}, replacement={replacement})"
+                        );
+                        verify_retry_matches_control(
+                            rejected_entry,
+                            &plain_entry,
+                            track_kind,
+                            replacement,
+                            &label,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// 保護された 4CC 以外の Unknown サンプルエントリーは従来どおり受理されること
+    #[test]
+    fn append_sample_accepts_unprotected_unknown_entry() {
+        let mut muxer = Mp4FileMuxer::new().expect("muxer の作成に失敗した");
+        let data_offset = muxer.initial_boxes_bytes().len() as u64;
+        let entry = SampleEntry::Unknown(UnknownBox {
+            box_type: BoxType::Normal(*b"zzzz"),
+            box_size: BoxSize::U32(8),
+            payload: Vec::new(),
+        });
+        let sample = sample_for(TrackKind::Video, Some(entry), data_offset);
+        muxer
+            .append_sample(&sample)
+            .expect("保護されていない Unknown サンプルエントリーを追加できなかった");
+        let finalized = muxer.finalize().expect("finalize に失敗した");
+        let stsd = &finalized.moov_box().trak_boxes[0]
+            .mdia_box
+            .minf_box
+            .stbl_box
+            .stsd_box;
+        assert_eq!(stsd.entries.len(), 1);
+        assert_eq!(
+            stsd.entries[0].box_type(),
+            BoxType::Normal(*b"zzzz"),
+            "拒否されずに書き出された Unknown エントリーの 4CC が異なる",
+        );
+    }
+
+    /// 保護されたサンプルエントリーの拒否後も TrackEntry が追加されていないこと
+    #[test]
+    fn append_sample_protected_entry_error_leaves_tracks_unchanged() {
+        let mut muxer = Mp4FileMuxer::new().expect("muxer の作成に失敗した");
+        let data_offset = muxer.initial_boxes_bytes().len() as u64;
+        let rejected = sample_for(
+            TrackKind::Video,
+            Some(create_protected_sample_entry(TrackKind::Video, 1, 8)),
+            data_offset,
+        );
+        assert_protected_entry_rejected(&mut muxer, &rejected, "TrackEntry 不変の確認");
+        // TrackEntry が追加されていれば TimescaleMismatch になるため、
+        // 拒否時と異なる timescale の平文サンプルを同じ data_offset で受理できることを確かめる
+        let mut accepted = sample_for(
+            TrackKind::Video,
+            Some(create_avc1_sample_entry(640, 480)),
+            data_offset,
+        );
+        accepted.timescale = NonZeroU32::new(24).expect("タイムスケールは非ゼロ");
+        muxer
+            .append_sample(&accepted)
+            .expect("拒否後に異なる timescale の平文サンプルを追加できなかった");
+    }
+
+    /// `encryption_info`、保護されたサンプルエントリー、位置、確定済みの検査順序を確認する
+    #[test]
+    fn append_sample_protected_entry_check_order() {
+        let mut muxer = Mp4FileMuxer::new().expect("muxer の作成に失敗した");
+        let data_offset = muxer.initial_boxes_bytes().len() as u64;
+        let mut sample = sample_for(
+            TrackKind::Video,
+            Some(create_protected_sample_entry(TrackKind::Video, 1, 8)),
+            data_offset,
+        );
+        sample.encryption_info = Some(SampleEncryptionInfo {
+            iv: vec![0x22; 8],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        });
+        let err = muxer
+            .append_sample(&sample)
+            .expect_err("暗号化情報付きの保護サンプルを追加できてしまった");
+        match err {
+            MuxError::EncodeError(error) => {
+                assert_eq!(error.kind, ErrorKind::InvalidInput);
+                assert!(
+                    error.reason.contains("does not support encrypted samples"),
+                    "暗号化情報の検査が先に返らない (reason={})",
+                    error.reason,
+                );
+            }
+            other => panic!("EncodeError を期待したが {other:?} だった"),
+        }
+
+        // 位置が一致しなくても、保護されたサンプルエントリーのエラーが先に返る
+        let mut position_muxer = Mp4FileMuxer::new().expect("muxer の作成に失敗した");
+        let position_offset = position_muxer.initial_boxes_bytes().len() as u64;
+        let wrong_position = sample_for(
+            TrackKind::Video,
+            Some(create_protected_sample_entry(TrackKind::Video, 0, 0)),
+            position_offset + 1,
+        );
+        assert_protected_entry_rejected(
+            &mut position_muxer,
+            &wrong_position,
+            "位置不一致より前の保護エントリー検査",
+        );
+
+        // 確定済みなら保護されたサンプルエントリーの検査より前に AlreadyFinalized を返す
+        let mut finalized_muxer = Mp4FileMuxer::new().expect("muxer の作成に失敗した");
+        let finalized_offset = finalized_muxer.initial_boxes_bytes().len() as u64;
+        finalized_muxer
+            .append_sample(&sample_for(
+                TrackKind::Video,
+                Some(create_avc1_sample_entry(640, 480)),
+                finalized_offset,
+            ))
+            .expect("平文のサンプルを追加できなかった");
+        finalized_muxer.finalize().expect("finalize に失敗した");
+        let after_finalize = sample_for(
+            TrackKind::Video,
+            Some(create_protected_sample_entry(TrackKind::Video, 1, 8)),
+            finalized_offset + 100,
+        );
+        assert!(
+            matches!(
+                finalized_muxer.append_sample(&after_finalize),
+                Err(MuxError::AlreadyFinalized)
+            ),
+            "確定後の保護されたサンプルエントリーが AlreadyFinalized にならない",
+        );
+        let mut after_finalize_with_encryption = sample_for(
+            TrackKind::Video,
+            Some(create_avc1_sample_entry(640, 480)),
+            finalized_offset + 100,
+        );
+        after_finalize_with_encryption.encryption_info = Some(SampleEncryptionInfo {
+            iv: vec![0x22; 8],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        });
+        assert!(
+            matches!(
+                finalized_muxer.append_sample(&after_finalize_with_encryption),
+                Err(MuxError::AlreadyFinalized)
+            ),
+            "確定後の暗号化情報付きサンプルが AlreadyFinalized にならない",
+        );
     }
 }

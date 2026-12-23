@@ -156,6 +156,12 @@
   - `PrftBox` と `SsixBox` / `SsixSubsegment` / `SsixRange` を追加する
   - `Fmp4SegmentDemuxer` の既定動作は変えない。`senc` は `tenc` の文脈が必要なため、単体の検証 API の対象外とする
   - @voluntas
+- [FIX] `SgpdBox` が保持できる version 1 の `seig` 以外のエントリー数を 65,535 件に制限し、公開定数 `SgpdBox::MAX_UNKNOWN_ENTRIES` を追加する
+  - version 1 かつ `grouping_type` が `seig` 以外の `SgpdBox` について、固定長・可変長のどちらでも全エントリーの合計を 65,535 件までとし、上限を超える入力は decode で `ErrorKind::InvalidData`、encode で `ErrorKind::InvalidInput` を返す。従来読めていた入力も上限を超える場合は拒否する
+  - 上限は ISO/IEC 14496-12:2022 8.9.4 のフラグメント利用時の `stbl` 内の同一トラック・同一種別の定義数 (65,536 未満) を目安にした本ライブラリ独自の制限であり、規格がすべての `sgpd` に課す上限ではない。`traf` 内の `sgpd` にも適用し、`seig` の version 0 / 1 には適用しない
+  - `validate_box()` も同じ上限で超過を `ErrorKind::InvalidData` として検出する
+  - `Unknown` エントリーの本体を書き出すとき、バッファの残りを検査せずに書き込んでいたため、`encode_to_vec()` で本体がバッファの残りを超えると panic することがあったのを修正する
+  - @voluntas
 - [FIX] `HvccBox` が保持できる NAL ユニットの総数を 327,675 件に制限し、公開定数 `HvccBox::MAX_TOTAL_NALUS` を追加する
   - 1 個の `hvcC` が保持する NAL ユニットの総数を全配列の合計で 327,675 件までとし、上限を超える入力は decode で `ErrorKind::InvalidData`、encode で `ErrorKind::InvalidInput` を返す。従来は表現できた非空の入力も上限を超える場合は拒否する
   - 上限は VPS / SPS / PPS / prefix SEI / suffix SEI の 5 種類それぞれに 1 配列分を確保できる値を目安にした本ライブラリの制限であり、ISO/IEC 14496-15 の総数上限でも配列数を 5 に制限するものでもない。配列数 255、配列ごとの NALU 数 65,535、NALU 長 65,535 バイトの制限は変えない

@@ -1605,7 +1605,20 @@ pub enum SgpdEntry {
 /// `grouping_type` だけで variant を決めるため、不一致のまま書き出すとエンコードと
 /// デコードの往復契約が壊れるためである。
 ///
-/// なお、ここでの扱いは ISO/IEC 14496-12:2022 8.9.3 に基づくものであり、
+/// # エントリー数の上限
+///
+/// version 1 かつ `grouping_type` が `seig` 以外の場合、固定長・可変長のどちらでも
+/// 全エントリーの合計を [`SgpdBox::MAX_UNKNOWN_ENTRIES`] (65,535 件) までに制限する。
+/// 上限を超える入力は decode で [`crate::ErrorKind::InvalidData`]、encode で
+/// [`crate::ErrorKind::InvalidInput`] を返す。version 1 の `seig` と version 0 の `seig`
+/// には適用しない。
+///
+/// この上限は ISO/IEC 14496-12:2022 8.9.4 の、フラグメント利用時に `stbl` 内で同じ
+/// トラック・同じ種別に定義できる数 (65,536 未満) を目安にした本ライブラリ独自の制限であり、
+/// 規格がすべての `sgpd` に課す上限ではない。`traf` 内の `sgpd` にも適用するため、
+/// 従来読めていた入力も上限を超える場合は拒否する。
+///
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 8.9.3 および 8.9.4 に基づくものであり、
 /// 将来の改訂で変わる可能性がある。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SgpdBox {
@@ -1628,6 +1641,21 @@ pub struct SgpdBox {
 impl SgpdBox {
     /// ボックス種別
     pub const TYPE: BoxType = BoxType::Normal(*b"sgpd");
+
+    /// version 1 の `seig` 以外の `sgpd` 1 個が保持できるエントリー数の上限
+    ///
+    /// 固定長・可変長のどちらでも、全エントリーの合計で判定する。version 1 かつ
+    /// `grouping_type` が `seig` 以外の [`SgpdBox`] だけに適用し、`seig` の version 0 / 1
+    /// には適用しない。
+    ///
+    /// ISO/IEC 14496-12:2022 8.9.4 の、フラグメント利用時に `stbl` 内で同じトラック・同じ
+    /// 種別に定義できる数 (65,536 未満) を目安にした本ライブラリ独自の制限であり、
+    /// 規格がすべての `sgpd` に課す上限ではない。`traf` 内の `sgpd` にも適用するため、
+    /// 従来読めていた入力も上限を超える場合は拒否する。
+    ///
+    /// 上限を超える入力は decode で [`crate::ErrorKind::InvalidData`]、encode で
+    /// [`crate::ErrorKind::InvalidInput`] を返す。節番号は将来の改訂で変わる可能性がある。
+    pub const MAX_UNKNOWN_ENTRIES: usize = 65_535;
 }
 
 impl Encode for SgpdBox {
@@ -1661,6 +1689,20 @@ impl Encode for SgpdBox {
                     self.version
                 )));
             }
+        }
+
+        // version 1 の `seig` 以外のエントリー数に上限を設ける。
+        // `entry_sizes` の確保やエントリーごとの型検査・長さ計算より前に検査し、
+        // 上限を超える入力を一時領域の確保や書き込みへ進めない
+        if self.version == 1
+            && self.grouping_type != SEIG_GROUPING_TYPE
+            && self.entries.len() > Self::MAX_UNKNOWN_ENTRIES
+        {
+            return Err(Error::invalid_input(format!(
+                "SgpdBox entry count {} for version 1 with a grouping type other than 'seig' exceeds limit {}",
+                self.entries.len(),
+                Self::MAX_UNKNOWN_ENTRIES
+            )));
         }
 
         // `decode()` は `grouping_type` だけでエントリーの variant を決めるため、
@@ -1736,8 +1778,10 @@ impl Encode for SgpdBox {
                     offset += seig_entry.encode_into(&mut buf[offset..])?;
                 }
                 SgpdEntry::Unknown(bytes) => {
-                    buf[offset..offset + bytes.len()].copy_from_slice(bytes);
-                    offset += bytes.len();
+                    // `Unknown` の生バイトはバッファの残量を検査せずに直接書いていたため、
+                    // `encode_to_vec()` のバッファ拡張前に範囲外アクセスで panic していた。
+                    // `Encode` 経由で `InsufficientBuffer` を返し、拡張後に書き直せるようにする
+                    offset += bytes.as_slice().encode(&mut buf[offset..])?;
                 }
             }
         }
@@ -1774,6 +1818,19 @@ impl Decode for SgpdBox {
             let entry_count = u32::decode_at(payload, &mut offset)?;
             let entry_count = usize::try_from(entry_count)
                 .map_err(|_| Error::invalid_data("SgpdBox entry count exceeds usize::MAX"))?;
+
+            // version 1 の `seig` 以外のエントリー数に上限を設ける。
+            // 残量計算やエントリーの展開より前に検査し、宣言件数だけが大きい
+            // 切り詰められた入力でも件数超過を先に報告する
+            if version == 1
+                && grouping_type != SEIG_GROUPING_TYPE
+                && entry_count > Self::MAX_UNKNOWN_ENTRIES
+            {
+                return Err(Error::invalid_data(format!(
+                    "SgpdBox entry count {entry_count} for version 1 with a grouping type other than 'seig' exceeds limit {}",
+                    Self::MAX_UNKNOWN_ENTRIES
+                )));
+            }
 
             // 切り詰められた入力を InvalidData として返すため、エントリーを読む前に
             // 残りのペイロード長とエントリー数の整合性を検査する。

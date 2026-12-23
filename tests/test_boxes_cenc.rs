@@ -3239,3 +3239,702 @@ mod sample_group_error_tests {
         );
     }
 }
+
+// ===== `SgpdBox` の `seig` 以外のエントリー数上限のテスト =====
+
+/// `SgpdBox` が保持する version 1 の `seig` 以外のエントリー数の上限を確認する
+///
+/// 65,535 件の `SgpdEntry` を保持する `Vec` を確保するため Miri では実行しない。
+#[cfg(not(miri))]
+mod sgpd_unknown_entry_limit_tests {
+    use shiguredo_mp4::{
+        Decode, Encode, ErrorKind, Uint,
+        boxes::{SeigEntry, SgpdBox, SgpdEntry},
+    };
+
+    use super::build_box;
+
+    /// version 1、`seig` 以外の `sgpd` の生バイト列を組み立てる
+    ///
+    /// `default_length` とエントリー本体は呼び出し側で指定する。box のサイズは
+    /// 渡したペイロードの長さから正しく計算する。
+    fn build_unknown_sgpd_bytes(default_length: u32, entry_count: u32, body: &[u8]) -> Vec<u8> {
+        let mut payload = vec![0x01, 0x00, 0x00, 0x00];
+        payload.extend_from_slice(b"roll");
+        payload.extend_from_slice(&default_length.to_be_bytes());
+        payload.extend_from_slice(&entry_count.to_be_bytes());
+        payload.extend_from_slice(body);
+        build_box(*b"sgpd", &payload)
+    }
+
+    /// 空の可変長 `Unknown` エントリーを指定件数持つ `SgpdBox` を組み立てる
+    ///
+    /// version 1、`default_length == 0` では各エントリーの前に 4 バイトの
+    /// `description_length` が入る。空エントリーなので本体は 0 バイトになる。
+    fn make_empty_variable_unknown_box(count: usize) -> SgpdBox {
+        SgpdBox {
+            version: 1,
+            grouping_type: *b"roll",
+            default_length: Some(0),
+            entries: vec![SgpdEntry::Unknown(Vec::new()); count],
+        }
+    }
+
+    /// 1 バイトの固定長 `Unknown` エントリーを指定件数持つ `SgpdBox` を組み立てる
+    fn make_fixed_length_unknown_box(count: usize) -> SgpdBox {
+        SgpdBox {
+            version: 1,
+            grouping_type: *b"roll",
+            default_length: Some(1),
+            entries: vec![SgpdEntry::Unknown(vec![0xAA]); count],
+        }
+    }
+
+    /// 上限ちょうどの `SgpdBox` の要素領域と容量を記録する
+    ///
+    /// `SgpdEntry` のサイズは環境で変わるため、64-bit 環境で 48 バイトのときだけ
+    /// 65,535 × 48 = 3,145,680 バイトを固定値として確認する。容量はアロケーターや
+    /// `Vec` の成長戦略で変わるため、件数との一致は求めず記録する。
+    fn log_entry_memory(entries: &[SgpdEntry], capacity_elements: usize, label: &str) {
+        let element_size = std::mem::size_of::<SgpdEntry>();
+        let entry_bytes = std::mem::size_of_val(entries);
+        let capacity_bytes = capacity_elements * element_size;
+        eprintln!(
+            "{label}: エントリー {} 件 × 要素サイズ {element_size} バイト = {entry_bytes} バイト、容量の要素数 {capacity_elements} × 要素サイズ = {capacity_bytes} バイト",
+            entries.len()
+        );
+        if cfg!(target_pointer_width = "64") && element_size == 48 {
+            assert_eq!(
+                entry_bytes, 3_145_680,
+                "64-bit 環境で SgpdEntry が 48 バイトのとき、上限 65,535 件の要素領域は 3,145,680 バイトになるはず"
+            );
+        }
+    }
+
+    /// 空の可変長 `Unknown` エントリーは 0 件と 65,535 件で往復すること
+    #[test]
+    fn sgpd_box_empty_variable_unknown_entries_at_limit_roundtrip() {
+        assert_eq!(
+            SgpdBox::MAX_UNKNOWN_ENTRIES,
+            65_535,
+            "公開定数は 65,535 件であるはず"
+        );
+
+        // 0 件でも往復する
+        let empty = make_empty_variable_unknown_box(0);
+        let encoded = empty
+            .encode_to_vec()
+            .expect("0 件の可変長 sgpd はエンコードできるはず");
+        let (decoded, size) =
+            SgpdBox::decode(&encoded).expect("0 件の可変長 sgpd はデコードできるはず");
+        assert_eq!(
+            size,
+            encoded.len(),
+            "0 件の可変長 sgpd のデコードサイズが一致するはず"
+        );
+        assert_eq!(decoded, empty, "0 件の可変長 sgpd が往復で一致するはず");
+
+        // 上限ちょうどの空エントリーは 1 件あたり 4 バイトの description_length だけで表される
+        let at_limit = make_empty_variable_unknown_box(SgpdBox::MAX_UNKNOWN_ENTRIES);
+        let encoded = at_limit
+            .encode_to_vec()
+            .expect("上限ちょうどの空エントリーを持つ sgpd はエンコードできるはず");
+        assert_eq!(
+            encoded.len(),
+            24 + 4 * SgpdBox::MAX_UNKNOWN_ENTRIES,
+            "version 1、default_length 0 の空エントリーの sgpd は 24 + 4 × 65,535 バイトになるはず"
+        );
+        let (decoded, size) = SgpdBox::decode(&encoded)
+            .expect("上限ちょうどの空エントリーを持つ sgpd はデコードできるはず");
+        assert_eq!(
+            size,
+            encoded.len(),
+            "上限ちょうどの空エントリーを持つ sgpd のデコードサイズが一致するはず"
+        );
+        assert_eq!(
+            decoded, at_limit,
+            "上限ちょうどの空エントリーを持つ sgpd が往復で一致するはず"
+        );
+        assert_eq!(
+            decoded.entries.len(),
+            SgpdBox::MAX_UNKNOWN_ENTRIES,
+            "空エントリーが上限ちょうどの件数で保持されるはず"
+        );
+        assert!(
+            decoded
+                .entries
+                .iter()
+                .all(|entry| matches!(entry, SgpdEntry::Unknown(bytes) if bytes.is_empty())),
+            "すべてのエントリーが空の Unknown として保持されるはず"
+        );
+
+        log_entry_memory(
+            &decoded.entries,
+            decoded.entries.capacity(),
+            "空の可変長 Unknown エントリー 65,535 件",
+        );
+    }
+
+    /// 1 バイトの固定長 `Unknown` エントリーは 0 件と 65,535 件で往復すること
+    #[test]
+    fn sgpd_box_fixed_length_unknown_entries_at_limit_roundtrip() {
+        // 0 件でも往復する
+        let empty = make_fixed_length_unknown_box(0);
+        let encoded = empty
+            .encode_to_vec()
+            .expect("0 件の固定長 sgpd はエンコードできるはず");
+        let (decoded, size) =
+            SgpdBox::decode(&encoded).expect("0 件の固定長 sgpd はデコードできるはず");
+        assert_eq!(
+            size,
+            encoded.len(),
+            "0 件の固定長 sgpd のデコードサイズが一致するはず"
+        );
+        assert_eq!(decoded, empty, "0 件の固定長 sgpd が往復で一致するはず");
+
+        // 上限ちょうどの 1 バイトエントリーは 24 + 65,535 バイトになる
+        let at_limit = make_fixed_length_unknown_box(SgpdBox::MAX_UNKNOWN_ENTRIES);
+        let encoded = at_limit
+            .encode_to_vec()
+            .expect("上限ちょうどの固定長エントリーを持つ sgpd はエンコードできるはず");
+        assert_eq!(
+            encoded.len(),
+            24 + SgpdBox::MAX_UNKNOWN_ENTRIES,
+            "version 1、default_length 1 の固定長エントリーの sgpd は 24 + 65,535 バイトになるはず"
+        );
+        let (decoded, size) = SgpdBox::decode(&encoded)
+            .expect("上限ちょうどの固定長エントリーを持つ sgpd はデコードできるはず");
+        assert_eq!(
+            size,
+            encoded.len(),
+            "上限ちょうどの固定長エントリーを持つ sgpd のデコードサイズが一致するはず"
+        );
+        assert_eq!(
+            decoded, at_limit,
+            "上限ちょうどの固定長エントリーを持つ sgpd が往復で一致するはず"
+        );
+        assert_eq!(
+            decoded.entries.len(),
+            SgpdBox::MAX_UNKNOWN_ENTRIES,
+            "固定長エントリーが上限ちょうどの件数で保持されるはず"
+        );
+        assert!(
+            decoded.entries.iter().all(
+                |entry| matches!(entry, SgpdEntry::Unknown(bytes) if bytes.as_slice() == [0xAA])
+            ),
+            "すべてのエントリーが 1 バイトの Unknown として保持されるはず"
+        );
+
+        log_entry_memory(
+            &decoded.entries,
+            decoded.entries.capacity(),
+            "固定長 1 バイトの Unknown エントリー 65,535 件",
+        );
+    }
+
+    /// 65,536 件の `seig` 以外のエントリーは、本体が揃っていても decode が InvalidData、
+    /// encode が InvalidInput になること
+    #[test]
+    fn sgpd_box_over_limit_unknown_entries_are_rejected() {
+        let over_limit = SgpdBox::MAX_UNKNOWN_ENTRIES + 1;
+        let over_limit_u32 =
+            u32::try_from(over_limit).expect("テスト用のエントリー数は u32 に収まる");
+
+        // 可変長: 各エントリーの description_length 0 と本体 0 バイトを 65,536 件分並べる
+        let variable_body = vec![0u8; 4 * over_limit];
+        let variable_bytes = build_unknown_sgpd_bytes(0, over_limit_u32, &variable_body);
+        let error = SgpdBox::decode(&variable_bytes)
+            .expect_err("65,536 件の空エントリーを持つ sgpd を受理してしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "可変長の decode のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("65536"),
+            "可変長の decode のエラー理由に実際の件数が含まれるはず: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("65535"),
+            "可変長の decode のエラー理由に上限値が含まれるはず: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("version 1"),
+            "可変長の decode のエラー理由が version 1 の制限と分かるはず: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("seig"),
+            "可変長の decode のエラー理由が seig 以外の制限と分かるはず: {}",
+            error.reason
+        );
+
+        // 可変長: encode も件数超過で InvalidInput になる
+        let variable_box = make_empty_variable_unknown_box(over_limit);
+        let error = variable_box
+            .encode_to_vec()
+            .expect_err("65,536 件の空エントリーを持つ sgpd をエンコードできてしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "可変長の encode のエラー種別が InvalidInput ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("65536")
+                && error.reason.contains("65535")
+                && error.reason.contains("version 1")
+                && error.reason.contains("seig"),
+            "可変長の encode のエラー理由に件数・上限値・対象が含まれるはず: {}",
+            error.reason
+        );
+
+        // 固定長 1 バイト: 本体を 65,536 件分並べても decode は InvalidData
+        let fixed_body = vec![0xAAu8; over_limit];
+        let fixed_bytes = build_unknown_sgpd_bytes(1, over_limit_u32, &fixed_body);
+        let error = SgpdBox::decode(&fixed_bytes)
+            .expect_err("65,536 件の固定長エントリーを持つ sgpd を受理してしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "固定長の decode のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("65536") && error.reason.contains("65535"),
+            "固定長の decode のエラー理由に件数と上限値が含まれるはず: {}",
+            error.reason
+        );
+
+        // 固定長 1 バイト: encode も件数超過で InvalidInput になる
+        let fixed_box = make_fixed_length_unknown_box(over_limit);
+        let error = fixed_box
+            .encode_to_vec()
+            .expect_err("65,536 件の固定長エントリーを持つ sgpd をエンコードできてしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "固定長の encode のエラー種別が InvalidInput ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("65536") && error.reason.contains("65535"),
+            "固定長の encode のエラー理由に件数と上限値が含まれるはず: {}",
+            error.reason
+        );
+    }
+
+    /// 件数欄の直後で終わる超過入力でも、切り詰めより先に件数超過を報告すること
+    #[test]
+    fn sgpd_box_over_limit_truncated_entries_report_limit_first() {
+        let over_limit = SgpdBox::MAX_UNKNOWN_ENTRIES + 1;
+        let over_limit_u32 =
+            u32::try_from(over_limit).expect("テスト用のエントリー数は u32 に収まる");
+
+        // 可変長: 件数欄の直後で終わる。box サイズは 24 バイトで正しい
+        let no_entries = build_unknown_sgpd_bytes(0, over_limit_u32, &[]);
+        assert_eq!(
+            no_entries.len(),
+            24,
+            "件数欄の直後で終わる sgpd の box サイズは 24 バイトのはず"
+        );
+        let error =
+            SgpdBox::decode(&no_entries).expect_err("エントリーの無い超過 sgpd を受理してしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "エントリーの無い超過 sgpd のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("exceeds limit"),
+            "エントリーの無い超過 sgpd でも件数超過が報告されるはず: {}",
+            error.reason
+        );
+        assert!(
+            !error.reason.contains("truncated"),
+            "エントリーの無い超過 sgpd で切り詰めが先に報告されてしまった: {}",
+            error.reason
+        );
+
+        // 可変長: 1 件分の description_length 0 だけがある
+        let one_entry_header = build_unknown_sgpd_bytes(0, over_limit_u32, &[0, 0, 0, 0]);
+        let error = SgpdBox::decode(&one_entry_header)
+            .expect_err("1 件分しか無い超過 sgpd を受理してしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "1 件分しか無い超過 sgpd のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("exceeds limit"),
+            "1 件分しか無い超過 sgpd でも件数超過が報告されるはず: {}",
+            error.reason
+        );
+        assert!(
+            !error.reason.contains("truncated"),
+            "1 件分しか無い超過 sgpd で切り詰めが先に報告されてしまった: {}",
+            error.reason
+        );
+
+        // 固定長 1 バイト: 宣言件数分の本体がなく、1 バイトだけがある
+        let short_fixed = build_unknown_sgpd_bytes(1, over_limit_u32, &[0xAA]);
+        let error = SgpdBox::decode(&short_fixed)
+            .expect_err("1 バイトしか無い超過 sgpd を受理してしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "1 バイトしか無い超過 sgpd のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("exceeds limit"),
+            "1 バイトしか無い超過 sgpd でも件数超過が報告されるはず: {}",
+            error.reason
+        );
+        assert!(
+            !error.reason.contains("truncated"),
+            "1 バイトしか無い超過 sgpd で切り詰めが先に報告されてしまった: {}",
+            error.reason
+        );
+    }
+
+    /// encode の件数上限は version と default_length の組を検査した後に適用し、
+    /// エントリーの型検査と長さ計算より前に適用すること
+    #[test]
+    fn sgpd_box_over_limit_encode_checks_version_before_entry_checks() {
+        let over_limit = SgpdBox::MAX_UNKNOWN_ENTRIES + 1;
+
+        // version 1 で default_length が無い場合は、既存の default_length の検査が先に働く
+        let mut missing_default_length = make_empty_variable_unknown_box(over_limit);
+        missing_default_length.default_length = None;
+        let error = missing_default_length
+            .encode_to_vec()
+            .expect_err("version 1 で default_length が無い sgpd をエンコードできてしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "version と default_length の組の不一致のエラー種別が InvalidInput ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("version 1 requires default_length"),
+            "version と default_length の組の検査が件数上限より先に働くはず: {}",
+            error.reason
+        );
+
+        // grouping_type と variant が不一致でも、件数超過を先に報告する
+        let seig_entry = SeigEntry {
+            crypt_byte_block: Uint::new(0),
+            skip_byte_block: Uint::new(0),
+            is_protected: 1,
+            per_sample_iv_size: 16,
+            kid: [0x11; 16],
+            constant_iv: None,
+        };
+        let mismatched_variant = SgpdBox {
+            version: 1,
+            grouping_type: *b"roll",
+            default_length: Some(0),
+            entries: vec![SgpdEntry::Seig(seig_entry); over_limit],
+        };
+        let error = mismatched_variant
+            .encode_to_vec()
+            .expect_err("grouping_type が 'roll' なのに Seig エントリーをエンコードできてしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "エントリーの型不一致のエラー種別が InvalidInput ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("exceeds limit"),
+            "件数上限の検査がエントリーの型検査より先に働くはず: {}",
+            error.reason
+        );
+
+        // default_length とエントリー長が一致しなくても、件数超過を先に報告する
+        let mut mismatched_length = make_empty_variable_unknown_box(over_limit);
+        mismatched_length.default_length = Some(2);
+        let error = mismatched_length
+            .encode_to_vec()
+            .expect_err("default_length と一致しないエントリーをエンコードできてしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "default_length 不一致のエラー種別が InvalidInput ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("exceeds limit"),
+            "件数上限の検査がエントリー長の計算と照合より先に働くはず: {}",
+            error.reason
+        );
+
+        // 上限を超える seig は件数上限の対象外なので、seig の variant 不一致の検査が働く
+        let seig_with_unknown = SgpdBox {
+            version: 1,
+            grouping_type: *b"seig",
+            default_length: Some(0),
+            entries: vec![SgpdEntry::Unknown(Vec::new()); over_limit],
+        };
+        let error = seig_with_unknown.encode_to_vec().expect_err(
+            "grouping_type が 'seig' なのに Unknown エントリーをエンコードできてしまった",
+        );
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "seig のエントリーの型不一致のエラー種別が InvalidInput ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("requires 'seig' entries"),
+            "seig には件数上限を適用せず、エントリーの型検査が働くはず: {}",
+            error.reason
+        );
+
+        // 空のバッファでも、ヘッダーを書き込む前に InvalidInput になる
+        let error = make_empty_variable_unknown_box(over_limit)
+            .encode(&mut [])
+            .expect_err("空のバッファへの encode も件数超過で拒否されるはず");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "空のバッファへの encode のエラー種別が InvalidInput ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("exceeds limit"),
+            "空のバッファへの encode のエラー理由が件数超過と分かるはず: {}",
+            error.reason
+        );
+    }
+
+    /// 上限内の切り詰め・末尾の余分なデータ・固定長不一致は従来どおりのエラーになること
+    #[test]
+    fn sgpd_box_within_limit_errors_are_unchanged() {
+        // 可変長: 2 件と宣言して 1 件分の description_length 0 しかない
+        let mut payload = vec![0x01, 0x00, 0x00, 0x00];
+        payload.extend_from_slice(b"roll");
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&2u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        let bytes = build_box(*b"sgpd", &payload);
+        let error =
+            SgpdBox::decode(&bytes).expect_err("切り詰められた可変長の sgpd を受理してしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "切り詰められた可変長の sgpd のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("truncated"),
+            "切り詰められた可変長の sgpd のエラー理由が切り詰めと分かるはず: {}",
+            error.reason
+        );
+
+        // 固定長 1 バイト: 2 件と宣言して 1 バイトしかない
+        let mut payload = vec![0x01, 0x00, 0x00, 0x00];
+        payload.extend_from_slice(b"roll");
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&2u32.to_be_bytes());
+        payload.push(0xAA);
+        let bytes = build_box(*b"sgpd", &payload);
+        let error =
+            SgpdBox::decode(&bytes).expect_err("切り詰められた固定長の sgpd を受理してしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "切り詰められた固定長の sgpd のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("truncated"),
+            "切り詰められた固定長の sgpd のエラー理由が切り詰めと分かるはず: {}",
+            error.reason
+        );
+
+        // 末尾に余分なデータがある
+        let mut payload = vec![0x01, 0x00, 0x00, 0x00];
+        payload.extend_from_slice(b"roll");
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.push(0xFF);
+        let bytes = build_box(*b"sgpd", &payload);
+        let error =
+            SgpdBox::decode(&bytes).expect_err("末尾に余分なデータがある sgpd を受理してしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "末尾に余分なデータがある sgpd のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("trailing bytes"),
+            "末尾に余分なデータがある sgpd のエラー理由が末尾バイトと分かるはず: {}",
+            error.reason
+        );
+
+        // 固定長 2 バイトと宣言して 1 バイトのエントリーをエンコードする
+        let sgpd = SgpdBox {
+            version: 1,
+            grouping_type: *b"roll",
+            default_length: Some(2),
+            entries: vec![SgpdEntry::Unknown(vec![0xAA])],
+        };
+        let error = sgpd
+            .encode_to_vec()
+            .expect_err("default_length と一致しない長さのエントリーをエンコードできてしまった");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "固定長不一致のエラー種別が InvalidInput ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("does not match default_length"),
+            "固定長不一致のエラー理由が default_length の照合と分かるはず: {}",
+            error.reason
+        );
+    }
+
+    /// 可変長で空と非空のエントリーが混在しても順序と内容を保持すること
+    #[test]
+    fn sgpd_box_mixed_empty_and_nonempty_variable_entries_roundtrip() {
+        let sgpd = SgpdBox {
+            version: 1,
+            grouping_type: *b"roll",
+            default_length: Some(0),
+            entries: vec![
+                SgpdEntry::Unknown(Vec::new()),
+                SgpdEntry::Unknown(vec![0x01, 0x02, 0x03]),
+                SgpdEntry::Unknown(Vec::new()),
+                SgpdEntry::Unknown(vec![0xFF]),
+            ],
+        };
+        let encoded = sgpd
+            .encode_to_vec()
+            .expect("空と非空が混在する可変長の sgpd はエンコードできるはず");
+        // 24 (ヘッダー) + (4 + 0) + (4 + 3) + (4 + 0) + (4 + 1) = 44 バイト
+        assert_eq!(
+            encoded.len(),
+            44,
+            "空と非空が混在する可変長の sgpd の長さが一致しない"
+        );
+        let (decoded, size) = SgpdBox::decode(&encoded)
+            .expect("空と非空が混在する可変長の sgpd はデコードできるはず");
+        assert_eq!(
+            size,
+            encoded.len(),
+            "空と非空が混在する可変長の sgpd のデコードサイズが一致するはず"
+        );
+        assert_eq!(
+            decoded, sgpd,
+            "空と非空が混在する可変長の sgpd が往復で一致するはず"
+        );
+        assert_eq!(
+            decoded.entries,
+            vec![
+                SgpdEntry::Unknown(Vec::new()),
+                SgpdEntry::Unknown(vec![0x01, 0x02, 0x03]),
+                SgpdEntry::Unknown(Vec::new()),
+                SgpdEntry::Unknown(vec![0xFF]),
+            ],
+            "空と非空が混在するエントリーの順序と内容が保持されるはず"
+        );
+    }
+
+    /// 可変長 `Unknown` の出力が 256 バイトを超えても `encode_to_vec()` が拡張して書けること
+    #[test]
+    fn sgpd_box_variable_unknown_over_256_bytes_roundtrip() {
+        let sgpd = SgpdBox {
+            version: 1,
+            grouping_type: *b"roll",
+            default_length: Some(0),
+            entries: vec![
+                SgpdEntry::Unknown(vec![0xAA; 224]),
+                SgpdEntry::Unknown(vec![0xBB]),
+            ],
+        };
+        let encoded = sgpd
+            .encode_to_vec()
+            .expect("256 バイトを超える可変長の Unknown エントリーを書き出せるはず");
+        let mut short = [0u8; 256];
+        let error = sgpd
+            .encode(&mut short)
+            .expect_err("出力より短いバッファへの encode は失敗するはず");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InsufficientBuffer,
+            "短いバッファへの encode のエラー種別が InsufficientBuffer ではない: {}",
+            error.reason
+        );
+        // 24 (ヘッダー) + (4 + 224) + (4 + 1) = 257 バイト
+        assert_eq!(
+            encoded.len(),
+            257,
+            "可変長の Unknown エントリーを持つ sgpd の長さが一致しない"
+        );
+        let (decoded, size) = SgpdBox::decode(&encoded)
+            .expect("256 バイトを超える可変長の Unknown エントリーを読み戻せるはず");
+        assert_eq!(size, encoded.len());
+        assert_eq!(
+            decoded, sgpd,
+            "可変長の Unknown エントリーが往復で一致するはず"
+        );
+    }
+
+    /// `seig` の version 0 / 1 にはエントリー数の上限を適用しないこと
+    #[test]
+    fn sgpd_box_seig_entries_are_not_limited() {
+        let count = SgpdBox::MAX_UNKNOWN_ENTRIES + 1;
+        let seig_entry = SeigEntry {
+            crypt_byte_block: Uint::new(0),
+            skip_byte_block: Uint::new(0),
+            is_protected: 1,
+            per_sample_iv_size: 16,
+            kid: [0x11; 16],
+            constant_iv: None,
+        };
+        for (version, default_length) in [(0u8, None), (1u8, Some(20u32)), (1u8, Some(0u32))] {
+            let sgpd = SgpdBox {
+                version,
+                grouping_type: *b"seig",
+                default_length,
+                entries: vec![SgpdEntry::Seig(seig_entry.clone()); count],
+            };
+            let encoded = sgpd
+                .encode_to_vec()
+                .expect("seig のエントリー数には encode で上限が適用されないはず");
+            let (decoded, size) = SgpdBox::decode(&encoded)
+                .expect("seig のエントリー数には decode で上限が適用されないはず");
+            assert_eq!(
+                size,
+                encoded.len(),
+                "version {version} の seig のデコードサイズが一致するはず"
+            );
+            assert_eq!(
+                decoded, sgpd,
+                "version {version} の seig が往復で一致するはず"
+            );
+            assert_eq!(
+                decoded.entries.len(),
+                count,
+                "version {version} の seig の 65,536 件のエントリーがすべて保持されるはず"
+            );
+            assert!(
+                decoded
+                    .entries
+                    .iter()
+                    .all(|entry| matches!(entry, SgpdEntry::Seig(_))),
+                "version {version} の seig のすべてのエントリーが Seig として保持されるはず"
+            );
+        }
+    }
+}

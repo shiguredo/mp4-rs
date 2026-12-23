@@ -1,7 +1,7 @@
 # `SgpdBox` が空または短い `Unknown` エントリーを件数の上限なく展開する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/fix-sgpd-empty-entry-allocation
 - Polished: 2026-12-22
 
@@ -29,3 +29,12 @@ ISO/IEC 14496-12:2022 8.9.3.2〜8.9.3.3 では `entry_count` は 32 ビットで
 - 上限時の要素分は上記環境で `65,535 × 48` = 3,145,680 バイト。`entries.capacity()` と要素サイズの積も別途記録する。容量と件数の一致や、上限内の 1 件当たりのサイズ削減は要求しない。
 - 可変長で空と非空が混在する場合の順序・内容を保持する。上限内の切り詰め、末尾の余分なデータ、固定長不一致のエラーと、`seig` の既知バイト列・`pbt/tests/prop_boxes_cenc.rs` の往復試験を維持する。`seig` には上記件数制限を適用しないことを確認し、上記の doc・利用者向けスキル・変更履歴を更新する。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
+
+## 解決方法
+
+- `src/boxes_cenc.rs` に公開定数 `SgpdBox::MAX_UNKNOWN_ENTRIES = 65_535` を追加した。version 1 かつ `grouping_type` が `seig` 以外の `SgpdBox` について、固定長・可変長のどちらでも全エントリーの合計を上限とする。`seig` の version 0 / 1 には適用しない。doc に、ISO/IEC 14496-12:2022 8.9.4 のフラグメント利用時の `stbl` 内の同一トラック・同一種別の定義数 (65,536 未満) を目安にした本ライブラリ独自の制限であり、規格がすべての `sgpd` に課す上限ではないこと、`traf` 内にも適用し従来読めていた入力も拒否することを記載した。
+- `SgpdBox::decode` は `entry_count` を読んだ直後、残量計算とエントリー展開より前に上記条件で上限を検査し、超過時は実際の件数と上限値を含む `ErrorKind::InvalidData` を返すようにした。件数欄の直後で終わる切り詰め入力でも件数超過を先に報告する。上限内の長さ・末尾・固定長不一致の検査と `Vec::new()` からの追加は維持している。
+- `SgpdBox::encode` は version と `default_length` の組を検査した直後、`entry_sizes` の確保とエントリー型検査・長さ計算より前に同じ上限を検査し、超過時は `ErrorKind::InvalidInput` を返す。既存の version 不整合、variant 不一致、`default_length` 不一致、`seig` のエラーは維持している。
+- `SgpdEntry::Unknown` の書き出しでバッファ残量を検査せず `copy_from_slice` していた既存の不具合を修正し、`bytes.as_slice().encode(&mut buf[offset..])?` で `InsufficientBuffer` を返して `encode_to_vec()` が拡張できるようにした。`Unknown` の本体がバッファの残りを超えると panic することがあったため、これを修正した旨も `CHANGES.md` に記載した。
+- `tests/test_boxes_cenc.rs` で、空の可変長 (`default_length = 0`) と固定長 1 バイトの `Unknown` が 0 件・65,535 件で往復すること、65,536 件は本体が揃っていても decode が `InvalidData` / encode が `InvalidInput` になること、件数欄直後・1 件分・固定長 1 バイトのみの切り詰めで件数超過が先に報告されること、encode が version / `default_length` 組検査の後に件数上限を検査することを確認した。上限時の要素領域は 65,535 × 48 = 3,145,680 バイト、容量は 65,536 要素 × 48 = 3,145,728 バイトを記録した。可変長で空と非空を混在させた順序・内容、256 バイトを超える可変長の往復と `InsufficientBuffer`、`seig` の version 0 / 1 (固定長・可変長) に 65,536 件の上限が適用されないこと、上限内の切り詰め・末尾余分データ・固定長不一致の既存エラーを確認した。
+- `tests/test_boxes.rs` で `boxes::validate_box()` も version 1 の `seig` 以外の超過 `sgpd` を `InvalidData` として検出し、上限内は受理することを確認した。`skills/shiguredo-mp4/SKILL.md` と `CHANGES.md` の `## develop` にある `[FIX]` に、制限の対象・上限値・公開定数・`validate_box()`・`Unknown` 書き出しの修正を記載した。

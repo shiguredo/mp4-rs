@@ -3,31 +3,30 @@
 - Created: 2026-12-21
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-webcodecs-fmp4-muxer-sample-entry-json
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-22
 
 ## 目的
 
-同じサンプルエントリーをサンプルごとに JSON へ繰り返し含めず、8 MiB の JSON 上限で正当なセグメント生成が失敗しないようにする。
+同じサンプルエントリーをサンプルごとに JSON へ繰り返し含めず、重複分だけが原因でセグメント生成が失敗しないようにする。Wasm の JSON 入力上限は 8 MiB のままとする。
 
 ## 現状
 
 `js/src/webcodecs.js` の `WebCodecsFmp4Muxer.#addSample` は、すべてのサンプルに `sample_entry: sample.sampleEntry` を設定する。`#createMediaSegment` は `JSON.stringify(this.#samples)` で全サンプルを 1 つの JSON にし、wasm の `json_limit::check` が 8 MiB を上限としている。
 
-AV1 の設定を 1,000,004 バイトにすると、各 `sample_entry` の JSON が 2,000,345 バイトになり、1 バイトのチャンクを 5 個追加しただけで `samplesJson` が 10,002,396 バイトになった。`createMediaSegment()` は例外を返し、`#samples` と `#chunks` が残るため再試行しても同じエラーになる。
+JSON 長の再現には、映像のみ、`av01.0.01M.08`、640 × 360、明示した `description` が `[129, 0, 12, 0]` に 0 を 1,000,000 バイト続けた入力を使う。これはシリアライズの試験用で、再生可能な AV1 データを想定しない。`type: "delta"`、`duration: 1`、`timestamp` が 0 から 1 ずつ増える 1 バイトのチャンクを 5 個追加すると、各 `sample_entry` の JSON は 2,000,345 バイト、`samplesJson` は 10,002,396 バイトになる。`createMediaSegment()` は例外を投げ、`#samples` と `#chunks` が残るため再試行しても同じエラーになる。
 
 コアの `Fmp4SegmentMuxer` は、`sample_entry` が省略されたサンプルについて、そのトラックで直前のサンプルエントリーを使う。JS 側はこの仕組みを使わず、同じサンプルエントリーを毎回送っている。open / pending の issue に重複はない。
 
 ## 設計方針
 
 - 各トラックで最後に送った `sample_entry` を JS 側で保持し、そのトラックの最初のサンプルにだけ `sample_entry` を含める。`WebCodecsFmp4Muxer` の公開 API にはサンプルエントリーを差し替える経路がないため、変化検知は追加しない。
-- トラックごとに、`sample_entry` を送信済みかという状態と、現在の保留バッチで `sample_entry` を含めたかという状態を別々に保持する。サンプル追加時は、送信済みでなく、かつ現在の保留バッチでまだ含めていない場合にだけ `sample_entry` を含める。セグメント生成が成功したら送信済みにし、保留バッチの包含状態を戻す。失敗時はどちらの状態も更新せず、保留中のサンプルと `sample_entry` を保持したままにして、再試行で `MissingSampleEntry` にならないようにする。セグメントを跨いでも、直前のセグメントで確定したサンプルエントリーを正しく引き継ぐ。
-- 回帰テストとして、1 MB の AV1 設定と複数サンプルを追加し、8 MiB 未満の JSON でセグメントを生成できることを確認する。2 つ目のセグメントでは同じ `sample_entry` が再送されないことを確認する。
+- トラックごとに、送信済みかどうかと、保留バッチに含めたかどうかを別々に管理する。両方とも偽なら追加に成功したサンプルに `sample_entry` を含め、それ以外はキーを省略する。`createMediaSegment()` / `createMediaSegmentWithSidx()` が成功したときだけ、今回 `sample_entry` を含めたトラックを送信済みにし、保留状態を解除する。失敗時はどちらの状態も更新せず、保留中のサンプルとチャンクを残す。
+- コアは同じ値を再送しても既存のエントリーを使うため、出力 MP4 からは再送の有無を判別できない。保留バッチの組み立て、JSON 化と成功時の状態更新を公開 API に含めない内部モジュールに切り出し、本番で使う処理を直接テストする。`js/scripts/build.mjs` でそのモジュールも `dist` に配置する。ブラウザーテストは実際の WebCodecs と Wasm を使う。
 
 ## 完了条件
 
 - `WebCodecsFmp4Muxer` が、同一トラックで変化しない `sample_entry` をサンプルごとに JSON へ含めない。
-- 同じ保留バッチに複数サンプルを追加しても、`sample_entry` は各トラックで 1 回だけ含まれる。
-- 大きな AV1 設定を持つ複数サンプルで、8 MiB の JSON 上限に達せずに `createMediaSegment()` が成功する。
-- 2 つ目以降のセグメントでは、同じ `sample_entry` が再送されない。
-- `createMediaSegment()` が失敗した場合はサンプルエントリーの送信済み状態が更新されず、保留中のサンプルに `sample_entry` が残ったまま再試行できる。
-- `pnpm test` と TypeScript の型検査が成功する。
+- 内部テストで、映像のみの初回、映像と音声が混在する次回、その次の両トラックのバッチを順に成功させる。実際に渡す JSON で、各トラックの初登場時の先頭 1 件にだけ `sample_entry` キーがあり、以降はないことを確認する。追加を拒否したチャンクでは状態を進めない。
+- 上記の 5 件の `samplesJson` は現行の他のフィールドを変えなければ 2,000,952 バイトになり、`createMediaSegment()` が成功する。
+- 生成失敗時は送信済みとせず、同じ JSON で再試行できる。例えば、映像 2 件の `duration` を各 2,147,483,648、表示時刻オフセットをなしとし、合計が `u32::MAX` を超えるため `createMediaSegmentWithSidx()` が失敗した後、追加し直さずに `createMediaSegment()` が成功することを確認する。
+- `js/` で `pnpm build` 後に `pnpm test` と `pnpm typecheck` が成功する。

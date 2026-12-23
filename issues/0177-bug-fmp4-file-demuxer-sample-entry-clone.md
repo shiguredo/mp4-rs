@@ -1,7 +1,7 @@
 # `Fmp4FileDemuxer` のサンプルごとの `SampleEntry` clone によるメモリ増幅
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/fix-fmp4-file-demuxer-sample-entry-clone
 - Polished: 2026-12-22
 
@@ -29,3 +29,10 @@ issue 0140 では `Fmp4SegmentDemuxer` が 1 回で返す総サンプル数を�
 - 複数トラックの並べ替え、セグメントをまたぐ変更、値が等しい別インデックスへの切り替えで、`next_sample` の取り出し順と `sample_entry` の有無が既存の契約どおりになる。
 - 上記の入力で、サンプル数 × サンプルエントリー長に比例する複製が発生しないことをテストで確認できる。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
+
+## 解決方法
+
+- `src/demux_fmp4_segment.rs` の内部 `PendingSample` に、`checked_sample_entry_index` で検証済みの `sample_entry_index` を持たせ、公開 API を変えずにファイル側へ渡す `handle_media_segment_with_file_offset_pending` と `sample_entry` を `pub(crate)` で追加した。公開の `handle_media_segment` / `handle_media_segment_with_file_offset` は、処理本体を分離した `handle_media_segment_pending` の結果から従来どおり `Sample` を返す。エラー時の状態の書き戻しと `styp` の扱いは変えていない。
+- `src/demux_fmp4_file.rs` の `PendingSample` をサンプルエントリーの添字だけを持つ形にし、`build_pending_samples` から `SampleEntry` の clone をなくした。`TrackRuntime` はトラックごとに最後に返したサンプルエントリーの添字を保持し、`build_sample` が同じ添字なら比較を省略し、値が等しい別添字なら通知せず、値が変わったときだけ内部の `sample_entries` への参照を返す。初期化時にファイル側と内部の demuxer の対応トラック順を確認する。
+- `tests/test_demux_fmp4_file.rs` に、値が等しい別インデックスの切り替えを通知しない `same_sample_entry_at_different_indices_is_not_emitted_again`、映像と音声の複数トラックで並べ替えとトラックごとの通知を確認する `multiple_tracks_keep_sample_entry_state_and_retrieval_order`、ペイロード長が 2,000 バイトと 4,000 バイトの未知サンプルエントリーでメディアセグメント処理と全サンプル取り出しの割り当て量を差分計測する `pending_samples_do_not_duplicate_large_sample_entry` を追加した。既存の PBT と workspace のテスト、clippy、rustdoc が成功することを確認した。
+- 公開ドキュメント、Wasm の JSON API のドキュメント、利用者向けスキルを、取り出し順とサンプルエントリーの通知、取り出し前の `handle_input` の契約に合わせて更新し、`CHANGES.md` の `## develop` に `[FIX]` を追加した。

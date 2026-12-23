@@ -4,7 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-webcodecs-fmp4-muxer-buffer-limit
 - Polished: 2026-12-22
-- Deps-Open: 0181
+- Deps-Closed: 0181
 
 ## 目的
 
@@ -12,9 +12,9 @@
 
 ## 現状
 
-`js/src/webcodecs.js` の `#chunks` と `#samples` には、累積バイト数とサンプル数の上限がない。`#chunks` は `createMediaSegment` が成功するまで全チャンクを保持する。
+`js/src/webcodecs-pending.js` の `WebCodecsPendingBatch` が持つ `#chunks` と `#samples` には、累積バイト数とサンプル数の上限がない。`#chunks` は `createMediaSegment()` / `createMediaSegmentWithSidx()` が成功するまで全チャンクを保持する。
 
-生成時は `concatChunks` が累積 N バイトの新しい `Uint8Array` を作り、Wasm の `createMediaSegment` / `createMediaSegmentWithSidx` へ渡す。wasm-bindgen が入力を Wasm メモリへコピーし、`wasm/src/fmp4_segment_mux.rs` の `arrange_payload` が全ペイロードを `arranged_payload` にコピーし、`concat` がメタデータの `Vec` にペイロードをコピーして追記する。返却時に生成 JS が出力を `slice()` でコピーする。
+生成時は `WebCodecsPendingBatch.buildSegmentInputs()` が累積 N バイトの新しい `Uint8Array` を作り、`WebCodecsFmp4Muxer` から Wasm の `createMediaSegment` / `createMediaSegmentWithSidx` へ渡す。wasm-bindgen が入力を Wasm メモリへコピーし、`wasm/src/fmp4_segment_mux.rs` の `arrange_payload` が全ペイロードを `arranged_payload` にコピーし、`concat` がメタデータの `Vec` にペイロードをコピーして追記する。返却時に生成 JS が出力を `slice()` でコピーする。
 
 `concat` 時点に着目すると、JS の保留分と連結分が 2N、Wasm の入力・並べ替え分・出力が 3N で、ペイロードの論理長の合計は 5N になる。N が 64 MiB なら 320 MiB、256 MiB なら 1.25 GiB に相当する。これは最大使用量でも RSS でもない。メタデータ、`Vec` の余剰容量や再確保、返却時のコピー、GC の影響を含まず、Wasm の線形メモリは解放後も縮小しない。
 
@@ -23,8 +23,8 @@
 ## 設計方針
 
 - 映像と音声の合計を 32,768 件、ペイロードを 32 MiB までとする案を採る。1 件あたり 256 バイトで 8 MiB の JSON、生成時のペイロード 3 本で 96 MiB を目安にしたライブラリ独自の予算で、ISO/IEC 14496-12:2022 の 8.1.1 の `mdat` や 8.16.3.2 の `sidx.referenced_size` の制約ではない。0185 / 0195 で対応する上限がこれより小さくなる場合は JS 側もその値以下に合わせる。
-- `#addChunk` で解放済み・トラック未設定を検査後、`resolveSampleEntry` より前に、件数が上限に達しているか `chunk.byteLength` が残量を超える場合は `Error` を投げる。AV1 の初回キーチャンクを含め、この拒否ではコピーしない。件数だけでは JSON 長を保証できないため、0181 の保留処理で各サンプルの JSON の UTF-8 長を加算し、括弧と区切りを含め 8 MiB を超える追加も確定前に拒否する。こちらは設定の解決後に判定する。
-- `#chunks` と `concatChunks` の代わりに、必要時のみ容量を倍増する単一の `Uint8Array` に追加する。初回は必要長、以降は必要長と倍増値の大きい方をバイト上限で打ち切る。通常は `copyTo` で追加先に直接書き、設定取得でコピー済みの AV1 はそのデータを使う。生成時は使用範囲の `subarray` を渡す。拡張時のコピーと wasm-bindgen の入出力コピーは残る。
+- `#addChunk` で解放済み・トラック未設定を検査後、`resolveSampleEntry` より前に、件数が上限に達しているか `chunk.byteLength` が残量を超える場合は `Error` を投げる。AV1 の初回キーチャンクを含め、この拒否ではコピーしない。件数だけでは JSON 長を保証できないため、`WebCodecsPendingBatch` の保留処理で各サンプルの JSON の UTF-8 長を加算し、括弧と区切りを含め 8 MiB を超える追加も確定前に拒否する。こちらは設定の解決後に判定する。
+- `WebCodecsPendingBatch` の `#chunks` と `buildSegmentInputs()` の連結処理の代わりに、必要時のみ容量を倍増する単一の `Uint8Array` に追加する。初回は必要長、以降は必要長と倍増値の大きい方をバイト上限で打ち切る。通常は `copyTo` で追加先に直接書き、設定取得でコピー済みの AV1 はそのデータを使う。生成時は使用範囲の `subarray` を渡す。拡張時のコピーと wasm-bindgen の入出力コピーは残る。
 - Wasm の公開シグネチャは変えない。`arrange_payload` は入力長の過不足とオーバーフローをコア呼び出し前に検査し、トラック初出順・同一トラック内の追加順で `Sample` と入力の範囲を返す。`data_offset` は並べ替え後の累積長とする。両生成経路でコアが返すメタデータの `Vec` に N バイト分を予約し、入力の各範囲から直接追記する。中間の `arranged_payload` を作らない。
 
 ## 完了条件

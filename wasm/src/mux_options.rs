@@ -149,6 +149,13 @@ fn parse_edit_list(value: nojson::RawJsonValue<'_, '_>) -> Result<EditList, JsEr
         .to_member("entries")
         .and_then(|member| member.required())
         .map_err(js_error)?;
+    // 上限を超える入力は、要素を 1 件も ElstEntry に変換する前に拒否する
+    crate::json_limit::check_array_count(
+        entries_value,
+        crate::json_limit::MAX_ARRAY_ELEMENTS,
+        "entries",
+    )
+    .map_err(js_error)?;
     let mut entries = Vec::new();
     for entry in entries_value.to_array().map_err(js_error)? {
         let segment_duration: u64 = entry

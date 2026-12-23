@@ -172,6 +172,13 @@
   - サンプル数超過では JSON 整形を始めず、出力長超過では計数の途中で中断し、いずれも出力用の `String` を確保せず 2 回目の整形に進まない
   - 失敗時は内部状態を変更せず、`styp()`、次のセグメントの `timestamp`、`sample_entry` を失敗がなかった場合と同じに保つ。`fileOffset` とコアの解析エラーは出力上限より先に処理し、muxer の入力 JSON が 8 MiB ちょうどでも demux 出力が項目の違いで 8 MiB を超えて拒否され得る
   - @voluntas
+- [FIX] wasm の JSON 入力で配列の要素数に上限を設け、上限を超える入力は要素を Rust の型付きの配列へ展開する前に例外にする
+  - `createMediaSegment()` / `createMediaSegmentWithSidx()` に渡す JSON 配列 (`samplesJson`) を全トラック合計 32,768 件まで、`subsamples`、`unknownBoxes`、`psshBoxes`、各 `kids`、`styp.compatibleBrands`、`metadataBlocks`、各トラックの `edit_list.entries` を 65,535 件までとする
+  - `samples` の上限は 8 MiB を 1 件 256 バイトで割った実装上の予算、その他は `senc` version 0 の `subsample_count` など 16 ビットの件数欄に合わせた実装上の上限であり、`pssh` version 1 の `KID_count` と `elst` の `entry_count` は 32 ビット、`compatible_brands` はボックス末尾まで続くため規格上の上限ではない
+  - `avc1` の `sps` 31 件、`pps` / `spsExt` 各 255 件の検査を配列を `Vec` に展開する前に移す。`hevc` の `naluArrays` 255 件、各 `units` 65,535 件、`tx3g` の `ftab` 65,535 件は従来どおり構築前に検査する
+  - 同名の配列は合算せず、バイト列の各数値には新しい件数制限を設けない。省略・`null`・空配列の扱いは変えない
+  - 8 MiB 以内の JSON でも、従来受理していた配列が上限を超える場合は例外になる
+  - @voluntas
 - [FIX] `Mp4FileMuxer` が `moov` の予約領域を初期化と確定時に何度も確保、コピーしていたのを削減する
   - コアの `Mp4FileMuxer` は初期出力の `free` ボックスをヘッダーとゼロ埋めだけで一度に構築し、予約領域のペイロード用の一時 `Vec` を作らない。確定時の `FinalizedBoxes::offset_and_bytes_pairs()` の先頭出力は `ftyp`、先頭に置ける場合の `moov`、残余の `free` ヘッダーまでとなり、予約領域の残りは初期出力の内容 (通常はゼロ埋め) をそのまま使う
   - wasm の `nextOutput()` の先頭出力も同じく短くなることがある。`initialBoxes()` は確定後も同じ初期出力を返し、`reservedMoovBoxSize` の 512 MiB 上限を維持する

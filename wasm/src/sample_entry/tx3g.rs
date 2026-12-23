@@ -401,16 +401,37 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn test_json_to_tx3g_rejects_too_many_ftab_entries() {
-        let entries = (0..65536)
-            .map(|_| r#"{"font_id":1,"font_name":[65]}"#)
-            .collect::<Vec<_>>()
-            .join(",");
-        let json_str = format!(
-            r#"{{"kind":"tx3g","display_flags":0,"horizontal_justification":0,"vertical_justification":0,"background_color_rgba":[0,0,0,255],"default_text_box":[0,0,240,320],"default_style":{{"start_char":0,"end_char":0,"font_id":1,"face_style_flags":0,"font_size":12,"text_color_rgba":[255,255,255,255]}},"ftab":[{entries}]}}"#
-        );
+        let prefix = r#"{"kind":"tx3g","display_flags":0,"horizontal_justification":0,"vertical_justification":0,"background_color_rgba":[0,0,0,255],"default_text_box":[0,0,240,320],"default_style":{"start_char":0,"end_char":0,"font_id":1,"face_style_flags":0,"font_size":12,"text_color_rgba":[255,255,255,255]}"#;
+
+        // 上限ちょうどは受理する
+        let entries = vec![r#"{"font_id":1,"font_name":[65]}"#; usize::from(u16::MAX)].join(",");
+        let json_str = format!(r#"{prefix},"ftab":[{entries}]}}"#);
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let entry = parse_json(json.value()).expect("上限ちょうどは受理されること");
+        assert_eq!(entry.ftab_box.entries.len(), usize::from(u16::MAX));
+
+        // 上限を 1 件超える配列の先頭に型が不正な要素を置き、件数エラーが優先されることを確認する
+        let mut entries = vec![r#"{"font_id":1,"font_name":[65]}"#; usize::from(u16::MAX) + 1];
+        entries[0] = r#"{"font_id":"x","font_name":[65]}"#;
+        let entries = entries.join(",");
+        let json_str = format!(r#"{prefix},"ftab":[{entries}]}}"#);
         let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
         let error = parse_json(json.value()).expect_err("上限超過は拒否されること");
-        assert!(error.to_string().contains("at most 65535"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("ftab must contain at most 65535 entries"),
+            "件数超過のエラーが要素のエラーより優先されること: {error}"
+        );
+
+        // 上限内の先頭要素の型エラーは従来どおり要素のエラーになる
+        let json_str = format!(r#"{prefix},"ftab":[{{"font_id":"x","font_name":[65]}}]}}"#);
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let error = parse_json(json.value()).expect_err("要素の型エラーは拒否されること");
+        assert!(
+            !error.to_string().contains("at most 65535"),
+            "件数のエラーではなく要素のエラーになること: {error}"
+        );
     }
 
     /// font_name の長さ上限を parse 時に検査すること

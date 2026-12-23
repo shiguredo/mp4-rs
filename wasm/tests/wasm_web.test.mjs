@@ -11,6 +11,8 @@ import test from 'node:test';
 
 import { Mp4FileDemuxer, Mp4FileMuxer, initSync, version } from '../pkg/web/mp4_wasm.js';
 import { demuxAll, sampleJson } from './wasm_test_fixtures.mjs';
+// JSON の配列要素数の上限前後でメモリ増分を記録するテストを同じテストファイルとして読み込む
+import './wasm_web_json_limit_tests.mjs';
 
 const wasmBytes = readFileSync(new URL('../pkg/web/mp4_wasm_bg.wasm', import.meta.url));
 const wasm = initSync({ module: new WebAssembly.Module(wasmBytes) });

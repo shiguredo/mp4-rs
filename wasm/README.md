@@ -429,6 +429,21 @@ JSON のネストは 128 段、文字列長は 8 MiB を上限とします。上
 
 `naluArrays` の `units` 合計の上限は、VPS / SPS / PPS / prefix SEI / suffix SEI の 5 種類それぞれに 1 配列分を確保できる値 (5 × 65535) を目安にした本ライブラリの制限であり、規格上の総数上限でも配列数を 5 に制限するものでもありません。配列の種類の重複や要素の長さによらず、全配列の合計で判定します。
 
+JSON の配列には次の個数上限もあります。いずれも上限を超えると例外になり、要素を Rust の型付きの配列へ展開する前に検査します。
+
+| フィールド | 上限 |
+|---|---|
+| `createMediaSegment()` / `createMediaSegmentWithSidx()` に渡す JSON 配列 (`samplesJson`) | 32768 個 (全トラック合計) |
+| `subsamples` | 65535 個 |
+| `unknownBoxes` | 65535 個 |
+| `psshBoxes` | 65535 個 |
+| `kids` | 65535 個 |
+| `styp` の `compatibleBrands` | 65535 個 |
+| `metadataBlocks` | 65535 個 |
+| `edit_list` の `entries` | 65535 個 |
+
+`samples` の上限は 8 MiB の予算を 1 件 256 バイト目安で割った実装上の上限です。その他の 65,535 件は `senc` version 0 の `subsample_count` など 16 ビットの件数欄に合わせた実装上の上限です。`pssh` version 1 の `KID_count` と `elst` の `entry_count` は 32 ビット、`compatible_brands` はボックス末尾まで続くため (ISO/IEC 23001-7:2023 7.2.2 と 8.1.2、ISO/IEC 14496-12:2022 8.6.6.2、4.3.2、8.16.2.2)、規格上の件数上限ではありません。同名の配列は合算せず、配列ごとに判定します。8 MiB 以内の JSON でも、従来受理していた配列が上限を超える場合は例外になります。
+
 ### サンプルエントリーの共通フィールド
 
 映像系のサンプルエントリーは次のキーを共通して持ちます。demux の出力をそのまま mux に渡せるよう、値は往復します。

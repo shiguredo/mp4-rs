@@ -1,7 +1,7 @@
 # wasm の JSON 入力で配列要素数の上限を設定する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/fix-wasm-json-array-element-limit
 - Polished: 2026-12-22
 
@@ -35,3 +35,12 @@ issue 0123 は数値配列の要素数を文字列長の上限で間接的に制
 - `wasm/README.md` の上限表と `CHANGES.md` の `## develop` の wasm API の項目に、対象と上限、8 MiB 以内でも従来受理した入力が例外になり得ることを記載する。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
 - `wasm/scripts/build-wasm.sh all` と `node --test wasm/tests/wasm_api.test.mjs wasm/tests/wasm_web.test.mjs` が成功する。
+
+## 解決方法
+
+- `wasm/src/json_limit.rs` に上限値 (`MAX_ARRAY_ELEMENTS = 65_535`、`MAX_SAMPLE_COUNT = 32_768`、`MAX_AVC_SPS_COUNT = 31`、`MAX_AVC_PPS_COUNT = 255`、`MAX_AVC_SPS_EXT_COUNT = 255`) と `check_array_count(value, limit, name)` を追加した。`RawJson::parse` の後、対象配列を `to_array()?.take(limit.saturating_add(1)).count()` で直下の件数だけ検査し、超過時は対象と上限を含む `nojson::JsonParseError` (`{name} must contain at most {limit} entries`) を返す。上限内の場合だけ再走査して要素を変換し、省略・`null`・空配列の扱い、同名配列の非合算、バイト列の数値制限は変えていない。
+- 件数検査を `wasm/src/sample_entry.rs` の `unknownBoxes`、`wasm/src/cenc.rs` の `subsamples` / `compatibleBrands` / `psshBoxes` / 各 `kids`、`wasm/src/sample_entry/flac.rs` の `metadataBlocks`、`wasm/src/mux_options.rs` の `edit_list.entries` に 65,535 件で追加し、`wasm/src/fmp4_segment_mux.rs` の `createMediaSegment` / `createMediaSegmentWithSidx` に渡す JSON 配列に全トラック合計 32,768 件で追加した。`avc1` の `sps` 31 件、`pps` / `spsExt` 各 255 件は `try_into()` の前に検査するように移動した。`hevc` の `naluArrays` 255 件・各 `units` 65,535 件と `tx3g` の `ftab` 65,535 件の既存検査は維持している。`MAX_SAMPLE_COUNT` は `wasm/src/track.rs` と共有し、出力側の上限と一致させた。
+- `wasm/src` の各パーサーに単体テストを追加し、各対象配列で上限ちょうどを受理し、1 件超過を要素変換前に拒否すること、先頭要素の型エラーより件数エラーが優先されること、上限内では要素のエラーになること、省略・`null`・空配列と `saiz` のサイズや `subsample` の値範囲などの後段制約を維持することを確認した。65,536 要素の JSON を構築するテストは Miri では実行しない理由をコメントに残している。`edit_list.entries` は JS の `withOptions` から検査した。
+- `wasm/tests/wasm_json_limit_tests.mjs` を `wasm/tests/wasm_api.test.mjs` から読み込み、`unknownBoxes` が 65,535 件なら受理されて `finalize()` まで成功し、65,536 件と 200,000 件なら例外になること、拒否後も `version()` と同じ muxer での正常な `appendSample()` と `finalize()` が成功することを確認した。`createMediaSegment` / `createMediaSegmentWithSidx` の両方で 32,768 件受理・32,769 件拒否と拒否後の正常入力を確認し、`sidx` 付き出力が `sidx` なしと同じ `moof` / `mdat` を持つことも確認した。`withOptions` では `edit_list.entries` が 65,535 件で受理、65,536 件で拒否、先頭要素の型エラーより件数エラーが優先されることを確認した。既存の demux 出力上限テストは、入力 `samples` の上限追加で 32,769 件のセグメントを生成できなくなったため、件数だけの有効な `trun` を持つセグメントを組み立てる `buildCountOnlyVideoSegment` を追加して検証を維持した。
+- `wasm/tests/wasm_web_json_limit_tests.mjs` を `wasm/tests/wasm_web.test.mjs` から読み込み、条件ごとに異なるクエリで web 版を動的 import し、`initSync` で初期化した新しいインスタンスで、`unknownBoxes` と `ignoredBoxes` の 65,535 / 65,536 / 200,000 件について `appendSample` 前後の `memory.buffer.byteLength` の差を記録した。差は 65,535 / 65,536 件で 18,874,368 バイト、200,000 件で 39,190,528 バイトで、メモリ増分の減少や固定値は合否条件にしていない。
+- `wasm/README.md` の上限表、`CHANGES.md` の `## develop` の wasm API の項目、`skills/shiguredo-mp4/SKILL.md` に、対象配列と上限、8 MiB 以内でも上限超過の入力は例外になることを記載した。

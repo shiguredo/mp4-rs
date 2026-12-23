@@ -266,6 +266,12 @@ pub(crate) fn parse_unknown_boxes(
         return Ok(Vec::new());
     }
 
+    // 上限を超える入力は、要素を 1 件も UnknownBox に変換する前に拒否する
+    crate::json_limit::check_array_count(
+        member,
+        crate::json_limit::MAX_ARRAY_ELEMENTS,
+        "unknownBoxes",
+    )?;
     let mut unknown_boxes = Vec::new();
     for entry in member.to_array()? {
         let type_value = entry.to_member("type")?.required()?;
@@ -623,6 +629,61 @@ mod tests {
             parse_unknown_boxes(json.value(), &[])
                 .expect("空")
                 .is_empty()
+        );
+    }
+
+    /// `unknownBoxes` の省略・`null`・空配列は従来どおり空として扱うこと
+    #[test]
+    fn test_parse_unknown_boxes_keeps_omitted_null_and_empty() {
+        for json_str in [
+            r#"{}"#,
+            r#"{"unknownBoxes":null}"#,
+            r#"{"unknownBoxes":[]}"#,
+        ] {
+            let json = nojson::RawJson::parse(json_str).expect("有効な JSON");
+            let boxes = parse_unknown_boxes(json.value(), &[]).expect("空として扱えること");
+            assert!(
+                boxes.is_empty(),
+                "{json_str} は空の unknownBoxes として扱われること"
+            );
+        }
+    }
+
+    /// `unknownBoxes` の件数上限ちょうどは受理し、1 件超過は変換前に拒否すること
+    ///
+    /// 65,536 要素の JSON を構築するため Miri では実行しない。
+    #[test]
+    #[cfg(not(miri))]
+    fn test_parse_unknown_boxes_enforces_element_count() {
+        let entry = r#"{"type":"test","data":[]}"#;
+        let entries = vec![entry; crate::json_limit::MAX_ARRAY_ELEMENTS].join(",");
+        let json_str = format!(r#"{{"unknownBoxes":[{entries}]}}"#);
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let boxes = parse_unknown_boxes(json.value(), &[]).expect("上限ちょうどは受理されること");
+        assert_eq!(boxes.len(), crate::json_limit::MAX_ARRAY_ELEMENTS);
+
+        // 上限を 1 件超える配列の先頭に型が不正な要素を置く。
+        // 件数検査が要素の変換より先に働くことを確認する
+        let invalid_first = r#"{"type":1,"data":[]}"#;
+        let entries = vec![invalid_first; crate::json_limit::MAX_ARRAY_ELEMENTS + 1].join(",");
+        let json_str = format!(r#"{{"unknownBoxes":[{entries}]}}"#);
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let error = parse_unknown_boxes(json.value(), &[]).expect_err("上限超過は拒否されること");
+        assert!(
+            error
+                .to_string()
+                .contains("unknownBoxes must contain at most 65535 entries"),
+            "件数超過のエラーが要素のエラーより優先されること: {error}"
+        );
+
+        // 上限内の先頭要素の型エラーは従来どおり要素のエラーになる
+        let json = nojson::RawJson::parse(r#"{"unknownBoxes":[{"type":1,"data":[]}]}"#)
+            .expect("有効な JSON");
+        let error =
+            parse_unknown_boxes(json.value(), &[]).expect_err("要素の型エラーは拒否されること");
+        assert!(
+            !error.to_string().contains("at most 65535"),
+            "件数のエラーではなく要素のエラーになること: {error}"
         );
     }
 }

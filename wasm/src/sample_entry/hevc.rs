@@ -455,6 +455,19 @@ mod tests {
         );
     }
 
+    /// 1 配列の `units` が空配列でも従来どおり受理すること
+    #[test]
+    fn test_json_to_hevc_accepts_empty_units() {
+        let json_str = build_test_json(
+            "hev1",
+            r#"[{"naluType": 32, "arrayCompleteness": 0, "units": []}]"#,
+            None,
+        );
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let (_, hvcc_box) = parse_json(json.value(), "hev1").expect("空の units は受理されること");
+        assert!(hvcc_box.nalu_arrays[0].nalus.is_empty());
+    }
+
     #[test]
     fn test_hvc1_defaults_array_completeness_to_one() {
         // hvc1 は VPS / SPS / PPS を hvcC に完全な形で持つため、
@@ -617,7 +630,21 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn test_json_to_hevc_rejects_too_many_units() {
-        let units = (0..65536).map(|_| "[0]").collect::<Vec<_>>().join(",");
+        // 上限ちょうどは受理する
+        let units = vec!["[0]"; usize::from(u16::MAX)].join(",");
+        let json_str = build_test_json(
+            "hev1",
+            &format!(r#"[{{"naluType":32,"arrayCompleteness":0,"units":[{units}]}}]"#),
+            None,
+        );
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let (_, hvcc_box) = parse_json(json.value(), "hev1").expect("上限ちょうどは受理されること");
+        assert_eq!(hvcc_box.nalu_arrays[0].nalus.len(), usize::from(u16::MAX));
+
+        // 上限を 1 件超える配列の先頭に型が不正な要素を置き、件数エラーが優先されることを確認する
+        let mut entries = vec!["[0]"; usize::from(u16::MAX) + 1];
+        entries[0] = r#""x""#;
+        let units = entries.join(",");
         let json_str = build_test_json(
             "hev1",
             &format!(r#"[{{"naluType":32,"arrayCompleteness":0,"units":[{units}]}}]"#),
@@ -625,6 +652,52 @@ mod tests {
         );
         let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
         let error = parse_json(json.value(), "hev1").expect_err("上限超過は拒否されること");
-        assert!(error.to_string().contains("at most 65535"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("units must contain at most 65535 NALUs"),
+            "件数超過のエラーが要素のエラーより優先されること: {error}"
+        );
+
+        // 上限内の先頭要素の型エラーは従来どおり要素のエラーになる
+        let json_str = build_test_json(
+            "hev1",
+            r#"[{"naluType":32,"arrayCompleteness":0,"units":["x"]}]"#,
+            None,
+        );
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let error = parse_json(json.value(), "hev1").expect_err("要素の型エラーは拒否されること");
+        assert!(
+            !error.to_string().contains("at most 65535"),
+            "件数のエラーではなく要素のエラーになること: {error}"
+        );
+    }
+
+    /// `naluArrays` の件数超過は、先頭要素の型エラーより先に拒否すること
+    #[test]
+    fn test_json_to_hevc_checks_nalu_array_count_before_conversion() {
+        // 上限ちょうどの配列の先頭だけ naluType の型を不正にすると、要素のエラーになる
+        let mut arrays = vec![r#"{"naluType":32,"arrayCompleteness":0,"units":[[1]]}"#; 255];
+        arrays[0] = r#"{"naluType":"x","arrayCompleteness":0,"units":[[1]]}"#;
+        let json_str = build_test_json("hev1", &format!("[{}]", arrays.join(",")), None);
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let error = parse_json(json.value(), "hev1").expect_err("要素の型エラーは拒否されること");
+        assert!(
+            !error.to_string().contains("at most 255"),
+            "上限内では件数のエラーにならないこと: {error}"
+        );
+
+        // 上限を 1 件超える配列の先頭だけ型を不正にすると、件数のエラーになる
+        let mut arrays = vec![r#"{"naluType":32,"arrayCompleteness":0,"units":[[1]]}"#; 256];
+        arrays[0] = r#"{"naluType":"x","arrayCompleteness":0,"units":[[1]]}"#;
+        let json_str = build_test_json("hev1", &format!("[{}]", arrays.join(",")), None);
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let error = parse_json(json.value(), "hev1").expect_err("上限超過は拒否されること");
+        assert!(
+            error
+                .to_string()
+                .contains("naluArrays must contain at most 255 arrays"),
+            "件数超過のエラーが要素のエラーより優先されること: {error}"
+        );
     }
 }

@@ -40,29 +40,27 @@ pub(crate) fn parse_json(
     value: nojson::RawJsonValue<'_, '_>,
 ) -> Result<Avc1Box, nojson::JsonParseError> {
     let visual = super::parse_visual_sample_entry_fields(value)?;
-    let sps_list: Vec<Vec<u8>> = value.to_member("sps")?.required()?.try_into()?;
-    let pps_list: Vec<Vec<u8>> = value.to_member("pps")?.required()?.try_into()?;
+    // avcC の個数は SPS が 5 ビット、PPS が 8 ビットで表現される。
+    // 要素を Vec に変換する前に件数を検査する
+    let sps_value = value.to_member("sps")?.required()?;
+    crate::json_limit::check_array_count(sps_value, crate::json_limit::MAX_AVC_SPS_COUNT, "sps")?;
+    let sps_list: Vec<Vec<u8>> = sps_value.try_into()?;
+    let pps_value = value.to_member("pps")?.required()?;
+    crate::json_limit::check_array_count(pps_value, crate::json_limit::MAX_AVC_PPS_COUNT, "pps")?;
+    let pps_list: Vec<Vec<u8>> = pps_value.try_into()?;
     // `sps_ext_list` は省略可能
     let sps_ext_list: Vec<Vec<u8>> = match value.to_member("spsExt")?.optional() {
         None => Vec::new(),
         Some(member) if member.kind() == nojson::JsonValueKind::Null => Vec::new(),
-        Some(member) => member.try_into()?,
+        Some(member) => {
+            crate::json_limit::check_array_count(
+                member,
+                crate::json_limit::MAX_AVC_SPS_EXT_COUNT,
+                "spsExt",
+            )?;
+            member.try_into()?
+        }
     };
-    // avcC の個数は SPS が 5 ビット、PPS が 8 ビットで表現される
-    if sps_list.len() > 31 {
-        return Err(super::invalid_member(
-            value,
-            "sps",
-            "sps must contain at most 31 entries",
-        ));
-    }
-    if pps_list.len() > 255 {
-        return Err(super::invalid_member(
-            value,
-            "pps",
-            "pps must contain at most 255 entries",
-        ));
-    }
     // avcC の NALU 長は 16 ビットであり、それ以上の要素はエンコードできない
     for nalu in &sps_list {
         if nalu.len() > usize::from(u16::MAX) {
@@ -133,14 +131,7 @@ pub(crate) fn parse_json(
             "bitDepthChromaMinus8 is required for this profile",
         ));
     }
-    // spsExt も SPS と同じ個数・長さの制約を受ける
-    if sps_ext_list.len() > 255 {
-        return Err(super::invalid_member(
-            value,
-            "spsExt",
-            "spsExt must contain at most 255 entries",
-        ));
-    }
+    // spsExt も SPS と同じ長さの制約を受ける
     for nalu in &sps_ext_list {
         if nalu.len() > usize::from(u16::MAX) {
             return Err(super::invalid_member(
@@ -475,17 +466,23 @@ mod tests {
         let sps = (0..32).map(|_| "[1]").collect::<Vec<_>>().join(",");
         let json_str = format!(r#"{prefix},"sps":[{sps}],"pps":[[2]]}}"#);
         let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let error = parse_json(json.value()).expect_err("SPS 32 個は拒否されること");
         assert!(
-            parse_json(json.value()).is_err(),
-            "SPS 32 個は拒否されること"
+            error
+                .to_string()
+                .contains("sps must contain at most 31 entries"),
+            "{error}"
         );
 
         let pps = (0..256).map(|_| "[2]").collect::<Vec<_>>().join(",");
         let json_str = format!(r#"{prefix},"sps":[[1]],"pps":[{pps}]}}"#);
         let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let error = parse_json(json.value()).expect_err("PPS 256 個は拒否されること");
         assert!(
-            parse_json(json.value()).is_err(),
-            "PPS 256 個は拒否されること"
+            error
+                .to_string()
+                .contains("pps must contain at most 255 entries"),
+            "{error}"
         );
 
         // 上限ちょうどは受理する
@@ -504,5 +501,93 @@ mod tests {
             parse_json(json.value()).is_ok(),
             "PPS 255 個は受理されること"
         );
+
+        // spsExt は高プロファイルでのみ指定でき、上限は 255 個
+        let high_prefix = r#"{"kind":"avc1","width":640,"height":480,"avcProfileIndication":100,"profileCompatibility":0,"avcLevelIndication":40,"lengthSizeMinusOne":3,"chromaFormat":1,"bitDepthLumaMinus8":0,"bitDepthChromaMinus8":0"#;
+        let sps_ext = (0..256).map(|_| "[3]").collect::<Vec<_>>().join(",");
+        let json_str = format!(r#"{high_prefix},"sps":[[1]],"pps":[[2]],"spsExt":[{sps_ext}]}}"#);
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let error = parse_json(json.value()).expect_err("spsExt 256 個は拒否されること");
+        assert!(
+            error
+                .to_string()
+                .contains("spsExt must contain at most 255 entries"),
+            "{error}"
+        );
+
+        let sps_ext = (0..255).map(|_| "[3]").collect::<Vec<_>>().join(",");
+        let json_str = format!(r#"{high_prefix},"sps":[[1]],"pps":[[2]],"spsExt":[{sps_ext}]}}"#);
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        assert!(
+            parse_json(json.value()).is_ok(),
+            "spsExt 255 個は受理されること"
+        );
+    }
+
+    /// SPS / PPS / spsExt の件数超過は、先頭要素の型エラーより先に拒否すること
+    #[test]
+    fn test_json_to_avc1_checks_parameter_set_count_before_conversion() {
+        let baseline = r#"{"kind":"avc1","width":640,"height":480,"avcProfileIndication":100,"profileCompatibility":0,"avcLevelIndication":40,"lengthSizeMinusOne":3,"chromaFormat":1,"bitDepthLumaMinus8":0,"bitDepthChromaMinus8":0"#;
+        let cases = [("sps", 31, 32), ("pps", 255, 256), ("spsExt", 255, 256)];
+        for (name, limit, over) in cases {
+            let build_json = |count: usize| {
+                let entries = (0..count)
+                    .map(|index| if index == 0 { r#""x""# } else { "[1]" })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                match name {
+                    "sps" => {
+                        format!(r#"{baseline},"sps":[{entries}],"pps":[[2]],"spsExt":[[3]]}}"#)
+                    }
+                    "pps" => {
+                        format!(r#"{baseline},"sps":[[1]],"pps":[{entries}],"spsExt":[[3]]}}"#)
+                    }
+                    "spsExt" => {
+                        format!(r#"{baseline},"sps":[[1]],"pps":[[2]],"spsExt":[{entries}]}}"#)
+                    }
+                    _ => unreachable!("対象の配列名"),
+                }
+            };
+
+            // 上限ちょうどの配列の先頭だけ型を不正にすると、要素のエラーになる
+            let json_str = build_json(limit);
+            let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+            let error = parse_json(json.value()).expect_err("要素の型エラーは拒否されること");
+            assert!(
+                !error.to_string().contains("at most"),
+                "{name} の上限内では件数のエラーにならないこと: {error}"
+            );
+
+            // 上限を 1 件超える配列の先頭だけ型を不正にすると、件数のエラーになる
+            let json_str = build_json(over);
+            let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+            let error = parse_json(json.value()).expect_err("件数超過は拒否されること");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{name} must contain at most {limit} entries")),
+                "{name} の件数エラーが要素のエラーより優先されること: {error}"
+            );
+        }
+    }
+
+    /// SPS / PPS / spsExt が空配列でも従来どおり受理すること
+    #[test]
+    fn test_json_to_avc1_accepts_empty_parameter_set_arrays() {
+        let json_str = r#"{"kind":"avc1","width":640,"height":480,"avcProfileIndication":66,"profileCompatibility":0,"avcLevelIndication":40,"lengthSizeMinusOne":3,"sps":[],"pps":[]}"#;
+        let json = nojson::RawJson::parse(json_str).expect("有効な JSON");
+        let parsed = parse_json(json.value()).expect("空配列は受理されること");
+        assert!(parsed.avcc_box.sps_list.is_empty());
+        assert!(parsed.avcc_box.pps_list.is_empty());
+
+        let json_str = r#"{"kind":"avc1","width":640,"height":480,"avcProfileIndication":100,"profileCompatibility":0,"avcLevelIndication":40,"lengthSizeMinusOne":3,"chromaFormat":1,"bitDepthLumaMinus8":0,"bitDepthChromaMinus8":0,"sps":[[1]],"pps":[[2]],"spsExt":[]}"#;
+        let json = nojson::RawJson::parse(json_str).expect("有効な JSON");
+        let parsed = parse_json(json.value()).expect("空の spsExt は受理されること");
+        assert!(parsed.avcc_box.sps_ext_list.is_empty());
+
+        let json_str = r#"{"kind":"avc1","width":640,"height":480,"avcProfileIndication":100,"profileCompatibility":0,"avcLevelIndication":40,"lengthSizeMinusOne":3,"chromaFormat":1,"bitDepthLumaMinus8":0,"bitDepthChromaMinus8":0,"sps":[[1]],"pps":[[2]],"spsExt":null}"#;
+        let json = nojson::RawJson::parse(json_str).expect("有効な JSON");
+        let parsed = parse_json(json.value()).expect("null の spsExt は受理されること");
+        assert!(parsed.avcc_box.sps_ext_list.is_empty());
     }
 }

@@ -89,6 +89,12 @@ pub(crate) fn parse_json(
         None => Vec::new(),
         Some(member) if member.kind() == nojson::JsonValueKind::Null => Vec::new(),
         Some(member) => {
+            // 上限を超える入力は、要素を 1 件も FlacMetadataBlock に変換する前に拒否する
+            crate::json_limit::check_array_count(
+                member,
+                crate::json_limit::MAX_ARRAY_ELEMENTS,
+                "metadataBlocks",
+            )?;
             let mut blocks = Vec::new();
             for block in member.to_array()? {
                 let block_type_value = block.to_member("type")?.required()?;
@@ -300,5 +306,84 @@ mod tests {
             let json = nojson::RawJson::parse(json_str).expect("有効な JSON");
             assert!(parse_json(json.value()).is_err(), "{json_str}");
         }
+    }
+
+    /// `metadataBlocks` の省略・`null` は `streaminfoData` に戻り、空配列は従来どおり拒否すること
+    #[test]
+    fn test_flac_json_keeps_omitted_null_and_empty_metadata_blocks() {
+        // 省略と null は streaminfoData から STREAMINFO 1 個の列を組み立てる
+        for json_str in [
+            r#"{"kind":"flac","channelCount":2,"sampleRate":44100,"sampleSize":16,"streaminfoData":[1,2,3]}"#,
+            r#"{"kind":"flac","channelCount":2,"sampleRate":44100,"sampleSize":16,"streaminfoData":[1,2,3],"metadataBlocks":null}"#,
+        ] {
+            let json = nojson::RawJson::parse(json_str).expect("有効な JSON");
+            let entry = parse_json(json.value()).expect("streaminfoData に戻れること");
+            assert_eq!(entry.dfla_box.metadata_blocks.len(), 1);
+            assert_eq!(entry.dfla_box.metadata_blocks[0].block_data, vec![1, 2, 3]);
+        }
+
+        // 空配列は先頭ブロックが STREAMINFO でないため従来どおり拒否する
+        let json = nojson::RawJson::parse(
+            r#"{"kind":"flac","channelCount":2,"sampleRate":44100,"sampleSize":16,"streaminfoData":[1,2,3],"metadataBlocks":[]}"#,
+        )
+        .expect("有効な JSON");
+        assert!(
+            parse_json(json.value()).is_err(),
+            "空の metadataBlocks は拒否されること"
+        );
+    }
+
+    /// `metadataBlocks` の件数上限ちょうどは受理し、1 件超過は変換前に拒否すること
+    ///
+    /// 65,536 要素の JSON を構築するため Miri では実行しない。
+    #[test]
+    #[cfg(not(miri))]
+    fn test_flac_json_enforces_metadata_blocks_count() {
+        let first = r#"{"type":0,"last":false,"data":[]}"#;
+        let middle = r#"{"type":1,"last":false,"data":[]}"#;
+        let last = r#"{"type":1,"last":true,"data":[]}"#;
+        let mut entries = Vec::with_capacity(crate::json_limit::MAX_ARRAY_ELEMENTS);
+        entries.push(first);
+        entries.extend(std::iter::repeat_n(
+            middle,
+            crate::json_limit::MAX_ARRAY_ELEMENTS - 2,
+        ));
+        entries.push(last);
+        let json_str = format!(
+            r#"{{"kind":"flac","channelCount":2,"sampleRate":44100,"sampleSize":16,"metadataBlocks":[{}]}}"#,
+            entries.join(",")
+        );
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let entry = parse_json(json.value()).expect("上限ちょうどは受理されること");
+        assert_eq!(
+            entry.dfla_box.metadata_blocks.len(),
+            crate::json_limit::MAX_ARRAY_ELEMENTS
+        );
+
+        // 上限を 1 件超える配列の先頭に型が不正な要素を置き、件数エラーが優先されることを確認する
+        let invalid_first = r#"{"type":"x","last":false,"data":[]}"#;
+        let entries = vec![invalid_first; crate::json_limit::MAX_ARRAY_ELEMENTS + 1].join(",");
+        let json_str = format!(
+            r#"{{"kind":"flac","channelCount":2,"sampleRate":44100,"sampleSize":16,"metadataBlocks":[{entries}]}}"#
+        );
+        let json = nojson::RawJson::parse(&json_str).expect("有効な JSON");
+        let error = parse_json(json.value()).expect_err("上限超過は拒否されること");
+        assert!(
+            error
+                .to_string()
+                .contains("metadataBlocks must contain at most 65535 entries"),
+            "件数超過のエラーが要素のエラーより優先されること: {error}"
+        );
+
+        // 上限内の先頭要素の型エラーは従来どおり要素のエラーになる
+        let json = nojson::RawJson::parse(
+            r#"{"kind":"flac","channelCount":2,"sampleRate":44100,"sampleSize":16,"metadataBlocks":[{"type":"x","last":false,"data":[]}]}"#,
+        )
+        .expect("有効な JSON");
+        let error = parse_json(json.value()).expect_err("要素の型エラーは拒否されること");
+        assert!(
+            !error.to_string().contains("at most 65535"),
+            "件数のエラーではなく要素のエラーになること: {error}"
+        );
     }
 }

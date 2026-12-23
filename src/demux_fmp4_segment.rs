@@ -1867,14 +1867,14 @@ fn resolve_traf_encryption(
             &senc_bytes,
             track_encryption.tenc_box.default_per_sample_iv_size,
         )?;
-        let senc_sample_count = senc_box.samples.len();
+        let senc_sample_count = senc_box.sample_count();
         if senc_sample_count != sample_count {
             return Err(DemuxError::DecodeError(Error::invalid_data(format!(
                 "senc sample count {} does not match the number of samples in traf ({sample_count})",
                 senc_sample_count
             ))));
         }
-        let mut encryption_infos = match senc_box.samples {
+        let mut encryption_infos = match &senc_box.samples {
             // サンプルごとの SAI がない場合は、すべてのサンプルが空の IV と
             // サブサンプルを持つ暗号化情報として扱う。件数分の
             // `SampleEncryptionInfo` を確保しない
@@ -1885,12 +1885,13 @@ fn resolve_traf_encryption(
                 constant_iv: None,
             }),
             SencSamples::PerSample(samples) => {
-                // `senc` は KID を持たないため、解決済みの実効 KID を後から付ける
+                // `senc` は KID を持たないため、解決済みの実効 KID を後から付ける。
+                // `SencSampleList` から借用した IV とサブサンプルを所有データへ変換する
                 let samples: Vec<SampleEncryptionInfo> = samples
-                    .into_iter()
-                    .map(|sample| SampleEncryptionInfo {
-                        iv: sample.iv,
-                        subsamples: sample.subsamples,
+                    .iter()
+                    .map(|(iv, subsamples)| SampleEncryptionInfo {
+                        iv: iv.to_vec(),
+                        subsamples: subsamples.to_vec(),
                         kid: None,
                         constant_iv: None,
                     })

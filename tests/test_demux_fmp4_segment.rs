@@ -2306,6 +2306,110 @@ fn demuxes_encryption_info_from_senc() {
     }
 }
 
+/// `senc` の V = 16、サブサンプル数 `[1, 0]` のサンプルから、`saiz` の SAI 長 `[24, 18]`、
+/// IV、範囲、`seig` の実効 KID が復元されること
+#[test]
+fn demuxes_senc_subsamples_and_effective_kid() {
+    let encryption_infos = two_subsample_encryption_infos();
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry_with_tenc(*b"cenc", 1, 16, None),
+        encryption_infos,
+    );
+
+    // mux が書き出した `senc` と `saiz` の内容を確認する
+    let (moof_box, _) =
+        MoofBox::decode(&media_segment).expect("mux が書き出した moof のデコードに失敗した");
+    let traf_box = &moof_box.traf_boxes[0];
+    let senc_bytes = traf_box
+        .unknown_boxes
+        .iter()
+        .find(|unknown_box| unknown_box.box_type.as_bytes() == b"senc")
+        .expect("mux が senc を書き出していない")
+        .encode_to_vec()
+        .expect("senc のエンコードに失敗した");
+    let (senc_box, senc_size) =
+        SencBox::decode_with_iv_size(&senc_bytes, 16).expect("senc のデコードに失敗した");
+    assert_eq!(senc_size, senc_bytes.len());
+    assert!(
+        senc_box.subsample_encryption,
+        "空でないサブサンプル表を持つサンプルがあるのに senc のサブサンプル暗号化フラグが立っていない"
+    );
+    assert_eq!(senc_box.sample_count(), 2, "senc のサンプル数が一致しない");
+    let SencSamples::PerSample(samples) = &senc_box.samples else {
+        panic!("V = 16 の senc が PerSample になっていない");
+    };
+    let rows: Vec<(&[u8], &[Subsample])> = samples.iter().collect();
+    assert_eq!(rows.len(), 2, "senc の行数が一致しない");
+    assert_eq!(rows[0].0, &[0x11; 16], "1 番目のサンプルの IV が一致しない");
+    assert_eq!(
+        rows[0].1,
+        &[Subsample {
+            bytes_of_clear_data: 5,
+            bytes_of_protected_data: 10,
+        }],
+        "1 番目のサンプルの範囲が一致しない"
+    );
+    assert_eq!(rows[1].0, &[0x22; 16], "2 番目のサンプルの IV が一致しない");
+    assert!(
+        rows[1].1.is_empty(),
+        "2 番目のサンプルの範囲が空になっていない"
+    );
+    let saiz_bytes = traf_box
+        .unknown_boxes
+        .iter()
+        .find(|unknown_box| unknown_box.box_type.as_bytes() == b"saiz")
+        .expect("mux が saiz を書き出していない")
+        .encode_to_vec()
+        .expect("saiz のエンコードに失敗した");
+    let (saiz_box, _) = SaizBox::decode(&saiz_bytes).expect("saiz のデコードに失敗した");
+    assert_eq!(
+        saiz_box.sample_count, 2,
+        "saiz の sample_count が一致しない"
+    );
+    assert_eq!(
+        saiz_box.sample_info_sizes,
+        vec![24, 18],
+        "saiz の SAI 長が [24, 18] になっていない"
+    );
+
+    // `seig` の KID 切り替えを追加し、IV、範囲、実効 KID が同時に復元されることを確認する
+    let sgpd = build_seig_sgpd(&[build_seig_entry(1, 16, ROTATED_KID_A, None)], Some(20));
+    let sbgp = build_seig_sbgp(&[(1, 0x1_0001), (1, 0)]);
+    let rewritten = add_traf_sample_group_boxes(&media_segment, vec![sgpd, sbgp]);
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let decoded_samples = demuxer
+        .handle_media_segment(&rewritten)
+        .expect("senc と seig を持つセグメントの処理に失敗した");
+    assert_eq!(decoded_samples.len(), 2, "2 サンプルが返る");
+    assert_eq!(
+        decoded_samples[0].encryption_info,
+        Some(SampleEncryptionInfo {
+            iv: vec![0x11; 16],
+            subsamples: vec![Subsample {
+                bytes_of_clear_data: 5,
+                bytes_of_protected_data: 10,
+            }],
+            kid: Some(ROTATED_KID_A),
+            constant_iv: None,
+        }),
+        "1 番目のサンプルの IV、範囲、実効 KID が一致しない"
+    );
+    assert_eq!(
+        decoded_samples[1].encryption_info,
+        Some(SampleEncryptionInfo {
+            iv: vec![0x22; 16],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        }),
+        "2 番目のサンプルの IV、範囲、実効 KID が一致しない"
+    );
+}
+
 /// `senc` が無く `saiz` / `saio` だけの入力でも暗号化情報を復元できること
 ///
 /// SAI を `mdat` の payload の後ろに移し、`saio` の offset をそこへ向けたセグメントを使う。

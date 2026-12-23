@@ -69,9 +69,9 @@ use shiguredo_mp4::{
         ElstEntry, EncaBox, EncvBox, FlacBox, FrmaBox, FtabBox, FtypBox, HdlrBox, MediaHeader,
         MfraBox, MoofBox, MoovBox, NmhdBox, OpusBox, PsshBox, SaioBox, SaizBox,
         SampleEncryptionInfo, SampleEntry, SbgpBox, SbgpEntry, SchiBox, SchmBox, SeigEntry,
-        SencBox, SencSample, SencSamples, SgpdBox, SgpdEntry, SidxBox, SinfBox, SthdBox, StppBox,
-        StyleRecord, StypBox, Subsample, TencBox, Tx3gBox, UnknownBox, VisualSampleEntryFields,
-        VttCBox, WvttBox,
+        SencBox, SencSample, SencSampleList, SencSamples, SgpdBox, SgpdEntry, SidxBox, SinfBox,
+        SthdBox, StppBox, StyleRecord, StypBox, Subsample, TencBox, Tx3gBox, UnknownBox,
+        VisualSampleEntryFields, VttCBox, WvttBox,
     },
     demux::Fmp4SegmentDemuxer,
     mux::{
@@ -2103,19 +2103,25 @@ fn muxer_writes_senc_saiz_saio_for_encrypted_track() {
     assert_eq!(senc_size, senc_bytes.len());
     assert_eq!(
         senc_box.samples,
-        SencSamples::PerSample(vec![
-            SencSample {
-                iv: iv16(0x11),
-                subsamples: vec![Subsample {
-                    bytes_of_clear_data: 5,
-                    bytes_of_protected_data: 10,
-                }],
-            },
-            SencSample {
-                iv: iv16(0x22),
-                subsamples: Vec::new(),
-            },
-        ]),
+        SencSamples::PerSample(
+            SencSampleList::try_from_samples(
+                16,
+                [
+                    SencSample {
+                        iv: iv16(0x11),
+                        subsamples: vec![Subsample {
+                            bytes_of_clear_data: 5,
+                            bytes_of_protected_data: 10,
+                        }],
+                    },
+                    SencSample {
+                        iv: iv16(0x22),
+                        subsamples: Vec::new(),
+                    },
+                ],
+            )
+            .expect("テスト用のサンプルは IV サイズ 16 の制約を満たす"),
+        ),
         "senc に書き出された暗号化情報が入力と一致しない"
     );
     assert!(
@@ -2411,16 +2417,22 @@ fn muxer_writes_per_sample_senc_for_constant_iv_track_with_subsamples() {
     );
     assert_eq!(
         senc_box.samples,
-        SencSamples::PerSample(vec![
-            SencSample {
-                iv: Vec::new(),
-                subsamples: first_subsamples.clone(),
-            },
-            SencSample {
-                iv: Vec::new(),
-                subsamples: Vec::new(),
-            },
-        ]),
+        SencSamples::PerSample(
+            SencSampleList::try_from_samples(
+                0,
+                [
+                    SencSample {
+                        iv: Vec::new(),
+                        subsamples: first_subsamples.clone(),
+                    },
+                    SencSample {
+                        iv: Vec::new(),
+                        subsamples: Vec::new(),
+                    },
+                ],
+            )
+            .expect("テスト用のサンプルは IV サイズ 0 の制約を満たす"),
+        ),
         "サブサンプル表を持つ constant IV トラックの senc が PerSample になっていない"
     );
 
@@ -2465,6 +2477,60 @@ fn muxer_writes_per_sample_senc_for_constant_iv_track_with_subsamples() {
             .is_empty(),
         "mux → demux の往復で空のサブサンプル表が空のままになっていない"
     );
+}
+
+/// SAI 長が `u8::MAX` 以下のサンプルは受理され、`u8::MAX` を超えるサンプルは
+/// `MuxError::EncodeError` になること
+#[test]
+fn muxer_rejects_sai_size_over_u8_max() {
+    let make_sample = |subsample_count: usize| {
+        let sample_entry = create_encv_sample_entry(320, 240);
+        encrypted_video_sample(
+            sample_entry,
+            Some(SampleEncryptionInfo {
+                iv: vec![0x11; 16],
+                subsamples: vec![
+                    Subsample {
+                        bytes_of_clear_data: 1,
+                        bytes_of_protected_data: 1,
+                    };
+                    subsample_count
+                ],
+                kid: None,
+                constant_iv: None,
+            }),
+            0,
+            16,
+        )
+    };
+
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    muxer
+        .create_media_segment_metadata(&[make_sample(39)])
+        .expect("SAI 長 252 バイトのサンプルは受理されるはず");
+
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let err = muxer
+        .create_media_segment_metadata(&[make_sample(40)])
+        .expect_err("SAI 長 258 バイトのサンプルを受理してしまった");
+    match err {
+        MuxError::EncodeError(error) => {
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidInput,
+                "SAI 長超過のエラー種別が InvalidInput ではない: {}",
+                error.reason
+            );
+            assert!(
+                error
+                    .reason
+                    .contains("sample auxiliary information size exceeds u8::MAX"),
+                "SAI 長超過のエラー理由が異なる: {}",
+                error.reason
+            );
+        }
+        other => panic!("SAI 長超過のエラーが EncodeError ではない: {other:?}"),
+    }
 }
 
 /// `tenc.default_is_protected = 1` のトラックで `encryption_info` が `None` のサンプルが

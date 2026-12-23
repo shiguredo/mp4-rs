@@ -666,6 +666,9 @@ pub struct SampleEncryptionInfo {
 ///
 /// `senc` は KID を持たないため、実効 KID は [`SampleEncryptionInfo::kid`] として
 /// 別に扱う。
+///
+/// 複数サンプルの保持には [`SencSampleList`] を使う。この型は 1 サンプル分の
+/// 所有データを扱う入出力用として残す。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SencSample {
     /// 初期化ベクトル
@@ -679,22 +682,6 @@ pub struct SencSample {
     pub subsamples: Vec<Subsample>,
 }
 
-impl SencSample {
-    /// このサンプルの SAI 長を返す
-    ///
-    /// `subsample_encryption` は `senc` の flags の `0x000002` が立っているかどうかである。
-    /// 立っている場合、サブサンプルを持たないサンプルにも `subsample_count` の 2 バイトが入る。
-    /// 長さが `usize` で表現できない場合は [`None`] を返す
-    pub(crate) fn aux_info_size(&self, subsample_encryption: bool) -> Option<usize> {
-        let mut size = self.iv.len();
-        if subsample_encryption {
-            size = size.checked_add(2)?;
-            size = size.checked_add(6usize.checked_mul(self.subsamples.len())?)?;
-        }
-        Some(size)
-    }
-}
-
 impl From<&SampleEncryptionInfo> for SencSample {
     fn from(info: &SampleEncryptionInfo) -> Self {
         Self {
@@ -704,12 +691,166 @@ impl From<&SampleEncryptionInfo> for SencSample {
     }
 }
 
+/// [`SencBox`] のサンプルごとの SAI を列ごとに保持する
+///
+/// `senc` (ISO/IEC 23001-7:2023 7.2.1) のサンプルごとの SAI を、サンプルごとに
+/// [`SencSample`] を実体化せず、次の列に連結して保持する。
+///
+/// - 共通の IV サイズ (`u8`、0 / 8 / 16)
+/// - 連結した IV (`Vec<u8>`)
+/// - サンプルごとのサブサンプル件数 (`Vec<u16>`、サブサンプル暗号化フラグが立っていない
+///   場合は各値 0)
+/// - 連結したサブサンプル (`Vec<Subsample>`)
+///
+/// サンプル数 N、サブサンプル合計 M のとき、件数列の長さが N、合計が M になる。
+/// サンプルごとに 2 個の `Vec` を持つ固定費を避け、デコードでは入力の残量を検査した
+/// うえで各列に直接追加するため、要素領域の容量は入力の SAI の大きさに比例する。
+///
+/// 開始位置は保持せず、[`SencSampleList::iter()`] は順次走査で IV とサブサンプルの
+/// 借用スライスを切り出す。
+///
+/// 構築は [`SencSampleList::try_from_samples()`] を使う。IV サイズが 0 / 8 / 16 以外、
+/// 各サンプルの IV の長さが指定した IV サイズと異なる、サンプル数が `u32` を超える、
+/// サブサンプル数が `u16` を超える入力は構築時に [`crate::ErrorKind::InvalidInput`] を
+/// 返す。0 件でも指定した IV サイズを保持する。
+///
+/// `iv_size` を含む全フィールドを比較・ハッシュする。
+///
+/// なお、ここでの扱いは ISO/IEC 23001-7:2023 7.2.1 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SencSampleList {
+    /// 共通の IV サイズ (0 / 8 / 16)
+    iv_size: u8,
+
+    /// 連結した IV
+    ivs: Vec<u8>,
+
+    /// サンプルごとのサブサンプル件数
+    ///
+    /// サブサンプル暗号化フラグが立っていない場合は各値 0 になる。
+    subsample_counts: Vec<u16>,
+
+    /// 連結したサブサンプル
+    subsamples: Vec<Subsample>,
+}
+
+impl SencSampleList {
+    /// IV サイズとサンプルの列挙からサンプルごとの SAI を構築する
+    ///
+    /// `iv_size` は `senc` のサンプルごとの IV サイズ (0 / 8 / 16) である。
+    /// 各サンプルの `iv` の長さは `iv_size` と一致しなければならず、
+    /// サンプル数は `u32` 以下、各サンプルのサブサンプル数は `u16` 以下でなければ
+    /// ならない。これらの条件を満たさない場合は
+    /// [`crate::ErrorKind::InvalidInput`] を返す。0 件の列挙を渡した場合も
+    /// `iv_size` を保持する。
+    pub fn try_from_samples(
+        iv_size: u8,
+        samples: impl IntoIterator<Item = SencSample>,
+    ) -> Result<Self> {
+        let mut list = Self::new(iv_size)?;
+        for sample in samples {
+            list.push_row(&sample.iv, &sample.subsamples)?;
+        }
+        Ok(list)
+    }
+
+    /// IV サイズと [`SampleEncryptionInfo`] の列からサンプルごとの SAI を構築する
+    ///
+    /// [`SencSampleList::try_from_samples()`] と同じ検査を各サンプルに適用し、
+    /// [`SencSample`] を複製せずに各列へ追加する。mux がサンプルごとの SAI を
+    /// `senc` に書き出すときに使う。
+    pub(crate) fn try_from_encryption_infos(
+        iv_size: u8,
+        infos: &[SampleEncryptionInfo],
+    ) -> Result<Self> {
+        let mut list = Self::new(iv_size)?;
+        for info in infos {
+            list.push_row(&info.iv, &info.subsamples)?;
+        }
+        Ok(list)
+    }
+
+    /// 空の列を用意する
+    fn new(iv_size: u8) -> Result<Self> {
+        if !matches!(iv_size, 0 | 8 | 16) {
+            return Err(Error::invalid_input(format!(
+                "SencSampleList IV size must be 0, 8, or 16, got {iv_size}"
+            )));
+        }
+        Ok(Self {
+            iv_size,
+            ivs: Vec::new(),
+            subsample_counts: Vec::new(),
+            subsamples: Vec::new(),
+        })
+    }
+
+    /// 1 サンプル分の IV とサブサンプルを検査して各列へ追加する
+    fn push_row(&mut self, iv: &[u8], subsamples: &[Subsample]) -> Result<()> {
+        if iv.len() != usize::from(self.iv_size) {
+            return Err(Error::invalid_input(format!(
+                "SencSampleList sample IV size {} does not match IV size {}",
+                iv.len(),
+                self.iv_size
+            )));
+        }
+        let subsample_count = u16::try_from(subsamples.len())
+            .map_err(|_| Error::invalid_input("SencSampleList subsample count exceeds u16::MAX"))?;
+        // サンプル数 N は `senc` の `sample_count` (u32) で表現できなければならない
+        if self.subsample_counts.len() >= u32::MAX as usize {
+            return Err(Error::invalid_input(
+                "SencSampleList sample count exceeds u32::MAX",
+            ));
+        }
+        self.ivs.extend_from_slice(iv);
+        self.subsample_counts.push(subsample_count);
+        self.subsamples.extend_from_slice(subsamples);
+        Ok(())
+    }
+
+    /// サンプル数を返す
+    pub fn len(&self) -> usize {
+        self.subsample_counts.len()
+    }
+
+    /// サンプル数が 0 かどうかを返す
+    pub fn is_empty(&self) -> bool {
+        self.subsample_counts.is_empty()
+    }
+
+    /// 各サンプルの IV とサブサンプルの借用スライスの組を順に返す
+    ///
+    /// 返す順序は [`SencSampleList::try_from_samples()`] に渡した順序、
+    /// またはデコードした `senc` のサンプル順序と同じである。
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[Subsample])> + '_ {
+        let iv_size = usize::from(self.iv_size);
+        let mut iv_rest: &[u8] = &self.ivs;
+        let mut subsample_rest: &[Subsample] = &self.subsamples;
+        self.subsample_counts.iter().map(move |&count| {
+            // 構築時に列の長さと件数を揃えているため、切り出しは必ず成功する
+            let (iv, rest) = iv_rest.split_at(iv_size);
+            iv_rest = rest;
+            let (subsamples, rest) = subsample_rest.split_at(usize::from(count));
+            subsample_rest = rest;
+            (iv, subsamples)
+        })
+    }
+}
+
 /// [`SencBox`] に含まれるサンプルごとの SAI
 ///
 /// `senc` (ISO/IEC 23001-7:2023 7.2.1) は、`Per_Sample_IV_Size` が 0 で
 /// `senc_use_subsamples` が立っていない場合にサンプルごとのデータを持たない。
 /// その場合はサンプル数だけを [`SencSamples::CountOnly`] で保持し、サンプル数分の
-/// [`SencSample`] を確保しない。
+/// SAI の領域を確保しない。
+///
+/// # 保持形式
+///
+/// [`SencSamples::PerSample`] は [`SencSampleList`] を保持する。`SencSampleList` は
+/// サンプルごとに 2 個の `Vec` を持つ代わりに、共通の IV サイズ、連結した IV、
+/// サンプルごとのサブサンプル件数、連結したサブサンプルを列ごとに保持するため、
+/// サンプルごとの固定費を避けられる。
 ///
 /// # エンコードとデコード
 ///
@@ -725,8 +866,8 @@ impl From<&SampleEncryptionInfo> for SencSample {
 ///   走査や確保を行わない。[`SencBox::subsample_encryption`] が true の場合は
 ///   書き込み前に [`crate::ErrorKind::InvalidInput`] を返す
 /// - [`SencSamples::PerSample`] をエンコードすると、[`SencBox::subsample_encryption`] に
-///   応じて各サンプルの IV とサブサンプル表を書く。false で空でない `subsamples` を持つ
-///   サンプルがある場合は [`crate::ErrorKind::InvalidInput`] を返す
+///   応じて各サンプルの IV とサブサンプル表を書く。false でサブサンプル表が空でない場合、
+///   または IV サイズ 0 かつ false の場合は [`crate::ErrorKind::InvalidInput`] を返す
 ///
 /// なお、ここでの扱いは ISO/IEC 23001-7:2023 7.2.1〜7.2.3 に基づくものであり、
 /// 将来の改訂で変わる可能性がある。
@@ -741,9 +882,12 @@ pub enum SencSamples {
     /// サンプルごとの SAI
     ///
     /// 要素数が `sample_count` になる。constant IV を使うサンプルは `iv` が空になる。
-    /// [`SencBox::subsample_encryption`] が false の場合、空でない `subsamples` を持つ
-    /// サンプルがあるとエンコードは [`crate::ErrorKind::InvalidInput`] を返す。
-    PerSample(Vec<SencSample>),
+    /// [`SencSampleList`] がサンプル数分の IV とサブサンプル表を列ごとに保持する。
+    /// [`SencBox::subsample_encryption`] が false の場合、空でないサブサンプル表を持つと
+    /// エンコードは [`crate::ErrorKind::InvalidInput`] を返す。
+    /// IV サイズ 0 かつ false の場合も、サンプルごとの SAI を表現できないため
+    /// エンコードは [`crate::ErrorKind::InvalidInput`] を返す。
+    PerSample(SencSampleList),
 }
 
 impl SencSamples {
@@ -786,7 +930,9 @@ impl SencSamples {
 ///
 /// `subsample_encryption` が `true` の場合、各サンプルの IV の後に `subsample_count`
 /// (16 ビット) を書き、`subsamples` が空でも 0 を書く。`false` の場合は
-/// `subsample_count` を書かず、空でない `subsamples` を持つサンプルがあるとエンコードは
+/// `subsample_count` を書かず、空でないサブサンプル表があるとエンコードは
+/// [`crate::ErrorKind::InvalidInput`] を返す。IV サイズ 0 かつ `false` の
+/// [`SencSamples::PerSample`] もサンプルごとの SAI を表現できないため、エンコードは
 /// [`crate::ErrorKind::InvalidInput`] を返す。
 ///
 /// # サンプルの保持形式
@@ -795,6 +941,9 @@ impl SencSamples {
 /// 2 形式を持つ。IV サイズが 0 かつサブサンプル暗号化フラグが立っていない `senc` は
 /// サンプルごとのデータを持たないため、[`SencSamples::CountOnly`] でサンプル数だけを保持する。
 /// IV がある場合とフラグが立つ場合は [`SencSamples::PerSample`] を使う。
+/// [`SencSamples::PerSample`] は [`SencSampleList`] を保持し、サンプルごとの IV と
+/// サブサンプルを列ごとに連結して保持する。サンプルごとに `Vec` を持たないため、
+/// サンプル数が多い入力でも要素領域の容量は SAI の大きさに比例する。
 ///
 /// デコードは、IV サイズが 0 かつフラグが立っていない場合だけ、`sample_count` が 0 の箱も
 /// 含めて [`SencSamples::CountOnly`] を返す。この形式の `sample_count` が 1,048,576 を
@@ -804,6 +953,9 @@ impl SencSamples {
 /// [`SencSamples::CountOnly`] のエンコードはサンプル数だけを書き、
 /// [`SencBox::subsample_encryption`] が true の場合は書き込み前に
 /// [`crate::ErrorKind::InvalidInput`] を返す。エンコードはこの上限を検査しない。
+///
+/// [`SencBox::sample_count()`] はサンプル数を返し、[`SencBox::aux_info_sizes()`] は
+/// 各サンプルの SAI 長を順に返す反復子を返す。どちらもサンプル数分の領域を確保しない。
 ///
 /// # サブサンプル数 0 の扱い
 ///
@@ -819,7 +971,9 @@ pub struct SencBox {
     ///
     /// `true` の場合は各サンプルの IV の後に `subsample_count` (16 ビット) を書き、
     /// `subsamples` が空でも 0 を書く。`false` の場合は `subsample_count` を書かず、
-    /// 空でない `subsamples` を持つサンプルがあるとエンコードは
+    /// 空でないサブサンプル表があるとエンコードは
+    /// [`crate::ErrorKind::InvalidInput`] を返す。IV サイズ 0 かつ `false` の
+    /// [`SencSamples::PerSample`] の場合も書き込み前に
     /// [`crate::ErrorKind::InvalidInput`] を返す。
     /// デコードでは flags の値をそのまま保持し、`sample_count` が 0 の箱でも保持する。
     pub subsample_encryption: bool,
@@ -827,7 +981,7 @@ pub struct SencBox {
     /// サンプルごとの SAI
     ///
     /// [`SencSamples::CountOnly`] はサンプルごとの SAI を持たない場合のサンプル数、
-    /// [`SencSamples::PerSample`] はサンプルごとの SAI を表す。
+    /// [`SencSamples::PerSample`] は [`SencSampleList`] でサンプルごとの SAI を表す。
     /// [`SencSamples::PerSample`] の要素数が `sample_count` になる。
     pub samples: SencSamples,
 }
@@ -848,11 +1002,20 @@ impl SencBox {
     /// version 0 以外、未知の flags、SAI がペイロードを超える入力、サブサンプル表が
     /// ペイロードの残りに収まらない入力、末尾に余分なバイトがある入力も
     /// [`crate::ErrorKind::InvalidData`] を返す。
-    /// `per_sample_iv_size` が 0 かつサブサンプル暗号化でない場合は、`sample_count` が 0 の
-    /// 箱も含めて [`SencSamples::CountOnly`] を返す。この場合、`sample_count` は入力サイズから
-    /// 制約されないため、実装上の上限 (1,048,576) を超えると
-    /// [`crate::ErrorKind::InvalidData`] を返す。それ以外の場合は
-    /// [`SencSamples::PerSample`] を返す。
+    ///
+    /// `sample_count` の後の残量を R、`subsample_encryption` が true なら
+    /// B = IV サイズ + 2、false なら B = IV サイズとする。B = 0 の場合は
+    /// `sample_count` が 0 の箱も含めて [`SencSamples::CountOnly`] を返す。この場合、
+    /// `sample_count` は入力サイズから制約されないため、実装上の上限 (1,048,576) を
+    /// 超えると [`crate::ErrorKind::InvalidData`] を返す。B > 0 の場合は
+    /// `sample_count <= R / B` を確認してから各サンプルの IV、件数欄、サブサンプル表を
+    /// 読み、[`SencSamples::PerSample`] を返す。IV サイズ 0 で `subsample_encryption` が
+    /// true の場合も `PerSample` になり、`subsample_count` が 0 のサンプルを保持する。
+    ///
+    /// 入力のサンプル数を使った先行確保は行わず、IV、件数、サブサンプルの列へ読みながら
+    /// 直接追加する。各サンプルの件数欄の直後には `subsample_count <= 残量 / 6` を確認する。
+    /// IV、件数欄、サブサンプル表の不足と末尾の余りは
+    /// [`crate::ErrorKind::InvalidData`] を返す。
     ///
     /// なお、ここでの扱いは ISO/IEC 23001-7:2023 7.2.1 に基づくものであり、
     /// 将来の改訂で変わる可能性がある。
@@ -913,16 +1076,24 @@ impl SencBox {
                     header.external_size() + payload.len(),
                 ));
             }
-            if sample_count > payload.len().saturating_sub(offset) / bytes_per_sample {
+            // `sample_count` の後の残量 R に対して N <= R / B を確認する。
+            // これは各サンプルの最小 B バイト分の総量が残量に収まることを確認するもので、
+            // 先行サンプルのサブサンプル表が残量を消費すると後続の IV と件数欄は不足し得る。
+            // そのため各サンプルでも個別に境界を検査する
+            let remaining = payload.len().saturating_sub(offset);
+            if sample_count > remaining / bytes_per_sample {
                 return Err(Error::invalid_data(
                     "SencBox sample count exceeds available payload",
                 ));
             }
-            let mut samples = Vec::new();
+            // 入力の件数を使って先行確保せず、空の列へ直接追加する。
+            // これにより要素領域の容量は実際に読んだ SAI の大きさに比例する
+            let iv_size = usize::from(per_sample_iv_size);
+            let mut ivs = Vec::new();
+            let mut subsample_counts = Vec::new();
+            let mut subsamples = Vec::new();
             for _ in 0..sample_count {
-                let mut iv = Vec::new();
                 if per_sample_iv_size > 0 {
-                    let iv_size = usize::from(per_sample_iv_size);
                     let iv_end = offset
                         .checked_add(iv_size)
                         .ok_or_else(|| Error::invalid_data("SencBox sample IV size overflow"))?;
@@ -931,31 +1102,45 @@ impl SencBox {
                             "SencBox sample IV exceeds remaining payload",
                         ));
                     }
-                    iv.extend_from_slice(&payload[offset..iv_end]);
+                    ivs.extend_from_slice(&payload[offset..iv_end]);
                     offset = iv_end;
                 }
 
-                let mut subsamples = Vec::new();
-                if subsample_encryption {
-                    let subsample_count = u16::decode_at(payload, &mut offset)?;
+                let subsample_count = if subsample_encryption {
+                    // 件数欄の 2 バイトが残量内にあることを確認してから読む。
+                    // `u16::decode_at` に任せると切り詰められた入力を
+                    // `InsufficientBuffer` として返してしまうためである
+                    let count_end = offset.checked_add(2).ok_or_else(|| {
+                        Error::invalid_data("SencBox subsample count size overflow")
+                    })?;
+                    if count_end > payload.len() {
+                        return Err(Error::invalid_data(
+                            "SencBox subsample count exceeds remaining payload",
+                        ));
+                    }
+                    let count = u16::decode_at(payload, &mut offset)?;
                     // サブサンプル表が残りのペイロードに収まるかを先に確認する。
                     // 個々のフィールドを読みながら判定すると、切り詰められた入力を
-                    // InsufficientBuffer として返してしまう (このメソッドは InvalidData を返す)。
+                    // `InsufficientBuffer` として返してしまう (このメソッドは InvalidData を返す)。
                     // 1 サブサンプルは bytes_of_clear_data (2 バイト) + bytes_of_protected_data (4 バイト)
                     let remaining = payload.len().saturating_sub(offset);
-                    if usize::from(subsample_count) > remaining / 6 {
+                    if usize::from(count) > remaining / 6 {
                         return Err(Error::invalid_data(
                             "SencBox subsample table exceeds available payload",
                         ));
                     }
-                    for _ in 0..subsample_count {
+                    for _ in 0..count {
                         subsamples.push(Subsample {
                             bytes_of_clear_data: u16::decode_at(payload, &mut offset)?,
                             bytes_of_protected_data: u32::decode_at(payload, &mut offset)?,
                         });
                     }
-                }
-                samples.push(SencSample { iv, subsamples });
+                    count
+                } else {
+                    // サブサンプル暗号化フラグが立っていない場合は各サンプルの件数を 0 にする
+                    0
+                };
+                subsample_counts.push(subsample_count);
             }
             if offset != payload.len() {
                 return Err(Error::invalid_data("SencBox has trailing bytes"));
@@ -964,7 +1149,12 @@ impl SencBox {
             Ok((
                 Self {
                     subsample_encryption,
-                    samples: SencSamples::PerSample(samples),
+                    samples: SencSamples::PerSample(SencSampleList {
+                        iv_size: per_sample_iv_size,
+                        ivs,
+                        subsample_counts,
+                        subsamples,
+                    }),
                 },
                 header.external_size() + payload.len(),
             ))
@@ -978,31 +1168,42 @@ impl SencBox {
         self.subsample_encryption
     }
 
-    /// エンコードする IV サイズを決める
+    /// サンプル数を返す
     ///
-    /// `senc` はサンプルごとの IV サイズを持たないため、全サンプルの `iv` の長さが
-    /// 同じでなければならない。0 / 8 / 16 以外は仕様上表現できないため
-    /// [`crate::ErrorKind::InvalidInput`] を返す
-    fn resolve_iv_size(samples: &[SencSample]) -> Result<u8> {
-        let mut iv_size = None;
-        for sample in samples {
-            match iv_size {
-                None => iv_size = Some(sample.iv.len()),
-                Some(current) if current == sample.iv.len() => {}
-                Some(_) => {
-                    return Err(Error::invalid_input(
-                        "SencBox samples must all have the same IV size",
-                    ));
+    /// [`SencSamples::CountOnly`] の場合は保持している件数、
+    /// [`SencSamples::PerSample`] の場合は [`SencSampleList::len()`] を返す。
+    pub fn sample_count(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// 各サンプルの SAI 長を順に返す反復子を返す
+    ///
+    /// `senc` の SAI 長は、IV サイズを V、サブサンプル数を c とすると、
+    /// [`SencBox::subsample_encryption`] が true なら `V + 2 + 6c`、false なら `V` である
+    /// (ISO/IEC 23001-7:2023 7.2.1〜7.2.3)。[`SencSamples::CountOnly`] の場合は
+    /// 各サンプルの SAI がないため、長さ 0 をサンプル数分返す。確保は行わない。
+    pub fn aux_info_sizes(&self) -> impl Iterator<Item = usize> + '_ {
+        let subsample_encryption = self.subsample_encryption;
+        let (sample_count, iv_size, counts) = match &self.samples {
+            SencSamples::CountOnly(sample_count) => (*sample_count as usize, 0usize, None),
+            SencSamples::PerSample(samples) => (
+                samples.len(),
+                usize::from(samples.iv_size),
+                Some(samples.subsample_counts.as_slice()),
+            ),
+        };
+        let base_size = iv_size + if subsample_encryption { 2 } else { 0 };
+        (0..sample_count).map(move |index| match counts {
+            Some(counts) => {
+                let subsample_count = usize::from(counts[index]);
+                if subsample_encryption {
+                    base_size + 6 * subsample_count
+                } else {
+                    base_size
                 }
             }
-        }
-        let iv_size = iv_size.unwrap_or(0);
-        if !matches!(iv_size, 0 | 8 | 16) {
-            return Err(Error::invalid_input(format!(
-                "SencBox IV size must be 0, 8, or 16, got {iv_size}"
-            )));
-        }
-        Ok(u8::try_from(iv_size).expect("IV size is one of 0, 8, or 16"))
+            None => 0,
+        })
     }
 }
 
@@ -1019,14 +1220,19 @@ impl Encode for SencBox {
         if let SencSamples::PerSample(samples) = &self.samples {
             // サブサンプル暗号化フラグが立っていないのにサブサンプル表がある場合、
             // その表を表現できないため書き込み前に拒否する
-            if !subsample_encryption && samples.iter().any(|sample| !sample.subsamples.is_empty()) {
+            if !subsample_encryption && !samples.subsamples.is_empty() {
                 return Err(Error::invalid_input(
                     "SencBox has subsamples but subsample_encryption is false",
                 ));
             }
-            // IV サイズは書き込みには使わないが、全サンプルで同じ長さかつ
-            // 0 / 8 / 16 であることを書き込み前に検査する
-            Self::resolve_iv_size(samples)?;
+            // IV サイズ 0 かつサブサンプル暗号化フラグが立っていない `PerSample` は
+            // サンプルごとの SAI が 0 バイトになり、デコードでは `CountOnly` に正規化される。
+            // `PerSample` として表現できないため書き込み前に拒否する
+            if samples.iv_size == 0 && !subsample_encryption {
+                return Err(Error::invalid_input(
+                    "SencBox PerSample samples must have IV or subsample_encryption",
+                ));
+            }
         }
 
         let header = BoxHeader::new_variable_size(Self::TYPE);
@@ -1040,15 +1246,15 @@ impl Encode for SencBox {
         };
         offset += sample_count.encode(&mut buf[offset..])?;
         if let SencSamples::PerSample(samples) = &self.samples {
-            for sample in samples {
-                // `resolve_iv_size()` で全サンプルの長さが同じであることを検査済み
-                offset += sample.iv.encode(&mut buf[offset..])?;
+            for (iv, subsamples) in samples.iter() {
+                // IV の長さは `SencSampleList` の構築時に検査済み
+                offset += iv.encode(&mut buf[offset..])?;
                 if subsample_encryption {
-                    let subsample_count = u16::try_from(sample.subsamples.len()).map_err(|_| {
+                    let subsample_count = u16::try_from(subsamples.len()).map_err(|_| {
                         Error::invalid_input("SencBox subsample count exceeds u16::MAX")
                     })?;
                     offset += subsample_count.encode(&mut buf[offset..])?;
-                    for subsample in &sample.subsamples {
+                    for subsample in subsamples {
                         offset += subsample.bytes_of_clear_data.encode(&mut buf[offset..])?;
                         offset += subsample
                             .bytes_of_protected_data
@@ -2545,5 +2751,126 @@ impl BaseBox for SinfBox {
                 .chain(self.schi_box.iter().map(as_box_object))
                 .chain(self.unknown_boxes.iter().map(as_box_object)),
         )
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+// 4,096 件分の列を確保するため Miri では実行しない
+mod tests {
+    use alloc::vec::Vec;
+
+    extern crate std;
+
+    use super::{SencBox, SencSamples, Subsample};
+
+    /// V = 0、サブサンプル暗号化フラグありの `senc` を組み立てる
+    ///
+    /// 通常ヘッダー 8 バイト、FullBox ヘッダー 4 バイト、`sample_count` 4 バイトの後に、
+    /// 各サンプルの `subsample_count` と、指定件数のサブサンプルを並べる。
+    fn build_senc_bytes(sample_count: usize, subsample_count: u16) -> Vec<u8> {
+        let sample_bytes = 2 + 6 * usize::from(subsample_count);
+        let payload_len = sample_count * sample_bytes;
+        let size = u32::try_from(16 + payload_len).expect("テストの senc サイズは u32 に収まる");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&size.to_be_bytes());
+        bytes.extend_from_slice(b"senc");
+        // version 0, flags 0x000002 (サブサンプル暗号化)
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x02]);
+        bytes.extend_from_slice(
+            &u32::try_from(sample_count)
+                .expect("テストのサンプル数は u32 に収まる")
+                .to_be_bytes(),
+        );
+        for _ in 0..sample_count {
+            bytes.extend_from_slice(&subsample_count.to_be_bytes());
+            for _ in 0..subsample_count {
+                bytes.extend_from_slice(&1u16.to_be_bytes());
+                bytes.extend_from_slice(&2u32.to_be_bytes());
+            }
+        }
+        bytes
+    }
+
+    /// デコード直後の `senc` の 3 列の容量が要素領域の 2 倍以下であること
+    ///
+    /// V = 0、サブサンプル暗号化フラグありで、N = 4,096 / 4,097 と全件 c = 0 / c = 1 の
+    /// 4 通りを固定入力で確認する。3 列の要素領域は `2N + M × size_of::<Subsample>()`
+    /// バイトであり、容量はその 2 倍以下である。空の列の容量は 0 である。
+    #[test]
+    fn decoded_senc_columns_reserve_at_most_double_element_bytes() {
+        let subsample_size = core::mem::size_of::<Subsample>();
+        for sample_count in [4_096usize, 4_097] {
+            for subsample_count in [0u16, 1] {
+                let bytes = build_senc_bytes(sample_count, subsample_count);
+                let (decoded, size) = SencBox::decode_with_iv_size(&bytes, 0)
+                    .expect("固定入力の senc のデコードに失敗した");
+                assert_eq!(
+                    size,
+                    bytes.len(),
+                    "デコードで消費したサイズが入力と一致しない"
+                );
+                assert!(
+                    decoded.subsample_encryption,
+                    "サブサンプル暗号化フラグが保持されていない"
+                );
+                let SencSamples::PerSample(samples) = &decoded.samples else {
+                    panic!("V = 0 でフラグありの senc が PerSample になっていない");
+                };
+                let subsample_total = sample_count * usize::from(subsample_count);
+                assert_eq!(samples.ivs.len(), 0, "V = 0 の IV 列が空でない");
+                assert_eq!(
+                    samples.subsample_counts.len(),
+                    sample_count,
+                    "件数列の長さが一致しない"
+                );
+                assert_eq!(
+                    samples.subsamples.len(),
+                    subsample_total,
+                    "サブサンプル列の長さが一致しない"
+                );
+                // 各行の内容と順序を確認する
+                for (iv, subsamples) in samples.iter() {
+                    assert!(iv.is_empty(), "V = 0 の行に IV がある");
+                    assert_eq!(
+                        subsamples.len(),
+                        usize::from(subsample_count),
+                        "行のサブサンプル数が一致しない"
+                    );
+                    for subsample in subsamples {
+                        assert_eq!(
+                            subsample.bytes_of_clear_data, 1,
+                            "clear バイト数が一致しない"
+                        );
+                        assert_eq!(
+                            subsample.bytes_of_protected_data, 2,
+                            "protected バイト数が一致しない"
+                        );
+                    }
+                }
+                // 空の列の容量は 0 である
+                if subsample_total == 0 {
+                    assert_eq!(
+                        samples.subsamples.capacity(),
+                        0,
+                        "空のサブサンプル列の容量が 0 でない"
+                    );
+                }
+                assert_eq!(samples.ivs.capacity(), 0, "空の IV 列の容量が 0 でない");
+                let allocated_bytes = samples.ivs.capacity() * core::mem::size_of::<u8>()
+                    + samples.subsample_counts.capacity() * core::mem::size_of::<u16>()
+                    + samples.subsamples.capacity() * subsample_size;
+                let element_bytes = 2 * sample_count + subsample_total * subsample_size;
+                std::eprintln!(
+                    "V = 0、N = {sample_count}、c = {subsample_count}: 要素領域 {element_bytes} バイト、容量合計 {allocated_bytes} バイト (IV 列 {}, 件数列 {}, サブサンプル列 {})",
+                    samples.ivs.capacity(),
+                    samples.subsample_counts.capacity(),
+                    samples.subsamples.capacity()
+                );
+                assert!(
+                    allocated_bytes <= element_bytes * 2,
+                    "容量合計 {allocated_bytes} バイトが要素領域 {element_bytes} バイトの 2 倍を超える"
+                );
+            }
+        }
     }
 }

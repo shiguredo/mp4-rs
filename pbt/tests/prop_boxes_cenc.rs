@@ -8,8 +8,8 @@ use shiguredo_mp4::{
     BoxSize, BoxType, Decode, Encode, Uint, Utf8String,
     boxes::{
         FrmaBox, PsshBox, SaioBox, SaizBox, SbgpBox, SbgpEntry, SchiBox, SchmBox, SeigEntry,
-        SencBox, SencSample, SencSamples, SgpdBox, SgpdEntry, SinfBox, Subsample, TencBox,
-        UnknownBox,
+        SencBox, SencSample, SencSampleList, SencSamples, SgpdBox, SgpdEntry, SinfBox, Subsample,
+        TencBox, UnknownBox,
     },
 };
 
@@ -436,7 +436,10 @@ fn arb_senc_box(ctx: &mut TestCaseContext) -> (SencBox, u8) {
             u32::try_from(sample_count).expect("テスト用のサンプル数は u32 に収まる"),
         )
     } else {
-        SencSamples::PerSample(samples)
+        SencSamples::PerSample(
+            SencSampleList::try_from_samples(iv_size, samples)
+                .expect("生成したサンプルは IV サイズと件数の制約を満たす"),
+        )
     };
     (
         SencBox {
@@ -514,8 +517,8 @@ fn arb_saio_box(ctx: &mut TestCaseContext) -> SaioBox {
 ///
 /// サブサンプルあり・なしと、constant IV (IV サイズ 0) と per-sample IV (8 / 16) の
 /// 組み合わせ、`subsample_encryption` が `true` / `false` の場合と、`true` で
-/// サブサンプル表が空の場合も含めて検証する。`SencSamples::CountOnly` と
-/// `SencSamples::PerSample` の形式も roundtrip で一致することを確認する。
+/// サブサンプル表が空の場合も含めて検証する。IV サイズとフラグに応じた
+/// `SencSamples::CountOnly` と `SencSamples::PerSample` の形式も roundtrip で一致することを確認する。
 #[test]
 fn senc_box_roundtrip() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;

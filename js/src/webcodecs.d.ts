@@ -54,9 +54,18 @@ export interface WebCodecsFmp4MuxerOptions {
  * `addVideoChunk()` のオプション。
  */
 export interface WebCodecsVideoChunkOptions {
-    /** `EncodedVideoChunk.duration` が null の場合に使う duration (マイクロ秒)。 */
+    /**
+     * `EncodedVideoChunk.duration` が null の場合に使う duration (マイクロ秒)。
+     * 実際に使う duration (`EncodedVideoChunk.duration` またはこの値) は、四捨五入して
+     * 1 以上 4294967295 以下にする。
+     */
     duration?: number;
-    /** PTS と DTS の差 (マイクロ秒)。省略時は timestamp とデコード順から計算する。AV1 では非ゼロを指定できない。 */
+    /**
+     * PTS と DTS の差 (マイクロ秒)。省略時は timestamp とデコード順から計算する。AV1 では非ゼロを指定できない。
+     * 指定値も省略時に計算した値も、-2147483648 以上 4294967295 以下の整数にする。
+     * 同じトラックのサンプルを同じ `createMediaSegment()` / `createMediaSegmentWithSidx()` に渡すときは、
+     * 負値と 2147483647 を超える値を混在させない。
+     */
     compositionTimeOffset?: number;
     /** `VideoEncoder` の `output` が返す `decoderConfig`。description と VP9 の色空間を取得する。 */
     decoderConfig?: Pick<VideoDecoderConfig, "description" | "codedWidth" | "codedHeight" | "colorSpace">;
@@ -66,7 +75,11 @@ export interface WebCodecsVideoChunkOptions {
  * `addAudioChunk()` のオプション。
  */
 export interface WebCodecsAudioChunkOptions {
-    /** `EncodedAudioChunk.duration` が null の場合に使う duration (マイクロ秒)。 */
+    /**
+     * `EncodedAudioChunk.duration` が null の場合に使う duration (マイクロ秒)。
+     * 実際に使う duration (`EncodedAudioChunk.duration` またはこの値) は、四捨五入して
+     * 1 以上 4294967295 以下にする。
+     */
     duration?: number;
     /** `AudioEncoder` の `output` が返す `decoderConfig`。description の遅延取得に使う。 */
     decoderConfig?: Pick<AudioDecoderConfig, "description">;

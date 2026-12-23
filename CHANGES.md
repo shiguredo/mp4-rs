@@ -49,6 +49,8 @@
 - [ADD] WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する API を追加する
   - `webCodecsSampleEntry()` が `decoderConfig` やキーチャンクからサンプルエントリー JSON を構築する
   - npm パッケージの `@shiguredo/mp4/webcodecs` に `WebCodecsFmp4Muxer` を追加する
+  - 同じサンプルエントリーをサンプルごとに JSON に含めず、トラックの最初のサンプルにだけ含めるようにし、サンプルエントリーが大きい場合でも 8 MiB の JSON 上限に達せずにメディアセグメントを生成できるようにする
+  - duration は四捨五入して 1 以上 4294967295 以下、compositionTimeOffset は -2147483648 以上 4294967295 以下の整数にし、範囲外や同じメディアセグメントに含める同じトラックのサンプルで負値と 2147483647 を超える値が混在する入力は例外にする
   - 映像は AVC / HEVC / AV1 / VP8 / VP9、音声は AAC-LC / Opus / FLAC に対応する
   - AV1 は `description` がなければ最初のキーフレームから設定を作り、VP9 は `decoderConfig.colorSpace` とコーデック文字列の色情報を保持する
   - VP9 のコーデック文字列から設定を作るときに、プロファイルと矛盾するビット深度やクロマサブサンプリングを拒否する

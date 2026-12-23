@@ -1,10 +1,10 @@
 // @ts-check
 import { Fmp4SegmentMuxer, webCodecsSampleEntry } from "./mp4_wasm.js";
+import { WebCodecsPendingBatch } from "./webcodecs-pending.js";
 
 /**
  * @import {
  *     Fmp4SegmentMuxerOptions,
- *     MuxSample,
  *     SampleEntry,
  *     WebCodecsSampleEntryConfig,
  * } from "./mp4_wasm.js"
@@ -29,10 +29,6 @@ import { Fmp4SegmentMuxer, webCodecsSampleEntry } from "./mp4_wasm.js";
  * @property {number} nextDts
  */
 /** @typedef {Track<"video"> | Track<"audio">} ConfiguredTrack */
-
-// WebCodecs の timestamp / duration はマイクロ秒なので、fMP4 の timescale も
-// マイクロ秒に揃える。これにより duration をそのままサンプルに写せる。
-const TIMESCALE = 1_000_000;
 
 /**
  * WebCodecs のコーデック設定からサンプルエントリー JSON を構築する。
@@ -157,23 +153,6 @@ function createTrack(kind, config) {
 }
 
 /**
- * 保留中のサンプルをまとめて Uint8Array にする。
- *
- * @param {Uint8Array[]} chunks
- * @param {number} size
- * @returns {Uint8Array}
- */
-function concatChunks(chunks, size) {
-    const data = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) {
-        data.set(chunk, offset);
-        offset += chunk.length;
-    }
-    return data;
-}
-
-/**
  * WebCodecs の EncodedVideoChunk / EncodedAudioChunk から fMP4 を生成する。
  *
  * ブラウザーでは `WebCodecsFmp4Muxer` を作る前に wasm の `init()` を呼ぶ必要がある。
@@ -182,11 +161,7 @@ export class WebCodecsFmp4Muxer {
     #muxer;
     #video;
     #audio;
-    /** @type {MuxSample[]} */
-    #samples = [];
-    /** @type {Uint8Array[]} */
-    #chunks = [];
-    #chunkSize = 0;
+    #pending = new WebCodecsPendingBatch();
     /** @type {number | null} */
     #timestampOrigin = null;
     #freed = false;
@@ -289,9 +264,7 @@ export class WebCodecsFmp4Muxer {
         }
         this.#freed = true;
         this.#muxer.free();
-        this.#samples = [];
-        this.#chunks = [];
-        this.#chunkSize = 0;
+        this.#pending.clear();
     }
 
     /**
@@ -324,7 +297,8 @@ export class WebCodecsFmp4Muxer {
             );
         }
         const data = keyChunk ?? copyChunkData(chunk);
-        this.#addSample(track, {
+        const roundedDuration = this.#pending.addSample({
+            trackKind: kind,
             sampleEntry,
             keyframe: kind === "audio" || chunk.type === "key",
             duration,
@@ -332,6 +306,7 @@ export class WebCodecsFmp4Muxer {
             data,
         });
         // 拒否したチャンクの設定や時刻を、次のチャンクに引き継がない。
+        track.nextDts += roundedDuration;
         track.sampleEntry = sampleEntry;
         this.#timestampOrigin ??= timestamp;
     }
@@ -339,56 +314,12 @@ export class WebCodecsFmp4Muxer {
     /** @param {boolean} withSidx */
     #createMediaSegment(withSidx) {
         this.#assertOpen();
-        if (this.#samples.length === 0) {
-            throw new Error("no samples have been added");
-        }
-        const data = concatChunks(this.#chunks, this.#chunkSize);
-        const samplesJson = JSON.stringify(this.#samples);
+        const { samplesJson, data } = this.#pending.buildSegmentInputs();
         const segment = withSidx
             ? this.#muxer.createMediaSegmentWithSidx(samplesJson, data)
             : this.#muxer.createMediaSegment(samplesJson, data);
-        this.#samples = [];
-        this.#chunks = [];
-        this.#chunkSize = 0;
+        this.#pending.commit();
         return segment;
-    }
-
-    /**
-     * @param {ConfiguredTrack} track
-     * @param {object} sample
-     * @param {SampleEntry} sample.sampleEntry
-     * @param {boolean} sample.keyframe
-     * @param {number | undefined} sample.duration
-     * @param {number | null} sample.compositionTimeOffset
-     * @param {Uint8Array} sample.data
-     */
-    #addSample(track, sample) {
-        const duration = Number(sample.duration);
-        if (!Number.isFinite(duration) || duration <= 0) {
-            throw new Error("sample duration must be a positive finite number");
-        }
-        const compositionTimeOffset = sample.compositionTimeOffset === null
-            ? null
-            : Number(sample.compositionTimeOffset);
-        if (compositionTimeOffset !== null && !Number.isInteger(compositionTimeOffset)) {
-            throw new Error("compositionTimeOffset must be an integer");
-        }
-        if (sample.data.length === 0) {
-            throw new Error("sample data must not be empty");
-        }
-        const roundedDuration = Math.round(duration);
-        this.#samples.push({
-            track_kind: track.kind,
-            timescale: TIMESCALE,
-            sample_entry: sample.sampleEntry,
-            duration: roundedDuration,
-            keyframe: sample.keyframe,
-            composition_time_offset: compositionTimeOffset,
-            data_size: sample.data.length,
-        });
-        track.nextDts += roundedDuration;
-        this.#chunks.push(sample.data);
-        this.#chunkSize += sample.data.length;
     }
 
     #assertOpen() {

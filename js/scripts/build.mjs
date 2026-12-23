@@ -51,7 +51,7 @@ function main() {
     cpSync(join(webWasmDirectory, fileName), join(distributionDirectory, fileName));
   }
   cpSync(nodeTypeDeclarationPath, join(distributionDirectory, "node.d.ts"));
-  for (const fileName of ["node.js", "webcodecs.js", "webcodecs.d.ts"]) {
+  for (const fileName of ["node.js", "webcodecs.js", "webcodecs.d.ts", "webcodecs-pending.js"]) {
     cpSync(join(sourceDirectory, fileName), join(distributionDirectory, fileName));
   }
 

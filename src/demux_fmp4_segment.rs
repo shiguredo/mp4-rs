@@ -765,6 +765,8 @@ impl Fmp4SegmentDemuxer {
                     let mut sample_data_offset = trun_data_start;
 
                     for (i, trun_row) in trun_sample_rows(&trun.samples).enumerate() {
+                        // 行の値は列から復元した所有値なので、後続の複数回の参照のために借用して使う
+                        let trun_row = trun_row.as_ref();
                         let duration = trun_row
                             .and_then(|sample| sample.duration)
                             .or(traf.tfhd_box.default_sample_duration)
@@ -1008,8 +1010,8 @@ fn skipped_traf_data_end(
             TrunSamples::CountOnly(sample_count) => resolve_size(None)?
                 .checked_mul(*sample_count as usize)
                 .ok_or_else(data_offset_overflow)?,
-            TrunSamples::PerSample(samples) => {
-                samples.iter().try_fold(0usize, |total, trun_sample| {
+            TrunSamples::PerSample(columns) => {
+                columns.iter().try_fold(0usize, |total, trun_sample| {
                     total
                         .checked_add(resolve_size(trun_sample.size)?)
                         .ok_or_else(data_offset_overflow)
@@ -1081,17 +1083,20 @@ fn traf_base_data_offset(
 /// `trun` のサンプル行を先頭から順に返す
 ///
 /// 件数だけの run は各サンプル行にフィールドがないため、件数分の `None` を返す。
-/// 空の [`TrunSample`] を件数分作らないようにするためである
-fn trun_sample_rows(samples: &TrunSamples) -> impl Iterator<Item = Option<&TrunSample>> {
+/// 空の [`TrunSample`] を件数分作らないようにするためである。
+/// サンプル行を持つ run は、列から 1 行ずつ [`TrunSample`] の値を復元して返す
+fn trun_sample_rows(samples: &TrunSamples) -> impl Iterator<Item = Option<TrunSample>> + '_ {
     // 2 つの形式を 1 つのイテレーターの型で返すため、件数分の `None` とサンプル行を連結する。
     // どちらか一方は必ず空になる
-    let (count_only_rows, per_sample_rows): (u32, &[TrunSample]) = match samples {
-        TrunSamples::CountOnly(sample_count) => (*sample_count, &[]),
-        TrunSamples::PerSample(samples) => (0, samples),
+    let (count_only_rows, per_sample_columns) = match samples {
+        TrunSamples::CountOnly(sample_count) => (*sample_count, None),
+        TrunSamples::PerSample(columns) => (0, Some(columns)),
     };
-    (0..count_only_rows)
-        .map(|_| None)
-        .chain(per_sample_rows.iter().map(Some))
+    (0..count_only_rows).map(|_| None).chain(
+        per_sample_columns
+            .into_iter()
+            .flat_map(|columns| columns.iter().map(Some)),
+    )
 }
 
 /// `trun` のサンプルサイズを決める
@@ -1564,7 +1569,7 @@ fn apply_seig_sample_runs(
 fn trun_sample_count(trun_box: &TrunBox) -> usize {
     match &trun_box.samples {
         TrunSamples::CountOnly(sample_count) => *sample_count as usize,
-        TrunSamples::PerSample(samples) => samples.len(),
+        TrunSamples::PerSample(columns) => columns.len(),
     }
 }
 

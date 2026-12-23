@@ -205,24 +205,18 @@ fn arb_trun_box(ctx: &mut TestCaseContext) -> TrunBox {
         }
     };
 
-    // 0 件の場合と、各サンプル行にフィールドが 1 つもない場合は、件数だけの形式（`TrunSamples::CountOnly`）で生成する。
-    // どちらもサンプルごとの値を持つ形式で表すと件数だけの形式と同じバイト列になり、
-    // デコードでは件数だけの形式になるため
-    let has_any_field = has_duration || has_size || has_flags || has_cto;
-    let samples = if count == 0 || !has_any_field {
-        TrunSamples::CountOnly(u32::try_from(count).expect("サンプル数は u32 に収まる"))
-    } else {
-        let mut samples = Vec::new();
-        for _ in 0..count {
-            samples.push(TrunSample {
-                duration: sample_dur(ctx),
-                size: sample_size(ctx),
-                flags: sample_flg(ctx),
-                composition_time_offset: sample_cto(ctx),
-            });
-        }
-        TrunSamples::PerSample(samples)
-    };
+    // 0 件の場合と全行の全フィールドが None の場合も try_from_rows が CountOnly に正規化する
+    let mut rows = Vec::new();
+    for _ in 0..count {
+        rows.push(TrunSample {
+            duration: sample_dur(ctx),
+            size: sample_size(ctx),
+            flags: sample_flg(ctx),
+            composition_time_offset: sample_cto(ctx),
+        });
+    }
+    let samples = TrunSamples::try_from_rows(rows)
+        .expect("生成したサンプル行は run 全体で Option 有無が揃っている");
     TrunBox {
         data_offset,
         first_sample_flags,
@@ -230,14 +224,14 @@ fn arb_trun_box(ctx: &mut TestCaseContext) -> TrunBox {
     }
 }
 
-/// per-sample `Option` 有無を意図的に不整合にした `TrunBox` を生成する
+/// per-sample `Option` 有無を意図的に不整合にしたサンプル行を生成する
 ///
-/// `arb_trun_box` は run 全体で Option 有無を揃えるので、`TrunBox::encode` に追加された
-/// `validate_sample_option_consistency` 経路（ISO/IEC 14496-12 8.8.8 の `tr_flags` が
-/// run 全体共通であることに由来する不整合検出）を PBT で踏めない。本サンプラーは
+/// `arb_trun_box` は run 全体で Option 有無を揃えるので、`TrunSamples::try_from_rows` の
+/// 不整合検出（ISO/IEC 14496-12 8.8.8 の `tr_flags` が run 全体共通であることに由来する）を
+/// PBT で踏めない。本サンプラーは
 /// 「サンプル数 2〜5、4 フィールド (duration / size / flags / composition_time_offset) の
 /// どれか 1 つで先頭サンプルと後続いずれか 1 サンプルの Option 有無を食い違わせる」入力を作る。
-fn arb_trun_box_inconsistent(ctx: &mut TestCaseContext) -> TrunBox {
+fn arb_trun_rows_inconsistent(ctx: &mut TestCaseContext) -> Vec<TrunSample> {
     let count = noprop::sample_usize_in(ctx, 2..=5);
     let target_field = noprop::sample_usize_in(ctx, 0..4);
     let base_has = noprop::sample_bool(ctx);
@@ -245,8 +239,8 @@ fn arb_trun_box_inconsistent(ctx: &mut TestCaseContext) -> TrunBox {
     let dur = noprop::sample_u32(ctx);
     let sz = noprop::sample_u32(ctx);
     let flg = arb_sample_flags(ctx);
-    // composition_time_offset は version 0 の範囲に絞って cto 側の別 encode エラーを避ける
-    let cto = noprop::sample_u64_in(ctx, 0..=(u32::MAX as u64)) as i64;
+    // try_from_rows は composition_time_offset の範囲を検査しないため任意の i64 を使う
+    let cto = noprop::sample_u64_in(ctx, 0..=u64::MAX) as i64;
 
     // 対象フィールドを Some/None どちらか付けたベースサンプルを作るヘルパー
     let mk_sample = |has_target: bool| -> TrunSample {
@@ -270,11 +264,7 @@ fn arb_trun_box_inconsistent(ctx: &mut TestCaseContext) -> TrunBox {
     let samples: Vec<TrunSample> = (0..count)
         .map(|i| mk_sample(if i == flip_index { !base_has } else { base_has }))
         .collect();
-    TrunBox {
-        data_offset: None,
-        first_sample_flags: None,
-        samples: TrunSamples::PerSample(samples),
-    }
+    samples
 }
 
 /// TrafBox を生成する
@@ -734,9 +724,9 @@ fn trun_box_roundtrip() -> noprop::TestResult {
 
 /// サンプルごとのフィールドがない TrunBox は、件数だけの形式で論理件数を保つ
 ///
-/// 件数だけの形式と、全フィールドが `None` のサンプル行を並べた形式の両方から始める。
-/// どちらもサンプル行を書かずに同じバイト列になり、デコードすると件数だけの形式になること、
-/// 論理件数と `data_offset`、`first_sample_flags` が再エンコードと再デコードを経ても変わらないことを確認する
+/// 全フィールドが `None` の行だけからなる列挙が `try_from_rows` で `CountOnly` に正規化されることと、
+/// 件数だけの形式の論理件数と `data_offset`、`first_sample_flags` が
+/// エンコードと再デコードを経ても変わらないことを確認する
 #[test]
 fn trun_box_without_per_sample_fields_keeps_count() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
@@ -759,31 +749,26 @@ fn trun_box_without_per_sample_fields_keeps_count() -> noprop::TestResult {
             first_sample_flags,
             samples: TrunSamples::CountOnly(count),
         };
-        let empty_rows = TrunBox {
+        let all_none_rows = TrunBox {
             data_offset,
             first_sample_flags,
-            samples: TrunSamples::PerSample(
-                (0..count)
-                    .map(|_| TrunSample {
-                        duration: None,
-                        size: None,
-                        flags: None,
-                        composition_time_offset: None,
-                    })
-                    .collect(),
-            ),
+            samples: TrunSamples::try_from_rows((0..count).map(|_| TrunSample {
+                duration: None,
+                size: None,
+                flags: None,
+                composition_time_offset: None,
+            }))
+            .expect("全フィールド None の行は構築できる"),
         };
+        assert_eq!(
+            all_none_rows.samples,
+            TrunSamples::CountOnly(count),
+            "全フィールド None の行は件数だけの形式に正規化される"
+        );
 
         let encoded = count_only
             .encode_to_vec()
             .expect("Vec への書き込みは失敗しない");
-        // 全フィールドが None のサンプル行は 1 バイトも書かれないため、件数だけの形式と同じバイト列になる
-        assert_eq!(
-            empty_rows
-                .encode_to_vec()
-                .expect("Vec への書き込みは失敗しない"),
-            encoded
-        );
         // 通常ヘッダー 8 バイト、FullBox ヘッダー 4 バイト、sample_count 4 バイトと、
         // data_offset と first_sample_flags（各 4 バイト）だけからなり、サンプル行を含まない
         let expected_len = 16
@@ -811,15 +796,14 @@ fn trun_box_without_per_sample_fields_keeps_count() -> noprop::TestResult {
     Ok(())
 }
 
-/// TrunBox の per-sample Option 不整合入力は encode で InvalidInput になる
+/// TrunSamples の per-sample Option 不整合入力は構築時に InvalidInput になる
 #[test]
-fn trun_box_inconsistent_option_is_invalid_input() -> noprop::TestResult {
+fn trun_samples_inconsistent_option_is_invalid_input() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;
     noprop::Runner::new(seed).run(CASES, |ctx| {
-        let trun = arb_trun_box_inconsistent(ctx);
-        let err = trun
-            .encode_to_vec()
-            .expect_err("per-sample Option 不整合な TrunBox は encode で必ず失敗する");
+        let rows = arb_trun_rows_inconsistent(ctx);
+        let err = TrunSamples::try_from_rows(rows)
+            .expect_err("per-sample Option 不整合なサンプル行は構築で必ず失敗する");
         assert_eq!(
             err.kind,
             ErrorKind::InvalidInput,
@@ -827,8 +811,7 @@ fn trun_box_inconsistent_option_is_invalid_input() -> noprop::TestResult {
             err.kind,
             err.reason,
         );
-        // TrunBox::encode には別の InvalidInput 経路 (cto 範囲外など) もあるため、
-        // validate_sample_option_consistency の特徴的な文言で経路を絞り込む
+        // 不整合検出の特徴的な文言で経路を絞り込む
         assert!(
             err.reason.contains("inconsistent Option presence"),
             "エラーが per-sample Option 整合性チェックの経路から出ていない (reason={})",

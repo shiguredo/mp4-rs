@@ -583,19 +583,20 @@ impl FullBox for TfdtBox {
 /// サンプル情報（サンプル数だけ、またはサンプルごとの値の列）を格納する。
 /// フラグによって存在するフィールドが異なる。
 ///
-/// # 事前条件
+/// # サンプル行の制約
 ///
-/// [`TrunSamples::PerSample`] の各 [`TrunSample`] の per-sample フィールド (`duration` / `size` / `flags` /
-/// `composition_time_offset`) の [`Option`] 有無は run 全体で一致していなければならない
-/// （ISO/IEC 14496-12 8.8.8 の `tr_flags` は run 全体共通のため）。
-/// 不整合な入力に対して [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
-///
-/// また、`first_sample_flags` が `Some` のときは、[`TrunSamples::PerSample`] の各 [`TrunSample`] の
-/// `flags` を `Some` にしてはならない（ISO/IEC 14496-12:2022 8.8.8.1 が
-/// `first-sample-flags-present` と `sample-flags-present` の同時指定を禁じている）。
-/// [`TrunSamples::CountOnly`] と空の [`TrunSamples::PerSample`] はサンプルごとの `flags` を
-/// 持たないため対象外である。この同時指定の [`Encode::encode`] も
+/// [`TrunSamples::PerSample`] が持つ [`TrunSampleColumns`] は、per-sample フィールド (`duration` / `size` /
+/// `flags` / `composition_time_offset`) の列ごとに値を保持し、run 全体で同じフィールドだけを持つ。
+/// ISO/IEC 14496-12:2022 8.8.8 の `tr_flags` は run 全体共通のためである。
+/// 行の [`Option`] 有無が揃っていない入力は [`TrunSamples::try_from_rows`] が構築時に
 /// [`crate::ErrorKind::InvalidInput`] を返す。
+/// [`TrunSamples::PerSample`] は外部から列の長さを変更できないため、encode 時に改めて整合性を検査しない。
+///
+/// また、`first_sample_flags` が `Some` のときは、[`TrunSamples::PerSample`] が `flags` の列を持ってはならない
+/// （ISO/IEC 14496-12:2022 8.8.8.1 が
+/// `first-sample-flags-present` と `sample-flags-present` の同時指定を禁じている）。
+/// [`TrunSamples::CountOnly`] はサンプルごとの `flags` を持たないため対象外である。この同時指定の
+/// [`Encode::encode`] は [`crate::ErrorKind::InvalidInput`] を返す。
 ///
 /// デコードは既存ファイルを読むため、両方のフラグを持つ `trun` を受理し、
 /// サンプルごとの `flags` があればそれを保持する。
@@ -610,7 +611,8 @@ pub struct TrunBox {
 
     /// 最初のサンプルにだけ適用する [`SampleFlags`]
     ///
-    /// このフィールドが `Some` のときは、サンプルごとの [`TrunSample::flags`] を同時に指定できない。
+    /// このフィールドが `Some` のときは、サンプルごとの `flags`（[`TrunSample::flags`]）の列を
+    /// 同時に持てない。
     /// このとき、残りのサンプルのフラグは [`TfhdBox::default_sample_flags`]、次いで
     /// [`crate::boxes::TrexBox::default_sample_flags`] を使う。
     /// `None` のときは、各サンプルの [`TrunSample::flags`] を使い、それがない場合は
@@ -654,91 +656,40 @@ impl TrunBox {
             flags |= Self::FLAG_FIRST_SAMPLE_FLAGS_PRESENT;
         }
         // 件数だけの run は各サンプル行にフィールドがないため、per-sample フラグを立てない
-        let TrunSamples::PerSample(samples) = &self.samples else {
+        let TrunSamples::PerSample(columns) = &self.samples else {
             return flags;
         };
         // per-sample フラグは run 全体共通（ISO/IEC 14496-12 8.8.8）。
-        // どのサンプルかに Some があればフラグを立てる（uses_version_1 と流儀を揃える）。
-        // これで FullBox::full_box_flags 経由で直接呼ばれても決定論的な値を返せる
-        // （不整合入力と first_sample_flags の同時指定は Encode::encode が検証して拒否する）。
-        if samples.iter().any(|s| s.duration.is_some()) {
+        // TrunSampleColumns は存在する列だけを保持するため、列の有無がそのままフラグになる。
+        if columns.duration.is_some() {
             flags |= Self::FLAG_SAMPLE_DURATION_PRESENT;
         }
-        if samples.iter().any(|s| s.size.is_some()) {
+        if columns.size.is_some() {
             flags |= Self::FLAG_SAMPLE_SIZE_PRESENT;
         }
-        if samples.iter().any(|s| s.flags.is_some()) {
+        if columns.flags.is_some() {
             flags |= Self::FLAG_SAMPLE_FLAGS_PRESENT;
         }
-        if samples.iter().any(|s| s.composition_time_offset.is_some()) {
+        if columns.composition_time_offset.is_some() {
             flags |= Self::FLAG_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT;
         }
         flags
     }
 
-    /// 各 per-sample フィールドの `Option` 有無が全サンプルで一致することを検証する
-    ///
-    /// ISO/IEC 14496-12 8.8.8 の trun では duration / size / flags / composition_time_offset の
-    /// 有無フラグ (`tr_flags`) が run 全体で共通のため、サンプルごとに `Some` / `None` が混在する
-    /// 入力は表現できない。不整合なら [`crate::ErrorKind::InvalidInput`] を返す。
-    /// エラー文言には最初に不整合が検出されたサンプル index とフィールド名が含まれる。
-    fn validate_sample_option_consistency(&self) -> Result<()> {
-        // 件数だけの run はサンプル行の値を持たないため、不整合になりえない
-        let TrunSamples::PerSample(samples) = &self.samples else {
-            return Ok(());
-        };
-        let Some(first) = samples.first() else {
-            return Ok(());
-        };
-        let has_duration = first.duration.is_some();
-        let has_size = first.size.is_some();
-        let has_flags = first.flags.is_some();
-        let has_composition_time_offset = first.composition_time_offset.is_some();
-
-        // enumerate() の index は samples 全体（先頭を含む）を基準とする
-        for (index, sample) in samples.iter().enumerate().skip(1) {
-            // どのフィールドで最初に不整合を見つけたかを（先頭側 / 当該サンプル側の Some/None つきで）報告する
-            let mismatch = if sample.duration.is_some() != has_duration {
-                Some(("duration", has_duration, sample.duration.is_some()))
-            } else if sample.size.is_some() != has_size {
-                Some(("size", has_size, sample.size.is_some()))
-            } else if sample.flags.is_some() != has_flags {
-                Some(("flags", has_flags, sample.flags.is_some()))
-            } else if sample.composition_time_offset.is_some() != has_composition_time_offset {
-                Some((
-                    "composition_time_offset",
-                    has_composition_time_offset,
-                    sample.composition_time_offset.is_some(),
-                ))
-            } else {
-                None
-            };
-            if let Some((field, expected_some, got_some)) = mismatch {
-                let presence = |is_some: bool| if is_some { "Some" } else { "None" };
-                return Err(Error::invalid_input(format!(
-                    "TrunBox sample {index} has inconsistent Option presence for {field}: sample 0 is {}, sample {index} is {}",
-                    presence(expected_some),
-                    presence(got_some),
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// `first_sample_flags` とサンプルごとの `flags` が同時に指定されていないことを検証する
+    /// `first_sample_flags` とサンプルごとの `flags` の列が同時に指定されていないことを検証する
     ///
     /// ISO/IEC 14496-12:2022 8.8.8.1 は `first-sample-flags-present` と
     /// `sample-flags-present` の同時指定を禁じている。`first_sample_flags` が `Some` で、
-    /// [`TrunSamples::PerSample`] のいずれかのサンプルの `flags` が `Some` なら
+    /// [`TrunSamples::PerSample`] が `flags` の列を持つなら
     /// [`crate::ErrorKind::InvalidInput`] を返す。
     fn validate_first_sample_flags(&self) -> Result<()> {
         if self.first_sample_flags.is_none() {
             return Ok(());
         }
-        let TrunSamples::PerSample(samples) = &self.samples else {
+        let TrunSamples::PerSample(columns) = &self.samples else {
             return Ok(());
         };
-        if samples.iter().any(|sample| sample.flags.is_some()) {
+        if columns.flags.is_some() {
             return Err(Error::invalid_input(
                 "TrunBox cannot specify both first_sample_flags and per-sample flags",
             ));
@@ -757,9 +708,10 @@ impl TrunBox {
         match &self.samples {
             // 件数だけの run は composition_time_offset を持たないため、version 0 で表現できる
             TrunSamples::CountOnly(_) => false,
-            TrunSamples::PerSample(samples) => samples
-                .iter()
-                .any(|s| s.composition_time_offset.is_some_and(|offset| offset < 0)),
+            TrunSamples::PerSample(columns) => columns
+                .composition_time_offset
+                .as_ref()
+                .is_some_and(|offsets| offsets.iter().any(|offset| *offset < 0)),
         }
     }
 }
@@ -767,8 +719,7 @@ impl TrunBox {
 impl Encode for TrunBox {
     fn encode(&self, buf: &mut [u8]) -> Result<usize> {
         // FullBoxHeader 書き込み時に compute_flags() が呼ばれるため、
-        // 不整合入力と first_sample_flags の同時指定ではヘッダへ不正フラグを書く前に検証して拒否する。
-        self.validate_sample_option_consistency()?;
+        // first_sample_flags と per-sample flags の同時指定ではヘッダへ不正フラグを書く前に検証して拒否する。
         self.validate_first_sample_flags()?;
 
         let header = BoxHeader::new_variable_size(Self::TYPE);
@@ -780,11 +731,11 @@ impl Encode for TrunBox {
         // sample_count
         let (sample_count, samples) = match &self.samples {
             // 件数だけの run はサンプル行を書かない（各行にフィールドがないため）
-            TrunSamples::CountOnly(sample_count) => (*sample_count, &[][..]),
-            TrunSamples::PerSample(samples) => {
-                let sample_count = u32::try_from(samples.len())
+            TrunSamples::CountOnly(sample_count) => (*sample_count, None),
+            TrunSamples::PerSample(columns) => {
+                let sample_count = u32::try_from(columns.len())
                     .map_err(|_| Error::invalid_data("TrunBox sample count exceeds u32::MAX"))?;
-                (sample_count, samples.as_slice())
+                (sample_count, Some(columns))
             }
         };
         offset += sample_count.encode(&mut buf[offset..])?;
@@ -798,38 +749,49 @@ impl Encode for TrunBox {
 
         let version = self.full_box_version();
 
-        for sample in samples {
-            if flags & Self::FLAG_SAMPLE_DURATION_PRESENT != 0 {
-                offset += sample.duration.unwrap_or(0).encode(&mut buf[offset..])?;
-            }
-            if flags & Self::FLAG_SAMPLE_SIZE_PRESENT != 0 {
-                offset += sample.size.unwrap_or(0).encode(&mut buf[offset..])?;
-            }
-            if flags & Self::FLAG_SAMPLE_FLAGS_PRESENT != 0 {
-                offset += sample
-                    .flags
-                    .unwrap_or(SampleFlags::empty())
-                    .encode(&mut buf[offset..])?;
-            }
-            if flags & Self::FLAG_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT != 0 {
-                // ISO/IEC 14496-12 8.8.8: version 0 は unsigned 32-bit、version 1 は signed 32-bit で
-                // sample_composition_time_offset を書き出す。範囲外は「そもそも trun に書けない値」なので
-                // Encode 時点で invalid_input として弾き、境界検証を trun encode に一本化する。
-                let cto = sample.composition_time_offset.unwrap_or(0);
-                if version == 1 {
-                    let cto = i32::try_from(cto).map_err(|_| {
-                        Error::invalid_input(format!(
-                            "trun version 1 requires composition_time_offset to be in i32 range, got {cto}"
-                        ))
-                    })?;
-                    offset += cto.encode(&mut buf[offset..])?;
-                } else {
-                    let cto = u32::try_from(cto).map_err(|_| {
-                        Error::invalid_input(format!(
-                            "trun version 0 requires composition_time_offset to be in u32 range, got {cto}"
-                        ))
-                    })?;
-                    offset += cto.encode(&mut buf[offset..])?;
+        // 件数だけの run は行を走査しない
+        if let Some(columns) = samples {
+            for sample in columns.iter() {
+                if flags & Self::FLAG_SAMPLE_DURATION_PRESENT != 0 {
+                    offset += sample
+                        .duration
+                        .expect("bug: duration column is present")
+                        .encode(&mut buf[offset..])?;
+                }
+                if flags & Self::FLAG_SAMPLE_SIZE_PRESENT != 0 {
+                    offset += sample
+                        .size
+                        .expect("bug: size column is present")
+                        .encode(&mut buf[offset..])?;
+                }
+                if flags & Self::FLAG_SAMPLE_FLAGS_PRESENT != 0 {
+                    offset += sample
+                        .flags
+                        .expect("bug: flags column is present")
+                        .encode(&mut buf[offset..])?;
+                }
+                if flags & Self::FLAG_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT != 0 {
+                    // ISO/IEC 14496-12 8.8.8: version 0 は unsigned 32-bit、version 1 は signed 32-bit で
+                    // sample_composition_time_offset を書き出す。範囲外は「そもそも trun に書けない値」なので
+                    // Encode 時点で invalid_input として弾き、境界検証を trun encode に一本化する。
+                    let cto = sample
+                        .composition_time_offset
+                        .expect("bug: composition_time_offset column is present");
+                    if version == 1 {
+                        let cto = i32::try_from(cto).map_err(|_| {
+                            Error::invalid_input(format!(
+                                "trun version 1 requires composition_time_offset to be in i32 range, got {cto}"
+                            ))
+                        })?;
+                        offset += cto.encode(&mut buf[offset..])?;
+                    } else {
+                        let cto = u32::try_from(cto).map_err(|_| {
+                            Error::invalid_input(format!(
+                                "trun version 0 requires composition_time_offset to be in u32 range, got {cto}"
+                            ))
+                        })?;
+                        offset += cto.encode(&mut buf[offset..])?;
+                    }
                 }
             }
         }
@@ -886,9 +848,9 @@ impl Decode for TrunBox {
             let samples = if bytes_per_sample == 0 || sample_count == 0 {
                 // 各サンプル行にフィールドがない場合と、行が 0 個の場合は、サンプル数だけを保持する。
                 // 行を実体化しないので、ボックスのメモリはサンプル数に比例しない。
-                // ISO/IEC 14496-12:2015 の 8.8.8 では行の内容が tr_flags だけで決まるため、
+                // ISO/IEC 14496-12:2022 8.8.8 では行の内容が tr_flags だけで決まるため、
                 // 行にフィールドがない場合のサンプル数は trun や moof のバイト長からは制約されない。
-                // なお、ここでの扱いは ISO/IEC 14496-12:2015 に基づくものであり、将来の改訂で変わる可能性がある。
+                // なお、ここでの扱いは ISO/IEC 14496-12:2022 に基づくものであり、将来の改訂で変わる可能性がある。
                 //
                 // 上限の値は、行を実体化していたときの受理範囲を変えないために残しているもので、
                 // 仕様から決まる値ではない。trun 1 つあたりの受理範囲であり、デマルチプレクサーは
@@ -911,48 +873,63 @@ impl Decode for TrunBox {
                     ));
                 }
 
-                let mut samples = Vec::new();
+                let sample_count = usize::try_from(sample_count)
+                    .map_err(|_| Error::invalid_data("TrunBox sample_count exceeds usize::MAX"))?;
+
+                // 存在する列だけ、行数分の領域を確保する。
+                // 一時的に全行の TrunSample を作らず、列へ直接読み込む。
+                let mut duration = if flags & Self::FLAG_SAMPLE_DURATION_PRESENT != 0 {
+                    Some(try_reserve_trun_column::<u32>(sample_count)?)
+                } else {
+                    None
+                };
+                let mut size = if flags & Self::FLAG_SAMPLE_SIZE_PRESENT != 0 {
+                    Some(try_reserve_trun_column::<u32>(sample_count)?)
+                } else {
+                    None
+                };
+                let mut sample_flags = if flags & Self::FLAG_SAMPLE_FLAGS_PRESENT != 0 {
+                    Some(try_reserve_trun_column::<SampleFlags>(sample_count)?)
+                } else {
+                    None
+                };
+                let mut composition_time_offset =
+                    if flags & Self::FLAG_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT != 0 {
+                        Some(try_reserve_trun_column::<i64>(sample_count)?)
+                    } else {
+                        None
+                    };
+
                 for _ in 0..sample_count {
-                    let duration = if flags & Self::FLAG_SAMPLE_DURATION_PRESENT != 0 {
-                        Some(u32::decode_at(payload, &mut offset)?)
-                    } else {
-                        None
-                    };
-
-                    let size = if flags & Self::FLAG_SAMPLE_SIZE_PRESENT != 0 {
-                        Some(u32::decode_at(payload, &mut offset)?)
-                    } else {
-                        None
-                    };
-
-                    let sample_flags = if flags & Self::FLAG_SAMPLE_FLAGS_PRESENT != 0 {
-                        Some(SampleFlags::decode_at(payload, &mut offset)?)
-                    } else {
-                        None
-                    };
-
-                    // ISO/IEC 14496-12 8.8.8 では version 0 の sample_composition_time_offset は
-                    // unsigned 32-bit（`0..=u32::MAX`）、version 1 は signed 32-bit（`i32::MIN..=i32::MAX`）。
-                    // どちらの版も同じ Rust 型で表現できるよう、内部保持は i64 とする。
-                    let composition_time_offset =
-                        if flags & Self::FLAG_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT != 0 {
-                            if version == 1 {
-                                Some(i64::from(i32::decode_at(payload, &mut offset)?))
-                            } else {
-                                Some(i64::from(u32::decode_at(payload, &mut offset)?))
-                            }
+                    if let Some(column) = &mut duration {
+                        column.push(u32::decode_at(payload, &mut offset)?);
+                    }
+                    if let Some(column) = &mut size {
+                        column.push(u32::decode_at(payload, &mut offset)?);
+                    }
+                    if let Some(column) = &mut sample_flags {
+                        column.push(SampleFlags::decode_at(payload, &mut offset)?);
+                    }
+                    if let Some(column) = &mut composition_time_offset {
+                        // ISO/IEC 14496-12 8.8.8 では version 0 の sample_composition_time_offset は
+                        // unsigned 32-bit（`0..=u32::MAX`）、version 1 は signed 32-bit（`i32::MIN..=i32::MAX`）。
+                        // どちらの版も同じ Rust 型で表現できるよう、内部保持は i64 とする。
+                        let value = if version == 1 {
+                            i64::from(i32::decode_at(payload, &mut offset)?)
                         } else {
-                            None
+                            i64::from(u32::decode_at(payload, &mut offset)?)
                         };
-
-                    samples.push(TrunSample {
-                        duration,
-                        size,
-                        flags: sample_flags,
-                        composition_time_offset,
-                    });
+                        column.push(value);
+                    }
                 }
-                TrunSamples::PerSample(samples)
+
+                TrunSamples::PerSample(TrunSampleColumns::new(
+                    sample_count,
+                    duration,
+                    size,
+                    sample_flags,
+                    composition_time_offset,
+                ))
             };
 
             Ok((
@@ -989,24 +966,28 @@ impl FullBox for TrunBox {
 
 /// [`TrunBox`] に含まれるサンプル情報
 ///
-/// ISO/IEC 14496-12:2015 の 8.8.8 では、`trun` の各サンプル行に含まれるフィールドは
+/// ISO/IEC 14496-12:2022 8.8.8 では、`trun` の各サンプル行に含まれるフィールドは
 /// run 全体に共通の `tr_flags` で決まり、行にフィールドが 1 つもないこともある。
 /// その場合は行の値を持たず、サンプル数だけを [`TrunSamples::CountOnly`] で保持する。
-/// なお、ここでの扱いは ISO/IEC 14496-12:2015 に基づくものであり、将来の改訂で変わる可能性がある。
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 に基づくものであり、将来の改訂で変わる可能性がある。
 ///
 /// # エンコードとデコード
 ///
-/// - 全フィールドが `None` の [`TrunSamples::PerSample`]（空の配列を含む）は、同じ件数の
-///   [`TrunSamples::CountOnly`] と同じバイト列にエンコードされる。そのため、そのような
-///   [`TrunSamples::PerSample`] はエンコードしてデコードすると [`TrunSamples::CountOnly`] になり、
-///   元の値とは等しくならない
+/// - 全行の全フィールドが `None` のサンプル行の列挙は、[`TrunSamples::try_from_rows`] が
+///   [`TrunSamples::CountOnly`] に正規化する。空の列挙も [`TrunSamples::CountOnly`] 0 になる。
+///   そのため、全行の全フィールドが `None` の行の列挙を
+///   [`TrunSamples::PerSample`] として保持することはない
 /// - デコードは、`tr_flags` にサンプルごとのフィールドのフラグが 1 つも立っていない `trun` と、
 ///   `sample_count` が 0 の `trun` に対して [`TrunSamples::CountOnly`] を返し、
 ///   それ以外の `trun` に対して [`TrunSamples::PerSample`] を返す
 /// - デコードは、サンプルごとのフィールドのフラグが 1 つも立っていない `trun` の `sample_count` が
-///   16,777,216 を超える場合に
-///   [`crate::ErrorKind::InvalidData`] を返す。エンコードはこの上限を検査しないため、上限を超える件数の
-///   [`TrunSamples::CountOnly`] をエンコードしたバイト列は、このクレートではデコードできない
+///   16,777,216 を超える場合に [`crate::ErrorKind::InvalidData`] を返す。この上限は
+///   [`TrunSamples::CountOnly`] になる形式だけに適用し、エンコードはこの上限を検査しない。
+///   そのため、上限を超える件数の [`TrunSamples::CountOnly`] をエンコードしたバイト列は、
+///   このクレートではデコードできない
+/// - デコードは、サンプル行の列を確保する前に残りのペイロードに収まることを確認し、
+///   残りのペイロードに収まらない場合、要素数と要素幅から計算した容量を表現できない場合、
+///   列の領域を確保できない場合も [`crate::ErrorKind::InvalidData`] を返す
 /// - この上限は `trun` 1 つあたりの受理範囲であり、[`crate::demux::Fmp4SegmentDemuxer`] と
 ///   [`crate::demux::Fmp4FileDemuxer`] が 1 回に処理するメディアセグメントから展開するサンプルの
 ///   総数を、入力の長さ（前者は `data` のバイト数、後者は `moof` 先頭から `mdat` 末尾までの
@@ -1028,14 +1009,299 @@ pub enum TrunSamples {
 
     /// サンプル行の値の列
     ///
-    /// 各要素の per-sample フィールドの [`Option`] の有無は揃える必要がある（[`TrunBox`] の「事前条件」を参照）
-    PerSample(Vec<TrunSample>),
+    /// [`TrunSampleColumns`] が存在するフィールドの列だけを保持する。
+    /// 1 列以上を持ち、各列の長さは同じ正の行数である。
+    /// [`TrunSamples::try_from_rows`] で構築する。
+    PerSample(TrunSampleColumns),
+}
+
+impl TrunSamples {
+    /// [`TrunSample`] の列挙からサンプル情報を構築する
+    ///
+    /// 空の列挙と、全行の全フィールドが `None` の列挙は [`TrunSamples::CountOnly`] に正規化する。
+    /// 行間の有無が一致する列挙は [`TrunSamples::PerSample`] にする。
+    ///
+    /// 行間で per-sample フィールドの [`Option`] 有無が一致しない場合は
+    /// [`crate::ErrorKind::InvalidInput`] を返す。エラー理由には最初の不一致位置とフィールド名が含まれる。
+    /// 件数が `u32::MAX` を超える場合は [`crate::ErrorKind::InvalidData`] を返す。
+    /// per-sample フィールドの有無が run 全体で一致する必要があるのは、ISO/IEC 14496-12:2022 8.8.8 の
+    /// `tr_flags` が run 全体で共通であるためであり、将来の改訂で変わる可能性がある。
+    /// `composition_time_offset` の version ごとの範囲検査は encode で行う。
+    pub fn try_from_rows<I>(rows: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = TrunSample>,
+    {
+        let mut rows = rows.into_iter();
+        let Some(first) = rows.next() else {
+            return Ok(Self::CountOnly(0));
+        };
+
+        let has_duration = first.duration.is_some();
+        let has_size = first.size.is_some();
+        let has_flags = first.flags.is_some();
+        let has_composition_time_offset = first.composition_time_offset.is_some();
+
+        // 先頭行にフィールドがない場合は、全行にフィールドがないときだけ件数だけの形式にする
+        if !has_duration && !has_size && !has_flags && !has_composition_time_offset {
+            let mut sample_count = 1u32;
+            for (offset, row) in rows.enumerate() {
+                let index = offset + 1;
+                let mismatch = if row.duration.is_some() {
+                    Some("duration")
+                } else if row.size.is_some() {
+                    Some("size")
+                } else if row.flags.is_some() {
+                    Some("flags")
+                } else if row.composition_time_offset.is_some() {
+                    Some("composition_time_offset")
+                } else {
+                    None
+                };
+                if let Some(field) = mismatch {
+                    return Err(inconsistent_option_presence_error(
+                        index, field, false, true,
+                    ));
+                }
+                sample_count = sample_count.checked_add(1).ok_or_else(|| {
+                    Error::invalid_data("TrunSamples sample count exceeds u32::MAX")
+                })?;
+            }
+            return Ok(Self::CountOnly(sample_count));
+        }
+
+        // 存在する列だけを確保する
+        let mut duration = has_duration.then(Vec::new);
+        let mut size = has_size.then(Vec::new);
+        let mut flags = has_flags.then(Vec::new);
+        let mut composition_time_offset = has_composition_time_offset.then(Vec::new);
+
+        let mut sample_count = 0u32;
+        for (index, row) in core::iter::once(first).chain(rows).enumerate() {
+            if index > 0 {
+                // どのフィールドで最初に不整合を見つけたかを（先頭側 / 当該サンプル側の Some/None つきで）報告する
+                let mismatch = if row.duration.is_some() != has_duration {
+                    Some(("duration", has_duration, row.duration.is_some()))
+                } else if row.size.is_some() != has_size {
+                    Some(("size", has_size, row.size.is_some()))
+                } else if row.flags.is_some() != has_flags {
+                    Some(("flags", has_flags, row.flags.is_some()))
+                } else if row.composition_time_offset.is_some() != has_composition_time_offset {
+                    Some((
+                        "composition_time_offset",
+                        has_composition_time_offset,
+                        row.composition_time_offset.is_some(),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((field, expected_some, got_some)) = mismatch {
+                    return Err(inconsistent_option_presence_error(
+                        index,
+                        field,
+                        expected_some,
+                        got_some,
+                    ));
+                }
+            }
+
+            // 行数を u32 に収める。u32::MAX 行を超える入力は表現できない
+            if sample_count == u32::MAX {
+                return Err(Error::invalid_data(
+                    "TrunSamples sample count exceeds u32::MAX",
+                ));
+            }
+            sample_count += 1;
+
+            if let Some(column) = &mut duration {
+                column.push(
+                    row.duration
+                        .expect("bug: Option presence is consistent across rows"),
+                );
+            }
+            if let Some(column) = &mut size {
+                column.push(
+                    row.size
+                        .expect("bug: Option presence is consistent across rows"),
+                );
+            }
+            if let Some(column) = &mut flags {
+                column.push(
+                    row.flags
+                        .expect("bug: Option presence is consistent across rows"),
+                );
+            }
+            if let Some(column) = &mut composition_time_offset {
+                column.push(
+                    row.composition_time_offset
+                        .expect("bug: Option presence is consistent across rows"),
+                );
+            }
+        }
+
+        let sample_count = usize::try_from(sample_count)
+            .map_err(|_| Error::invalid_data("TrunSamples sample count exceeds usize::MAX"))?;
+        Ok(Self::PerSample(TrunSampleColumns::new(
+            sample_count,
+            duration,
+            size,
+            flags,
+            composition_time_offset,
+        )))
+    }
+}
+
+/// サンプル行の `Option` 有無の不整合を表すエラーを作る
+///
+/// エラー理由には最初に不整合が見つかったサンプル index とフィールド名、
+/// 先頭サンプルと当該サンプルの `Some` / `None` を含める。
+fn inconsistent_option_presence_error(
+    index: usize,
+    field: &str,
+    expected_some: bool,
+    got_some: bool,
+) -> Error {
+    let presence = |is_some: bool| if is_some { "Some" } else { "None" };
+    Error::invalid_input(format!(
+        "TrunSamples sample {index} has inconsistent Option presence for {field}: sample 0 is {}, sample {index} is {}",
+        presence(expected_some),
+        presence(got_some),
+    ))
+}
+
+/// サンプル行の列 1 つ分の領域を、行数分だけ確保する
+///
+/// 要素数と要素幅の積が `usize` で表現できない場合は
+/// [`crate::ErrorKind::InvalidData`] を返す。領域を確保できない場合も同じくエラーにする。
+/// 呼び出し側は残りのペイロード検査を先に行っており、確保する行数は残りのペイロードに収まる
+/// 行数以下に制約される。要素幅の違いにより、確保するバイト数は入力サイズの最大 2 倍になる。
+/// 行にないフィールドの領域を確保しないため、存在する列だけを正確な容量で予約する。
+fn try_reserve_trun_column<T>(sample_count: usize) -> Result<Vec<T>> {
+    let capacity_bytes = sample_count
+        .checked_mul(core::mem::size_of::<T>())
+        .ok_or_else(|| {
+            Error::invalid_data("TrunSamples per-sample column capacity exceeds usize::MAX")
+        })?;
+    let mut column = Vec::new();
+    column.try_reserve_exact(sample_count).map_err(|_| {
+        Error::invalid_data(format!(
+            "TrunSamples failed to reserve per-sample column capacity of {capacity_bytes} bytes"
+        ))
+    })?;
+    Ok(column)
+}
+
+/// [`TrunSamples::PerSample`] のサンプル行を、存在するフィールドごとの列として保持する
+///
+/// ISO/IEC 14496-12:2022 8.8.8 の `tr_flags` は run 全体で共通のため、サンプル行は
+/// `duration` / `size` / `flags` / `composition_time_offset` のうち同じフィールドだけを持つ。
+/// この型は存在する列だけを保持し、各行にないフィールドのための領域を持たない。
+///
+/// 1 列以上を持ち、存在する列はすべて同じ正の行数を持つ。
+/// 列は非公開で、外部から長さを変更できない。行数は [`TrunSampleColumns::len`]、
+/// 各行の値は [`TrunSampleColumns::iter`] で取得できる。
+/// [`TrunSamples::try_from_rows`] で構築した [`TrunSamples::PerSample`] の
+/// ペイロードとして取得できる。
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 8.8.8 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TrunSampleColumns {
+    /// 行数（1 以上）
+    sample_count: usize,
+
+    /// `duration` の列
+    duration: Option<Vec<u32>>,
+
+    /// `size` の列
+    size: Option<Vec<u32>>,
+
+    /// `flags` の列
+    flags: Option<Vec<SampleFlags>>,
+
+    /// `composition_time_offset` の列
+    composition_time_offset: Option<Vec<i64>>,
+}
+
+impl TrunSampleColumns {
+    /// 列から [`TrunSampleColumns`] を構築する（クレート内部用）
+    ///
+    /// 呼び出し側が「1 列以上」「各列の長さが `sample_count` と一致」「`sample_count` が正」という
+    /// 不変条件を満たしていることを前提にする。
+    pub(crate) fn new(
+        sample_count: usize,
+        duration: Option<Vec<u32>>,
+        size: Option<Vec<u32>>,
+        flags: Option<Vec<SampleFlags>>,
+        composition_time_offset: Option<Vec<i64>>,
+    ) -> Self {
+        debug_assert!(sample_count > 0, "bug: sample_count must be positive");
+        debug_assert!(
+            duration.is_some()
+                || size.is_some()
+                || flags.is_some()
+                || composition_time_offset.is_some(),
+            "bug: at least one column must be present"
+        );
+        debug_assert!(
+            duration
+                .as_ref()
+                .is_none_or(|column| column.len() == sample_count),
+            "bug: duration column length must equal sample_count"
+        );
+        debug_assert!(
+            size.as_ref()
+                .is_none_or(|column| column.len() == sample_count),
+            "bug: size column length must equal sample_count"
+        );
+        debug_assert!(
+            flags
+                .as_ref()
+                .is_none_or(|column| column.len() == sample_count),
+            "bug: flags column length must equal sample_count"
+        );
+        debug_assert!(
+            composition_time_offset
+                .as_ref()
+                .is_none_or(|column| column.len() == sample_count),
+            "bug: composition_time_offset column length must equal sample_count"
+        );
+        Self {
+            sample_count,
+            duration,
+            size,
+            flags,
+            composition_time_offset,
+        }
+    }
+
+    /// サンプル行の件数を返す
+    ///
+    /// この型は常に 1 行以上を持つため、返り値は常に 1 以上である。
+    // この型は 1 列以上と正の行数を持ち、空の状態を表せないため is_empty は提供しない
+    #[expect(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.sample_count
+    }
+
+    /// 各行の [`TrunSample`] を先頭から順に返す
+    pub fn iter(&self) -> impl Iterator<Item = TrunSample> + '_ {
+        let duration = self.duration.as_deref();
+        let size = self.size.as_deref();
+        let flags = self.flags.as_deref();
+        let composition_time_offset = self.composition_time_offset.as_deref();
+        (0..self.sample_count).map(move |index| TrunSample {
+            duration: duration.map(|column| column[index]),
+            size: size.map(|column| column[index]),
+            flags: flags.map(|column| column[index]),
+            composition_time_offset: composition_time_offset.map(|column| column[index]),
+        })
+    }
 }
 
 /// [`TrunSamples::PerSample`] の 1 サンプル分のサンプル情報
 ///
 /// per-sample フィールドの [`Option`] 有無は run 全体で一致していなければならない
-/// （詳細は [`TrunBox`] の「事前条件」を参照）。
+/// （詳細は [`TrunBox`] の「サンプル行の制約」を参照）。
+/// [`TrunSamples::try_from_rows`] で構築するとき、行間で有無が一致しない入力は拒否される。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TrunSample {
     /// このサンプルの尺（media timescale 単位）。省略時は
@@ -1049,7 +1315,7 @@ pub struct TrunSample {
     /// このサンプルの [`SampleFlags`]。省略時は既定値（[`TfhdBox::default_sample_flags`] 等）を使う
     ///
     /// [`TrunBox::first_sample_flags`] が `Some` のときは `Some` にできない
-    /// （[`TrunBox`] の「事前条件」を参照）。
+    /// （[`TrunBox`] の「サンプル行の制約」を参照）。
     pub flags: Option<SampleFlags>,
 
     /// このサンプルの CTS - DTS（media timescale 単位）
@@ -2378,4 +2644,216 @@ fn decode_variable_uint(buf: &[u8], offset: &mut usize, byte_count: u8) -> Resul
     };
 
     Ok(value)
+}
+
+#[cfg(test)]
+mod trun_column_capacity_tests {
+    use super::*;
+
+    /// 固定のサンプル行パターン（最大 16 バイト）
+    ///
+    /// encode の実装を通さずに decode 入力を組み立てるため、サンプル行のバイト列は
+    /// この固定パターンを繰り返したものから切り出す
+    const FIXED_ROW_PATTERN: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x30, 0x31, 0x32,
+        0x33,
+    ];
+
+    /// 4,097 行分の固定サンプル行バイト列を返す
+    fn fixed_payload() -> Vec<u8> {
+        let mut payload = Vec::new();
+        for _ in 0..4_097 {
+            payload.extend_from_slice(&FIXED_ROW_PATTERN);
+        }
+        payload
+    }
+
+    /// フィールドの有無と行数から、encode を通さずに trun のバイト列を組み立てる
+    ///
+    /// `sample_count` より後ろには、固定パターンから `sample_count × 行のバイト数` 分を切り出して並べる
+    fn fixed_trun_bytes(
+        has_duration: bool,
+        has_size: bool,
+        has_flags: bool,
+        has_cto: bool,
+        sample_count: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut flags = 0u32;
+        if has_duration {
+            flags |= TrunBox::FLAG_SAMPLE_DURATION_PRESENT;
+        }
+        if has_size {
+            flags |= TrunBox::FLAG_SAMPLE_SIZE_PRESENT;
+        }
+        if has_flags {
+            flags |= TrunBox::FLAG_SAMPLE_FLAGS_PRESENT;
+        }
+        if has_cto {
+            flags |= TrunBox::FLAG_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT;
+        }
+        let bytes_per_sample = 4
+            * (usize::from(has_duration)
+                + usize::from(has_size)
+                + usize::from(has_flags)
+                + usize::from(has_cto));
+        let payload_len = usize::try_from(sample_count)
+            .expect("テストのサンプル数は usize に収まる")
+            * bytes_per_sample;
+        // 通常ヘッダー 8 バイト、FullBox ヘッダー 4 バイト、sample_count 4 バイト
+        let size = u32::try_from(16 + payload_len).expect("テストの trun サイズは u32 に収まる");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&size.to_be_bytes());
+        bytes.extend_from_slice(b"trun");
+        // version 0 なので、FullBox ヘッダーの 4 バイトは tr_flags の値そのものになる
+        bytes.extend_from_slice(&flags.to_be_bytes());
+        bytes.extend_from_slice(&sample_count.to_be_bytes());
+        bytes.extend_from_slice(&payload[..payload_len]);
+        bytes
+    }
+
+    /// 復号直後の各列の容量の合計が、存在する列の行数と要素幅の積に一致すること
+    ///
+    /// 4 フィールドの有無 16 通りと行数 0 / 1 / 4,096 / 4,097 の組み合わせを固定入力で確認する。
+    /// 列の管理情報とアロケーターの内部領域は含めない。
+    #[test]
+    fn decoded_columns_reserve_only_present_fields() {
+        assert_eq!(
+            core::mem::size_of::<SampleFlags>(),
+            4,
+            "SampleFlags は 4 バイトである"
+        );
+        let payload = fixed_payload();
+        for field_bits in 0..16u32 {
+            let has_duration = field_bits & 1 != 0;
+            let has_size = field_bits & 2 != 0;
+            let has_flags = field_bits & 4 != 0;
+            let has_cto = field_bits & 8 != 0;
+            let present_columns = usize::from(has_duration)
+                + usize::from(has_size)
+                + usize::from(has_flags)
+                + usize::from(has_cto);
+            for sample_count in [0u32, 1, 4_096, 4_097] {
+                let bytes = fixed_trun_bytes(
+                    has_duration,
+                    has_size,
+                    has_flags,
+                    has_cto,
+                    sample_count,
+                    &payload,
+                );
+                let (decoded, size) =
+                    TrunBox::decode(&bytes).expect("固定入力の trun のデコードに失敗した");
+                assert_eq!(size, bytes.len(), "消費バイト数が入力の長さと一致しない");
+                let row_count =
+                    usize::try_from(sample_count).expect("テストのサンプル数は usize に収まる");
+
+                // 0 件と、サンプル行にフィールドがない場合は件数だけの形式になり、列を確保しない
+                if row_count == 0 || present_columns == 0 {
+                    match &decoded.samples {
+                        TrunSamples::CountOnly(count) => {
+                            assert_eq!(
+                                *count, sample_count,
+                                "件数だけの形式のサンプル数が一致しない"
+                            );
+                        }
+                        TrunSamples::PerSample(_) => {
+                            panic!("件数だけの形式を期待したが、サンプル行の列が返った")
+                        }
+                    }
+                    continue;
+                }
+
+                let TrunSamples::PerSample(columns) = &decoded.samples else {
+                    panic!("サンプル行の列を期待したが、件数だけの形式が返った");
+                };
+                assert_eq!(
+                    columns.len(),
+                    row_count,
+                    "列の行数が sample_count と一致しない"
+                );
+                assert_eq!(
+                    columns.duration.is_some(),
+                    has_duration,
+                    "duration 列の有無が入力のフラグと一致しない"
+                );
+                assert_eq!(
+                    columns.size.is_some(),
+                    has_size,
+                    "size 列の有無が入力のフラグと一致しない"
+                );
+                assert_eq!(
+                    columns.flags.is_some(),
+                    has_flags,
+                    "flags 列の有無が入力のフラグと一致しない"
+                );
+                assert_eq!(
+                    columns.composition_time_offset.is_some(),
+                    has_cto,
+                    "composition_time_offset 列の有無が入力のフラグと一致しない"
+                );
+
+                // 列の管理情報とアロケーターの内部領域は含めず、要素領域だけを合計する
+                let mut allocated_bytes = 0usize;
+                if let Some(column) = &columns.duration {
+                    assert_eq!(column.len(), row_count, "duration 列の長さが一致しない");
+                    allocated_bytes += column.capacity() * core::mem::size_of::<u32>();
+                }
+                if let Some(column) = &columns.size {
+                    assert_eq!(column.len(), row_count, "size 列の長さが一致しない");
+                    allocated_bytes += column.capacity() * core::mem::size_of::<u32>();
+                }
+                if let Some(column) = &columns.flags {
+                    assert_eq!(column.len(), row_count, "flags 列の長さが一致しない");
+                    allocated_bytes += column.capacity() * core::mem::size_of::<SampleFlags>();
+                }
+                if let Some(column) = &columns.composition_time_offset {
+                    assert_eq!(
+                        column.len(),
+                        row_count,
+                        "composition_time_offset 列の長さが一致しない"
+                    );
+                    allocated_bytes += column.capacity() * core::mem::size_of::<i64>();
+                }
+
+                // 最初の 3 フィールド（duration / size / flags）のうち存在する数を k、
+                // composition_time_offset の有無を t として、N × (4k + 8t) バイトになる
+                let k = usize::from(has_duration) + usize::from(has_size) + usize::from(has_flags);
+                let t = usize::from(has_cto);
+                let expected_bytes = row_count * (4 * k + 8 * t);
+                assert_eq!(
+                    allocated_bytes, expected_bytes,
+                    "フィールドの有無 {field_bits:04b}、行数 {row_count} の列の容量が一致しない"
+                );
+            }
+        }
+    }
+
+    /// 列の要素数と要素幅の積が `usize` を超える場合は `InvalidData` を返すこと
+    #[test]
+    fn column_capacity_overflow_is_invalid_data() {
+        let sample_count = usize::MAX / core::mem::size_of::<i64>() + 1;
+        let err = try_reserve_trun_column::<i64>(sample_count)
+            .expect_err("容量計算がオーバーフローする列の確保が成功してしまった");
+        assert_eq!(err.kind, crate::ErrorKind::InvalidData);
+        assert!(
+            err.reason.contains("capacity exceeds usize::MAX"),
+            "容量オーバーフローのエラー理由が異なる (reason={})",
+            err.reason
+        );
+    }
+
+    /// 要素数と要素幅の積は表せるが `Vec` の確保上限を超える場合は `InvalidData` を返すこと
+    #[test]
+    fn column_reserve_failure_is_invalid_data() {
+        let sample_count = (isize::MAX as usize) / core::mem::size_of::<i64>() + 1;
+        let err = try_reserve_trun_column::<i64>(sample_count)
+            .expect_err("Vec の確保上限を超える列の確保が成功してしまった");
+        assert_eq!(err.kind, crate::ErrorKind::InvalidData);
+        assert!(
+            err.reason.contains("failed to reserve"),
+            "確保失敗のエラー理由が異なる (reason={})",
+            err.reason
+        );
+    }
 }

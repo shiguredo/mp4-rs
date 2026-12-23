@@ -66,7 +66,8 @@ use crate::{
         SampleEncryptionInfo, SampleEntry, SbgpBox, SbgpEntry, SeigEntry, SencBox, SencSample,
         SgpdBox, SgpdEntry, SidxBox, SidxReference, SmhdBox, StblBox, StcoBox, SthdBox, StscBox,
         StsdBox, StssBox, StszBox, SttsBox, StypBox, TencBox, TfdtBox, TfhdBox, TfraBox, TfraEntry,
-        TkhdBox, TrafBox, TrakBox, TrexBox, TrunBox, TrunSample, TrunSamples, UnknownBox, VmhdBox,
+        TkhdBox, TrafBox, TrakBox, TrexBox, TrunBox, TrunSampleColumns, TrunSamples, UnknownBox,
+        VmhdBox,
     },
     boxes_cenc::SEIG_GROUPING_TYPE,
     boxes_moov_tree::EdtsBox,
@@ -1679,31 +1680,35 @@ impl Fmp4SegmentMuxer {
                 .iter()
                 .any(|sample| sample.composition_time_offset.is_some());
 
-            let trun_samples: Vec<TrunSample> = resolved_track
-                .samples
-                .iter()
-                .map(|sample| -> Result<TrunSample, MuxError> {
-                    Ok(TrunSample {
-                        duration: Some(sample.duration),
-                        size: Some(u32::try_from(sample.data_size).map_err(|_| {
-                            MuxError::EncodeError(Error::invalid_data(
-                                "sample data size exceeds u32::MAX",
-                            ))
-                        })?),
-                        flags: Some(build_sample_flags(sample.keyframe)),
-                        composition_time_offset: if has_any_cto {
-                            Some(sample.composition_time_offset.unwrap_or(0))
-                        } else {
-                            None
-                        },
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            // サンプル行を TrunSample の一時 Vec にせず、列へ直接格納する
+            let sample_count = resolved_track.samples.len();
+            let mut durations = Vec::with_capacity(sample_count);
+            let mut sizes = Vec::with_capacity(sample_count);
+            let mut flags = Vec::with_capacity(sample_count);
+            let mut composition_time_offsets =
+                has_any_cto.then(|| Vec::with_capacity(sample_count));
+            for sample in &resolved_track.samples {
+                durations.push(sample.duration);
+                sizes.push(u32::try_from(sample.data_size).map_err(|_| {
+                    MuxError::EncodeError(Error::invalid_data("sample data size exceeds u32::MAX"))
+                })?);
+                flags.push(build_sample_flags(sample.keyframe));
+                if let Some(offsets) = &mut composition_time_offsets {
+                    offsets.push(sample.composition_time_offset.unwrap_or(0));
+                }
+            }
+            let samples = TrunSamples::PerSample(TrunSampleColumns::new(
+                sample_count,
+                Some(durations),
+                Some(sizes),
+                Some(flags),
+                composition_time_offsets,
+            ));
 
             let trun_box = TrunBox {
                 data_offset: Some(data_offsets[resolved_track.track_index]),
                 first_sample_flags: None,
-                samples: TrunSamples::PerSample(trun_samples),
+                samples,
             };
 
             let tfhd_box = TfhdBox {

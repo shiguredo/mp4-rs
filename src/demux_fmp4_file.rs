@@ -73,7 +73,7 @@ use core::cmp::Ordering;
 use crate::{
     BoxHeader, Decode, Error, TrackKind,
     boxes::{FtypBox, HdlrBox, MdatBox, MoofBox, MoovBox, PsshBox, SampleEncryptionInfo},
-    demux_fmp4_segment::{Fmp4SegmentDemuxer, PendingSample as SegmentPendingSample},
+    demux_fmp4_segment::Fmp4SegmentDemuxer,
     demux_mp4_file::{DemuxError, Input, RequiredInput, Sample, TrackInfo},
 };
 
@@ -140,6 +140,17 @@ enum Phase {
 /// サンプルからサンプルエントリーの値が変わったサンプルにだけ付く
 /// （メディアセグメントをまたいで判定する）。sample description index が変わっても値が等しければ付かない。
 /// この判定は [`next_sample()`](Self::next_sample) がサンプルを取り出すたびに行う。
+///
+/// 1 回のメディアセグメントから展開するサンプルの総数は、入力の `moof` 先頭から `mdat` 末尾までの
+/// バイト数を `L` として `min(L, max(65_536, L / 4))` 件以下に制限される。この上限を超える場合は
+/// `ErrorKind::InvalidData` の [`DemuxError::DecodeError`] になり、
+/// [`last_error()`](Self::last_error) と [`next_sample()`](Self::next_sample) で返る。
+/// これは出力サンプルと暗号化情報の固定費から決めるこのライブラリ独自の上限であり、実行環境の型サイズによって
+/// 変わらない。ISO/IEC 14496-12:2022 の 8.8.8.2〜8.8.8.3 では `trun` の行は空でもよく、
+/// フィールドがある行は最小 4 バイトであるため、行にフィールドがない形式の小さなサンプルは、
+/// この上限により従来より拒否されることがある。可変長データや暗号化情報のヒープ確保を含む
+/// 総メモリ使用量を保証するものではない。なお、ここでの扱いは ISO/IEC 14496-12:2022 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
 #[derive(Debug, Clone)]
 pub struct Fmp4FileDemuxer {
     phase: Phase,
@@ -618,12 +629,48 @@ impl Fmp4FileDemuxer {
                 data
             }
         };
-        let raw_samples = self
-            .inner
-            .handle_media_segment_with_file_offset_pending(data, moof_offset)?;
-        let pending_samples =
-            Self::build_pending_samples(&self.track_infos, moof_offset, raw_samples)?;
-        self.pending_samples.extend(pending_samples);
+        let track_count = self.track_infos.len();
+        let mut pending_samples = self.inner.handle_media_segment_with_file_offset_map(
+            data,
+            moof_offset,
+            |raw_sample| {
+                if raw_sample.track_index >= track_count {
+                    // 初期化時にファイル側と内部の demuxer のトラックの並びを確認している。
+                    // 通常の入力では到達しない防御検査である
+                    return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+                        "sample track index out of range: {}",
+                        raw_sample.track_index
+                    ))));
+                }
+                let data_offset =
+                    moof_offset
+                        .checked_add(raw_sample.data_offset)
+                        .ok_or_else(|| {
+                            DemuxError::DecodeError(Error::invalid_data(
+                                "sample data absolute offset overflow",
+                            ))
+                        })?;
+                Ok(PendingSample {
+                    track_index: raw_sample.track_index,
+                    sample_entry_index: raw_sample.sample_entry_index,
+                    timestamp: raw_sample.timestamp,
+                    duration: raw_sample.duration,
+                    keyframe: raw_sample.keyframe,
+                    data_offset,
+                    data_size: raw_sample.data_size,
+                    composition_time_offset: raw_sample.composition_time_offset,
+                    encryption_info: raw_sample.encryption_info,
+                })
+            },
+        )?;
+        pending_samples.sort_by(|lhs, rhs| compare_pending_samples(&self.track_infos, lhs, rhs));
+        // キューが空のときは、Vec の領域をそのまま VecDeque に移して再割り当てを避ける。
+        // 取り出し残存中の handle_input は公開 doc で禁じているが、防御的に非空ならコピーして追記する。
+        if self.pending_samples.is_empty() {
+            self.pending_samples = VecDeque::from(pending_samples);
+        } else {
+            self.pending_samples.extend(pending_samples);
+        }
 
         self.phase = if let Some(next_offset) = next_offset {
             Phase::ReadTopLevelBoxHeader {
@@ -682,52 +729,6 @@ impl Fmp4FileDemuxer {
                 | Phase::ReadMediaSegment { .. }
                 | Phase::EndOfFile
         )
-    }
-
-    /// 内部の demuxer が返したサンプルを、ファイル全体の取り出し順に並べ替えて [`PendingSample`] にする
-    ///
-    /// [`PendingSample`] にはサンプルエントリーの実体ではなく、内部の demuxer が解決した添字だけを保持する。
-    /// サンプルエントリーを付けるかどうかは、並べ替えた後の取り出し順で [`Self::build_sample`] が判定する。
-    fn build_pending_samples(
-        track_infos: &[TrackInfo],
-        segment_offset: u64,
-        raw_samples: Vec<SegmentPendingSample>,
-    ) -> Result<Vec<PendingSample>, DemuxError> {
-        let mut pending_samples = Vec::new();
-
-        for raw_sample in raw_samples {
-            let track_index = raw_sample.track_index;
-            if track_index >= track_infos.len() {
-                // 初期化時にファイル側と内部の demuxer のトラックの並びを確認している。
-                // 通常の入力では到達しない防御検査である
-                return Err(DemuxError::DecodeError(Error::invalid_data(format!(
-                    "sample track index out of range: {track_index}"
-                ))));
-            }
-            let data_offset = segment_offset
-                .checked_add(raw_sample.data_offset)
-                .ok_or_else(|| {
-                    DemuxError::DecodeError(Error::invalid_data(
-                        "sample data absolute offset overflow",
-                    ))
-                })?;
-
-            pending_samples.push(PendingSample {
-                track_index,
-                sample_entry_index: raw_sample.sample_entry_index,
-                timestamp: raw_sample.timestamp,
-                duration: raw_sample.duration,
-                keyframe: raw_sample.keyframe,
-                data_offset,
-                data_size: raw_sample.data_size,
-                composition_time_offset: raw_sample.composition_time_offset,
-                encryption_info: raw_sample.encryption_info,
-            });
-        }
-
-        pending_samples.sort_by(|lhs, rhs| compare_pending_samples(track_infos, lhs, rhs));
-
-        Ok(pending_samples)
     }
 
     fn build_sample(&mut self, pending: PendingSample) -> Sample<'_> {

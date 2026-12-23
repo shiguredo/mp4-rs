@@ -892,7 +892,8 @@ impl Decode for TrunBox {
                 //
                 // 上限の値は、行を実体化していたときの受理範囲を変えないために残しているもので、
                 // 仕様から決まる値ではない。trun 1 つあたりの受理範囲であり、デマルチプレクサーは
-                // 別途、1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限する
+                // 別途、1 回に処理するメディアセグメントから展開するサンプルの総数を
+                // 入力の長さ以下かつサンプル数の予算以下に制限する
                 const MAX_SAMPLES_WITHOUT_DATA: u32 = 16_777_216;
                 if sample_count > MAX_SAMPLES_WITHOUT_DATA {
                     return Err(Error::invalid_data(
@@ -1006,8 +1007,10 @@ impl FullBox for TrunBox {
 ///   16,777,216 を超える場合に
 ///   [`crate::ErrorKind::InvalidData`] を返す。エンコードはこの上限を検査しないため、上限を超える件数の
 ///   [`TrunSamples::CountOnly`] をエンコードしたバイト列は、このクレートではデコードできない
-/// - この上限は `trun` 1 つあたりの受理範囲であり、[`crate::demux::Fmp4SegmentDemuxer`] が
-///   1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限するのとは別である
+/// - この上限は `trun` 1 つあたりの受理範囲であり、[`crate::demux::Fmp4SegmentDemuxer`] と
+///   [`crate::demux::Fmp4FileDemuxer`] が 1 回に処理するメディアセグメントから展開するサンプルの
+///   総数を、入力の長さ（前者は `data` のバイト数、後者は `moof` 先頭から `mdat` 末尾までの
+///   バイト数）以下かつサンプル数の予算以下に制限するのとは別である
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TrunSamples {
     /// サンプルごとのフィールドを持たない run のサンプル数

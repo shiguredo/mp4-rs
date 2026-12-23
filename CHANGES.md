@@ -410,10 +410,12 @@
   - エラー状態のあいだ `required_input` は `None` のままで、`tracks`・`next_sample`・`prev_sample`・`seek` は呼び出すたびに同じエラーを返す
   - エラー状態の `handle_input` は入力を処理せず、保存済みのエラーを新しいエラーで上書きしない
   - @voluntas
-- [FIX] `Fmp4SegmentDemuxer` が 1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限する
+- [FIX] `Fmp4SegmentDemuxer` と `Fmp4FileDemuxer` が 1 回に処理するメディアセグメントから展開するサンプルの総数を入力の長さ以下とサンプル数の予算以下に制限する
   - 件数だけの `trun` でサイズ 0 のサンプルを宣言した場合や、複数の `trun` が同じ範囲を指す場合に、入力のバイト数に見合わないサンプルを展開していた
   - 対応トラックの `traf` ごとに、そこまでの累積サンプル数が入力のバイト数を超えるかを、暗号化情報を解決する前に判定するようになる
-  - 上限を超える場合は `ErrorKind::InvalidData` の `DemuxError::DecodeError` を返し、内部状態を変更しない
+  - 両方のデマルチプレクサーで、1 回に処理するメディアセグメントから展開するサンプルの総数の上限を、入力の長さを `L`（`Fmp4SegmentDemuxer` では `data` のバイト数、`Fmp4FileDemuxer` では `moof` 先頭から `mdat` 末尾までのバイト数）として `min(L, max(65_536, L / 4))` 件にする。固定費から決める独自の上限であり、`trun` の行にフィールドがない小さなサンプルを含め、従来受理した入力も拒否することがある。可変長データや暗号化情報のヒープ確保を含む総メモリ使用量を保証するものではない
+  - 上限を超える場合は `ErrorKind::InvalidData` の `DemuxError::DecodeError` を返し、サンプル処理の内部状態を変更しない。`Fmp4FileDemuxer` では `handle_input` がエラーを保持し、`last_error()` と `next_sample()` で返す
+  - `Fmp4SegmentDemuxer` は公開 `Sample`、`Fmp4FileDemuxer` は内部で保持するサンプルを展開時に直接構築し、全件分の出力配列を二重に確保しない
   - @voluntas
 - [FIX] `DecoderSpecificInfo::decode` で、入力が宣言されたペイロードの終端に達しない場合に `ErrorKind::InsufficientBuffer` を返すようにする
   - ほかのディスクリプターと同じく、入力不足のエラー種別にそろえる

@@ -3,34 +3,35 @@
 - Created: 2026-12-21
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-wasm-json-array-element-limit
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-22
 
 ## 目的
 
-wasm の JSON 入力で、文字列長とネストの上限だけに依存せず、配列要素数にも上限を設けて、入力長の数倍のオブジェクトを確保しないようにする。
+wasm の JSON 入力で、文字列長とネストの上限に収まる配列でも、件数が上限を超えた場合はその配列を Rust の型付き `Vec` に展開する前に拒否する。
 
 ## 現状
 
-`wasm/src/json_limit.rs` の `check` は、文字列長 8 MiB とネスト深さ 128 だけを検査する。`wasm/src/sample_entry.rs` の `parse_unknown_boxes` の `unknownBoxes`、`wasm/src/cenc.rs` の `subsamples` と `compatibilityBrands`、`parse_pssh_boxes` の `psshBoxes`、`parse_pssh_box` の `kids`、`wasm/src/sample_entry/flac.rs` の `metadataBlocks`、`wasm/src/mux_options.rs` の `edit_list.entries`、`wasm/src/fmp4_segment_mux.rs` の `parse_json_samples` のトップレベル配列などに件数上限がない。`wasm/src/sample_entry/avc1.rs` の `sps` / `pps` / `spsExt` は件数検査が `Vec` の構築後にあり、上限超過でも先に要素分の `Vec` を確保する。
+`wasm/src/json_limit.rs` の `check` は、文字列長 8 MiB とネスト深さ 128 だけを検査する。`wasm/src/sample_entry.rs` の `unknownBoxes`、`wasm/src/cenc.rs` の `subsamples` / `compatibleBrands` / `psshBoxes` / `kids`、`wasm/src/sample_entry/flac.rs` の `metadataBlocks`、`wasm/src/mux_options.rs` の `edit_list.entries`、`wasm/src/fmp4_segment_mux.rs` の `parse_json_samples` のトップレベル配列に件数上限がない。`wasm/src/sample_entry/avc1.rs` の `sps` / `pps` / `spsExt` は `try_into()` で `Vec` を構築した後に件数を検査する。
 
-一時クレートで、`kind: "vp08"` のサンプルエントリーに 200,000 個の `unknownBoxes` を入れ、5,200,294 バイトの JSON を渡すと、wasm メモリが 1,245,184 バイトから 40,435,712 バイトに増加した。増分は入力 JSON の約 7.5 倍である。8 MiB の JSON では約 310,000 個、約 60 MB の試算になる。
+`Mp4FileMuxer(0)` に映像のキーフレーム 1 件（`timescale` 90,000、`duration` 3,000、`data_offset` は `initialBoxes().length` の 116、`data_size` 1）を渡した。`wasm/tests/wasm_api.test.mjs` の `VP08_ENTRY` に `unknownBoxes` として `{"type":"test","data":[]}` を N 件追加すると、空白なしの JSON は `309 + 26N` バイト（N > 0）。8 MiB だけでは 322,626 件まで入る。
+
+Node.js 26.13.1、Rust 1.95、`release-wasm`、wasm-bindgen 0.2.130 の web 版（`wasm-opt` なし）で、200,000 件、5,200,309 バイトの入力を受理した。`appendSample` 前後で線形メモリは 1,245,184 バイトから 40,435,712 バイトに増加したが、フィールド名を同じ長さの未使用の `ignoredBoxes` に替えても増分は同じ 39,190,528 バイトだった。`nojson` 0.3.16 の `RawJson::parse` は型変換より前に JSON 全体の値の索引を作る。増分は `Vec<UnknownBox>` 単体の使用量ではなく、件数検査で索引の確保は防げない。
 
 issue 0123 は数値配列の要素数を文字列長の上限で間接的に制限し、要素数専用の上限は別途追加する方針としている。open / pending の issue に重複はない。
 
 ## 設計方針
 
-- `wasm/src/json_limit.rs` に配列要素数を要素の構築前に検査するヘルパーを追加し、配列を `Vec` に変換する各パーサーに件数上限を設ける。上限値はパーサーごとの定数とし、フォーマット仕様から最大値が決まるものはそれに合わせ、決まらないものは 8 MiB の JSON 長と 1 要素の最小長から決める。
-- 対象は `unknownBoxes`、`psshBoxes`、`kids`、`compatibleBrands`、`subsamples`、`metadataBlocks`、`edit_list.entries`、トップレベル `samples` の各配列とする。既存の `avc1` の `sps` / `pps` / `spsExt`、`hevc` の `naluArrays` / `units`、`tx3g` の `ftab` の件数上限も、要素を構築する前に判定するよう統一する。
-- 数値のバイト列のように 1 要素のメモリ使用量が入力長にほぼ比例する配列は、既存の 8 MiB 長上限で抑えられるため、この issue では対象外とする。
-- 上限超過時は `nojson::JsonParseError` を返し、配列要素を確保し続けない。上限値は定数として README に記載する。
-- 文字列長 8 MiB かつ要素数上限内の正常な入力は従来どおり受理する。
-- 200,000 個の `unknownBoxes` を含む入力を境界値として、受理・拒否とメモリ使用量をテストする。
+- `wasm/src/json_limit.rs` に件数の定数と検査ヘルパーを追加する。従来の UTF-8 長・深さの検査と `RawJson::parse` の後、対象配列ごとに `to_array()?.take(limit + 1).count()` で直下の件数を検査する。上限内の場合だけ再走査して要素を変換する。同名の配列を合算せず、バイト列の各数値には新しい件数制限を設けない。省略・`null`・空配列の扱いは変えない。
+- `createMediaSegment` / `createMediaSegmentWithSidx` のトップレベルの `samples` は全トラック合計 32,768 件まで。0182 / 0184 と同じく 8 MiB を 1 件 256 バイトで割った実装上の予算とする。
+- `subsamples` は `senc` version 0 の `subsample_count` が 16 ビットなので 65,535 件まで（ISO/IEC 23001-7:2023 7.2.2）。`unknownBoxes`、`psshBoxes`、各 `kids`、`styp.compatibleBrands`、`metadataBlocks`、各トラックの `edit_list.entries` にも同じ 16 ビット分の件数を実装上の上限として採用する。後者は規格上の件数制限ではない。`pssh` version 1 の `KID_count` と `elst` の `entry_count` は 32 ビットで、`compatible_brands` はボックス末尾まで続く（同 8.1.2、ISO/IEC 14496-12:2022 8.6.6.2、4.3.2、8.16.2.2）。
+- `avc1` の `sps` は 31 件、`pps` / `spsExt` は各 255 件の既存検査をそれぞれの `try_into()` より前に移す。`hevc.rs` の `naluArrays` は 255 件、各 `units` は 65,535 件、`tx3g.rs` の `ftab` は 65,535 件で既に構築前に検査しているため維持する。AVC / HEVC の幅は ISO/IEC 14496-15:2022 5.3.2.1.2、8.3.2.1.2 による。HEVC の全配列合計は 0188 で扱う。
+- 超過時は対象と上限が分かる `nojson::JsonParseError` を返す。`parse_edit_list` は既存の `map_err(js_error)` で `JsError` に変換し、他のパーサーも従来の公開 API 境界で例外にする。
 
 ## 完了条件
 
-- `unknownBoxes`、`psshBoxes`、`kids`、`compatibleBrands`、`subsamples`、`metadataBlocks`、`edit_list.entries`、トップレベル `samples` の各配列パーサーが、定義した要素数を超える入力で `JsonParseError` を返す。
-- 既存の `avc1` / `hevc` / `tx3g` の配列上限も、要素の構築前に判定される。
-- 上限内の配列はこれまでどおりデコード・エンコードできる。
-- 配列要素数による wasm メモリ増幅の回帰テストが追加される。
+- 各対象配列で上限ちょうどなら件数検査を通り、1 件超過ならその配列の要素を 1 件も変換せずに拒否する。先頭要素だけ型が不正な構文上有効な JSON で、上限内は要素のエラー、超過時は件数のエラーになることを確認する。`edit_list.entries` の例外は `withOptions` から検査する。`saiz` のサイズなど後段の制約は緩和しない。
+- `wasm/tests/wasm_api.test.mjs` で、上記の `unknownBoxes` が 65,535 件なら受理し、65,536 件と 200,000 件なら例外になる。拒否後も `version()` と同じ muxer での正常な `appendSample` が成功する。両セグメント生成 API でも `samples` の境界を検査し、上限内の正常な入力で従来の結果を保つ。
+- `wasm/tests/wasm_web.test.mjs` では条件ごとに異なるクエリを付けて web 版を動的に import し、`initSync` で新しいインスタンスを初期化する。上記 3 通りの件数で `appendSample` 前後の `memory.buffer.byteLength` の差を `ignoredBoxes` の対照とともに記録する。変更前後を同じビルド条件で比較し、増分の減少や固定値を合否条件にしない。
+- `wasm/README.md` の上限表と `CHANGES.md` の `## develop` の wasm API の項目に、対象と上限、8 MiB 以内でも従来受理した入力が例外になり得ることを記載する。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
-- `wasm/scripts/build-wasm.sh node` と `node --test wasm/tests/wasm_api.test.mjs` が成功する。
+- `wasm/scripts/build-wasm.sh all` と `node --test wasm/tests/wasm_api.test.mjs wasm/tests/wasm_web.test.mjs` が成功する。

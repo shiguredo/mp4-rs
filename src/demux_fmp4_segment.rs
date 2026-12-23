@@ -84,18 +84,30 @@ struct SkippedTrack {
     trex: Option<TrexBox>,
 }
 
-#[derive(Debug, Clone)]
-struct PendingSample {
-    track_index: usize,
-    sample_entry_index: usize,
+/// メディアセグメントの処理中に内部で使う保留サンプル
+///
+/// サンプルエントリーの実体は保持せず、内部のトラックの `sample_entries` における添字だけを保持する。
+#[derive(Debug)]
+pub(crate) struct PendingSample {
+    /// 内部の demuxer の `track_infos` と `track_runtimes` における添字
+    pub(crate) track_index: usize,
+
+    /// このサンプルに解決済みのサンプルエントリーの添字
+    pub(crate) sample_entry_index: usize,
+
+    /// 公開 API の `Sample` にサンプルエントリーを付けるかどうか
+    ///
+    /// セグメント demuxer 自身の公開 API を組み立てるときに使う。
+    /// ファイル demuxer は取り出し順に並べ替えた後で独自に判定するため、この値を使わない。
     emit_sample_entry: bool,
-    timestamp: u64,
-    duration: u32,
-    keyframe: bool,
-    data_offset: u64,
-    data_size: usize,
-    composition_time_offset: Option<i64>,
-    encryption_info: Option<SampleEncryptionInfo>,
+
+    pub(crate) timestamp: u64,
+    pub(crate) duration: u32,
+    pub(crate) keyframe: bool,
+    pub(crate) data_offset: u64,
+    pub(crate) data_size: usize,
+    pub(crate) composition_time_offset: Option<i64>,
+    pub(crate) encryption_info: Option<SampleEncryptionInfo>,
 }
 
 /// fMP4 デマルチプレックス処理を行うための構造体
@@ -383,11 +395,81 @@ impl Fmp4SegmentDemuxer {
         self.handle_media_segment_inner(data, Some(file_offset))
     }
 
+    /// ファイル全体を読み込むデマルチプレクサ向けに、解決済みのサンプルエントリーの添字を保持した結果を返す
+    ///
+    /// 公開 API の [`Sample`] はサンプルエントリーへの参照しか持たないため、
+    /// [`Fmp4FileDemuxer`](crate::demux::Fmp4FileDemuxer) が並べ替え後の取り出し順で
+    /// サンプルエントリーの変更を判定するための添字をここで渡す。
+    ///
+    /// `file_offset` は [`handle_media_segment_with_file_offset()`](Self::handle_media_segment_with_file_offset) と同じ意味である。
+    pub(crate) fn handle_media_segment_with_file_offset_pending(
+        &mut self,
+        data: &[u8],
+        file_offset: u64,
+    ) -> Result<Vec<PendingSample>, DemuxError> {
+        self.handle_media_segment_pending(data, Some(file_offset))
+    }
+
+    /// 初期化済みのトラックのサンプルエントリーを返す
+    ///
+    /// # Panics
+    ///
+    /// 初期化セグメントが処理されていない場合、または `track_index` / `sample_entry_index` が
+    /// 初期化セグメントの対応する配列の範囲外の場合はパニックする。
+    pub(crate) fn sample_entry(
+        &self,
+        track_index: usize,
+        sample_entry_index: usize,
+    ) -> &SampleEntry {
+        &self
+            .track_runtimes
+            .as_ref()
+            .expect("bug: track runtimes must exist after initialization")[track_index]
+            .sample_entries[sample_entry_index]
+    }
+
     fn handle_media_segment_inner(
         &mut self,
         data: &[u8],
         file_offset: Option<u64>,
     ) -> Result<Vec<Sample<'_>>, DemuxError> {
+        let pending_samples = self.handle_media_segment_pending(data, file_offset)?;
+        let track_runtimes = self
+            .track_runtimes
+            .as_ref()
+            .expect("bug: track runtimes must exist after initialization");
+        Ok(pending_samples
+            .into_iter()
+            .map(|pending| {
+                let track = &self.track_infos[pending.track_index];
+                let sample_entry = if pending.emit_sample_entry {
+                    Some(
+                        &track_runtimes[pending.track_index].sample_entries
+                            [pending.sample_entry_index],
+                    )
+                } else {
+                    None
+                };
+                Sample {
+                    track,
+                    sample_entry,
+                    keyframe: pending.keyframe,
+                    timestamp: pending.timestamp,
+                    duration: pending.duration,
+                    data_offset: pending.data_offset,
+                    data_size: pending.data_size,
+                    composition_time_offset: pending.composition_time_offset,
+                    encryption_info: pending.encryption_info,
+                }
+            })
+            .collect())
+    }
+
+    fn handle_media_segment_pending(
+        &mut self,
+        data: &[u8],
+        file_offset: Option<u64>,
+    ) -> Result<Vec<PendingSample>, DemuxError> {
         if data.is_empty() {
             return Err(DemuxError::DecodeError(Error::invalid_input(
                 "empty media segment",
@@ -819,31 +901,7 @@ impl Fmp4SegmentDemuxer {
         // これにより、エラーを返した呼び出しの前後で `styp()` の値が変わらない
         self.styp = styp;
 
-        Ok(pending_samples
-            .into_iter()
-            .map(|pending| {
-                let track = &self.track_infos[pending.track_index];
-                let sample_entry = if pending.emit_sample_entry {
-                    Some(
-                        &track_runtimes[pending.track_index].sample_entries
-                            [pending.sample_entry_index],
-                    )
-                } else {
-                    None
-                };
-                Sample {
-                    track,
-                    sample_entry,
-                    keyframe: pending.keyframe,
-                    timestamp: pending.timestamp,
-                    duration: pending.duration,
-                    data_offset: pending.data_offset,
-                    data_size: pending.data_size,
-                    composition_time_offset: pending.composition_time_offset,
-                    encryption_info: pending.encryption_info,
-                }
-            })
-            .collect())
+        Ok(pending_samples)
     }
 }
 

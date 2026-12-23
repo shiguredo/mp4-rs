@@ -8,8 +8,7 @@
 //!
 //! # 制限事項
 //!
-//! `tfhd` の `base_data_offset` フィールドにファイル先頭からの絶対オフセットが
-//! 記録されている形式には対応していない。
+//! `tfhd` の `base_data_offset` がメディアセグメントの先頭より前を指す場合はエラーになる。
 //!
 //! `moof` と `mdat` の間にあるトップレベルボックス（`free` など）は、種別を問わず中身を解釈せずに読み飛ばす。
 //! `moof` の後ろで `mdat` より先に別の `moof` が出た場合や、
@@ -73,39 +72,31 @@ use core::cmp::Ordering;
 
 use crate::{
     BoxHeader, Decode, Error, TrackKind,
-    boxes::{
-        FtypBox, HdlrBox, MdatBox, MoofBox, MoovBox, PsshBox, SampleEncryptionInfo, SampleEntry,
-    },
-    demux_fmp4_segment::Fmp4SegmentDemuxer,
+    boxes::{FtypBox, HdlrBox, MdatBox, MoofBox, MoovBox, PsshBox, SampleEncryptionInfo},
+    demux_fmp4_segment::{Fmp4SegmentDemuxer, PendingSample as SegmentPendingSample},
     demux_mp4_file::{DemuxError, Input, RequiredInput, Sample, TrackInfo},
 };
 
 #[derive(Debug, Clone)]
 struct TrackRuntime {
     /// [`next_sample()`](Fmp4FileDemuxer::next_sample) が最後に返した、
-    /// このトラックのサンプルエントリー
+    /// このトラックのサンプルが属するサンプルエントリーの添字
     ///
-    /// 取り出し順でサンプルエントリーが変わったかを判定するときに、直前のサンプルの
-    /// エントリーとして使う
-    sample_entry: Option<SampleEntry>,
-
-    /// 内部の demuxer がこのトラックで最後に返したサンプルエントリー
-    ///
-    /// 内部の demuxer の `sample_entry: None` は「同じトラックの直前の `traf` / `trun` の
-    /// サンプルと同じエントリー」を意味するため、`traf` / `trun` の並び順で解決するために使う
-    inner_sample_entry: Option<SampleEntry>,
+    /// 取り出し順でサンプルエントリーの値が変わったかを判定するときに、直前のサンプルとして使う。
+    /// エントリーの実体ではなく添字だけを保持し、内部の demuxer が持つサンプルエントリーを比較する
+    sample_entry_index: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
 struct PendingSample {
     track_index: usize,
+    sample_entry_index: usize,
     timestamp: u64,
     duration: u32,
     keyframe: bool,
     data_offset: u64,
     data_size: usize,
     composition_time_offset: Option<i64>,
-    sample_entry: Option<SampleEntry>,
     encryption_info: Option<SampleEncryptionInfo>,
 }
 
@@ -145,11 +136,10 @@ enum Phase {
 ///
 /// メディアセグメントのサンプルはタイムスタンプの順（同じならトラック、データ位置の順）に
 /// 並べ替えて返すため、取り出し順は `moof` の `traf` / `trun` の並び順と異なることがある。
-/// [`Sample::sample_entry`] は、ファイル全体の取り出し順で各トラックの最初のサンプルと、
-/// 取り出し順で直前のサンプルからサンプルエントリーが変わったサンプルにだけ付く
-/// （メディアセグメントをまたいで判定する）。
-/// この判定には取り出し済みのサンプルの状態を使うため、取り出せるサンプルが残っている間は
-/// [`handle_input()`](Self::handle_input) を呼び出さないこと。
+/// [`Sample::sample_entry`] は、各トラックの最初のサンプルと、同じトラックで直前に取り出した
+/// サンプルからサンプルエントリーの値が変わったサンプルにだけ付く
+/// （メディアセグメントをまたいで判定する）。sample description index が変わっても値が等しければ付かない。
+/// この判定は [`next_sample()`](Self::next_sample) がサンプルを取り出すたびに行う。
 #[derive(Debug, Clone)]
 pub struct Fmp4FileDemuxer {
     phase: Phase,
@@ -184,6 +174,8 @@ impl Fmp4FileDemuxer {
     }
 
     /// 次の処理を進めるために必要な入力範囲を返す
+    ///
+    /// 取り出せるサンプルが残っている間は `None` を返す。
     pub fn required_input(&self) -> Option<RequiredInput> {
         if self.handle_input_error.is_some() || !self.pending_samples.is_empty() {
             return None;
@@ -246,10 +238,9 @@ impl Fmp4FileDemuxer {
     /// そのため、ファイルの途中で切れた入力を渡すと、切れた位置までのデータだけが処理される。
     /// 入力の終端が要求された位置と一致する場合は、そこでファイルの終端に達したものとして処理する。
     ///
-    /// 取り出せるサンプルが残っている間（[`Fmp4FileDemuxer::next_sample()`] が `Some` を返す間）は
-    /// このメソッドを呼び出さないこと。取り出し順でサンプルエントリーが変わったかの判定には
-    /// 取り出し済みのサンプルの状態を使うため、サンプルを取り出す前に次のメディアセグメントを処理すると
-    /// 判定が崩れる。
+    /// 取り出せるサンプルが残っている間は [`required_input()`](Self::required_input) が `None` を返す。
+    /// その間はこのメソッドを呼び出さず、[`next_sample()`](Self::next_sample) で
+    /// サンプルを取り出してから次を処理すること。
     ///
     /// 入力が要求された位置を含まない場合（要求された位置が入力の終端より後ろにある場合や、
     /// 入力が要求された位置より後ろから始まる場合）は、入力をエラーとして扱い、エラー状態に遷移する。
@@ -425,12 +416,27 @@ impl Fmp4FileDemuxer {
                 edit_list,
             });
             self.track_runtimes.push(TrackRuntime {
-                sample_entry: None,
-                inner_sample_entry: None,
+                sample_entry_index: None,
             });
         }
 
         self.inner.handle_init_segment(&data[..box_size])?;
+        // ファイル側と内部の demuxer は同じ `moov` と同じハンドラー種別の条件でトラックを
+        // 構築するため、対応するトラックの並びも一致する。サンプルエントリーの添字と
+        // サンプルのトラック添字を対応付ける前提が崩れていないことをここで確認する。
+        // 通常の入力では到達しない防御検査である
+        let inner_tracks = self.inner.tracks()?;
+        if self.track_infos.len() != inner_tracks.len()
+            || self
+                .track_infos
+                .iter()
+                .zip(inner_tracks)
+                .any(|(file_track, segment_track)| file_track.track_id != segment_track.track_id)
+        {
+            return Err(DemuxError::DecodeError(Error::invalid_data(
+                "supported track order mismatch",
+            )));
+        }
         self.phase = Phase::ReadTopLevelBoxHeader {
             offset: offset.checked_add(box_size as u64).ok_or_else(|| {
                 DemuxError::DecodeError(Error::invalid_data("moov offset overflow"))
@@ -612,14 +618,11 @@ impl Fmp4FileDemuxer {
                 data
             }
         };
-        let pending_samples = {
-            let track_infos = &self.track_infos;
-            let track_runtimes = &mut self.track_runtimes;
-            let raw_samples = self
-                .inner
-                .handle_media_segment_with_file_offset(data, moof_offset)?;
-            Self::build_pending_samples(track_infos, track_runtimes, moof_offset, raw_samples)?
-        };
+        let raw_samples = self
+            .inner
+            .handle_media_segment_with_file_offset_pending(data, moof_offset)?;
+        let pending_samples =
+            Self::build_pending_samples(&self.track_infos, moof_offset, raw_samples)?;
         self.pending_samples.extend(pending_samples);
 
         self.phase = if let Some(next_offset) = next_offset {
@@ -683,35 +686,24 @@ impl Fmp4FileDemuxer {
 
     /// 内部の demuxer が返したサンプルを、ファイル全体の取り出し順に並べ替えて [`PendingSample`] にする
     ///
-    /// `sample_entry` を付けるサンプルは、並べ替えた後の取り出し順で決める。
-    /// 各トラックの最初のサンプルと、取り出し順で直前のサンプル（前のメディアセグメントで取り出した
-    /// 最後のサンプルを含む）からサンプルエントリーが変わったサンプルにだけ付ける。
-    /// 内部の demuxer が付けた `sample_entry` は `traf` / `trun` の並び順で決まるため、
-    /// 並べ替えで順序が入れ替わるとそのままでは使えない
+    /// [`PendingSample`] にはサンプルエントリーの実体ではなく、内部の demuxer が解決した添字だけを保持する。
+    /// サンプルエントリーを付けるかどうかは、並べ替えた後の取り出し順で [`Self::build_sample`] が判定する。
     fn build_pending_samples(
         track_infos: &[TrackInfo],
-        track_runtimes: &mut [TrackRuntime],
         segment_offset: u64,
-        raw_samples: Vec<Sample<'_>>,
+        raw_samples: Vec<SegmentPendingSample>,
     ) -> Result<Vec<PendingSample>, DemuxError> {
-        // 並べ替えた後の取り出し順でサンプルエントリーの変化を判定するために、
-        // 前のメディアセグメントまでに取り出した各トラックの最後のエントリーを複製しておく
-        let mut retrieved_sample_entries: Vec<Option<SampleEntry>> = track_runtimes
-            .iter()
-            .map(|track_runtime| track_runtime.sample_entry.clone())
-            .collect();
         let mut pending_samples = Vec::new();
 
         for raw_sample in raw_samples {
-            let track_index = track_infos
-                .iter()
-                .position(|track_info| track_info.track_id == raw_sample.track.track_id)
-                .ok_or_else(|| {
-                    DemuxError::DecodeError(Error::invalid_data(format!(
-                        "track_id={} not found in init segment",
-                        raw_sample.track.track_id
-                    )))
-                })?;
+            let track_index = raw_sample.track_index;
+            if track_index >= track_infos.len() {
+                // 初期化時にファイル側と内部の demuxer のトラックの並びを確認している。
+                // 通常の入力では到達しない防御検査である
+                return Err(DemuxError::DecodeError(Error::invalid_data(format!(
+                    "sample track index out of range: {track_index}"
+                ))));
+            }
             let data_offset = segment_offset
                 .checked_add(raw_sample.data_offset)
                 .ok_or_else(|| {
@@ -720,43 +712,20 @@ impl Fmp4FileDemuxer {
                     ))
                 })?;
 
-            // 内部の demuxer が返した順（`traf` / `trun` の並び順）で各サンプルが属する
-            // サンプルエントリーを求める。`sample_entry` が `None` のサンプルは、同じトラックの
-            // 直前の `traf` / `trun` のサンプルと同じエントリーに属する。
-            // そのメディアセグメントで最初のサンプルなら、前のメディアセグメントまでに
-            // 内部の demuxer が返した最後のエントリー（`inner_sample_entry`）に属する
-            if let Some(sample_entry) = &raw_sample.sample_entry {
-                track_runtimes[track_index].inner_sample_entry = Some((*sample_entry).clone());
-            }
-
             pending_samples.push(PendingSample {
                 track_index,
+                sample_entry_index: raw_sample.sample_entry_index,
                 timestamp: raw_sample.timestamp,
                 duration: raw_sample.duration,
                 keyframe: raw_sample.keyframe,
                 data_offset,
                 data_size: raw_sample.data_size,
                 composition_time_offset: raw_sample.composition_time_offset,
-                sample_entry: track_runtimes[track_index].inner_sample_entry.clone(),
-                encryption_info: raw_sample.encryption_info.clone(),
+                encryption_info: raw_sample.encryption_info,
             });
         }
 
         pending_samples.sort_by(|lhs, rhs| compare_pending_samples(track_infos, lhs, rhs));
-
-        // 並べ替えた後の取り出し順で、直前のサンプルからサンプルエントリーが変わったサンプルにだけ
-        // `sample_entry` を残す。直前のサンプルは、前のメディアセグメントまでに取り出した
-        // 最後のサンプル（`track_runtimes` にキャッシュしたエントリー）から引き継ぐ
-        for pending_sample in &mut pending_samples {
-            let resolved_sample_entry = pending_sample.sample_entry.take();
-            let retrieved_sample_entry = &mut retrieved_sample_entries[pending_sample.track_index];
-            if let Some(resolved_sample_entry) = resolved_sample_entry
-                && retrieved_sample_entry.as_ref() != Some(&resolved_sample_entry)
-            {
-                *retrieved_sample_entry = Some(resolved_sample_entry.clone());
-                pending_sample.sample_entry = Some(resolved_sample_entry);
-            }
-        }
 
         Ok(pending_samples)
     }
@@ -764,25 +733,32 @@ impl Fmp4FileDemuxer {
     fn build_sample(&mut self, pending: PendingSample) -> Sample<'_> {
         let PendingSample {
             track_index,
+            sample_entry_index,
             timestamp,
             duration,
             keyframe,
             data_offset,
             data_size,
             composition_time_offset,
-            sample_entry,
             encryption_info,
         } = pending;
 
-        // `sample_entry` を持つサンプルのときだけキャッシュを更新して参照する。
-        // 持たないサンプルでは、キャッシュを参照せずに `None` を返す
-        let sample_entry = match sample_entry {
-            Some(sample_entry) => {
-                self.track_runtimes[track_index].sample_entry = Some(sample_entry);
-                self.track_runtimes[track_index].sample_entry.as_ref()
+        // 同じトラックの直前のサンプルからサンプルエントリーの値が変わったときだけ参照を返す。
+        // 添字が同じ場合は同じエントリーなので深い比較を省略し、添字が異なっても値が
+        // 等しい場合は直前のサンプルと同じエントリーとして扱う
+        let previous_index = self.track_runtimes[track_index].sample_entry_index;
+        let current_entry = self.inner.sample_entry(track_index, sample_entry_index);
+        let is_new_sample_entry = match previous_index {
+            None => true,
+            Some(previous_index) if previous_index == sample_entry_index => false,
+            Some(previous_index) => {
+                self.inner.sample_entry(track_index, previous_index) != current_entry
             }
-            None => None,
         };
+        // 値が等しい別の添字へ切り替わった場合も、その添字を保存して以後の同一添字の
+        // 比較を省略できるようにする
+        self.track_runtimes[track_index].sample_entry_index = Some(sample_entry_index);
+        let sample_entry = is_new_sample_entry.then_some(current_entry);
 
         Sample {
             track: &self.track_infos[track_index],

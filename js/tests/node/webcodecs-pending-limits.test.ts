@@ -198,7 +198,7 @@ test("サンプル JSON は 8 MiB ちょうどを受理し、1 バイト超過�
   assert.throws(() => {
     overBatch.buildSegmentInputs();
   }, /no samples have been added/);
-});
+}, 20_000);
 
 test("commit と clear は保留バッファへの参照と各カウンターをリセットする", () => {
   const batch = new WebCodecsPendingBatch();

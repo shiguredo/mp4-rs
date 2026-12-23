@@ -152,6 +152,11 @@
   - `PrftBox` と `SsixBox` / `SsixSubsegment` / `SsixRange` を追加する
   - `Fmp4SegmentDemuxer` の既定動作は変えない。`senc` は `tenc` の文脈が必要なため、単体の検証 API の対象外とする
   - @voluntas
+- [FIX] `Mp4FileMuxer` が `moov` の予約領域を初期化と確定時に何度も確保、コピーしていたのを削減する
+  - コアの `Mp4FileMuxer` は初期出力の `free` ボックスをヘッダーとゼロ埋めだけで一度に構築し、予約領域のペイロード用の一時 `Vec` を作らない。確定時の `FinalizedBoxes::offset_and_bytes_pairs()` の先頭出力は `ftyp`、先頭に置ける場合の `moov`、残余の `free` ヘッダーまでとなり、予約領域の残りは初期出力の内容 (通常はゼロ埋め) をそのまま使う
+  - wasm の `nextOutput()` の先頭出力も同じく短くなることがある。`initialBoxes()` は確定後も同じ初期出力を返し、`reservedMoovBoxSize` の 512 MiB 上限を維持する
+  - 予約サイズが過大な場合や、初期出力または先頭の書き戻しのメモリ確保に失敗した場合に panic せず `MuxError::Overflow` を返し、`MuxError::Overflow` の説明とエラーメッセージは計算のオーバーフローと容量確保の失敗を含む
+  - @voluntas
 - [FIX] `WebCodecsFmp4Muxer` の保留量とサンプル JSON 長に上限を設け、生成時のペイロードのコピーを削減する
   - 1 メディアセグメントで映像と音声の合計 32,768 件、サンプルデータ 32 MiB、サンプル JSON 8 MiB (UTF-8 で配列の括弧と区切りを含む) を上限とし、上限を超える追加は保留内容、トラック設定、時刻原点、次の DTS を変えずに例外にする
   - これまでチャンク追加時に拒否していなかった 32,768 件超、32 MiB 超、8 MiB 超の入力は追加時に例外になる。8 MiB 超のサンプル JSON はこれまでもセグメント生成時に例外になっていた

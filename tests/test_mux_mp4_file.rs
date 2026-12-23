@@ -447,6 +447,12 @@ mod mux_error_tests {
         assert!(display_str.contains("Audio"));
         assert!(display_str.contains("48000"));
         assert!(display_str.contains("44100"));
+
+        // Overflow
+        let overflow_error = MuxError::Overflow;
+        let display_str = format!("{overflow_error}");
+        assert!(display_str.contains("overflow"));
+        assert!(display_str.contains("allocation"));
     }
 
     /// MuxError の Debug 実装テスト
@@ -463,6 +469,11 @@ mod mux_error_tests {
         };
         let debug_str = format!("{pos_error:?}");
         assert!(debug_str.contains("mismatch"));
+
+        let overflow_error = MuxError::Overflow;
+        let debug_str = format!("{overflow_error:?}");
+        assert!(debug_str.contains("overflow"));
+        assert!(debug_str.contains("allocation"));
     }
 
     /// MuxError::source() のテスト

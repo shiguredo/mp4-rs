@@ -252,6 +252,9 @@ pub struct Mp4FileMuxerOptions {
     /// moov ボックスはファイル末尾に配置され、faststart 形式は無効になる。
     ///
     /// デフォルト値は 0（faststart は常に無効となる）。
+    ///
+    /// この値が過大で長さの計算がオーバーフローする場合や、初期出力のメモリ確保に失敗した場合は、
+    /// [`Mp4FileMuxer::with_options()`] が [`MuxError::Overflow`] を返す。
     //
     // [NOTE]
     // ftyp 更新用の余白（`RESERVED_FTYP_UPDATE_FREE_PAYLOAD_SIZE`）は常に確保されるため、
@@ -315,6 +318,13 @@ impl FinalizedBoxes {
     }
 
     /// MP4 ファイルの構築を完了するために、ファイルに書きこむべきボックスのオフセットとバイト列の組を返す
+    ///
+    /// オフセットは出力ファイル内の書き込み位置を表す。オフセット 0 の出力は
+    /// [`Mp4FileMuxer::initial_boxes_bytes()`] で初期化した出力先の先頭への上書きであり、
+    /// 予約領域全体を再生成せず、`ftyp`、先頭に置く `moov`、残余の `free` ヘッダーなど
+    /// 必要な範囲だけを返すため、初期出力より短くなることがある。残りの予約領域は初期出力の
+    /// 内容をそのまま使う (通常はゼロ埋め)。末尾に配置する `moov` はサンプルデータの後ろへの
+    /// 書き込みになる。
     pub fn offset_and_bytes_pairs(&self) -> impl Iterator<Item = (u64, &[u8])> {
         [
             Some((0, self.head_boxes_bytes.as_slice())),
@@ -516,7 +526,7 @@ pub enum MuxError {
         track_kind: TrackKind,
     },
 
-    /// マルチプレックス処理中の内部カウンタがオーバーフローした
+    /// 内部の計算がオーバーフローしたか、メモリ確保に失敗した
     Overflow,
 }
 
@@ -571,7 +581,7 @@ impl core::fmt::Display for MuxError {
             MuxError::NoSyncSamples { track_kind } => {
                 write!(f, "{track_kind:?} track has no sync samples")
             }
-            MuxError::Overflow => write!(f, "Internal counter overflow"),
+            MuxError::Overflow => write!(f, "Internal calculation overflow or allocation failure"),
         }
     }
 }
@@ -646,11 +656,20 @@ pub struct Mp4FileMuxer {
 
 impl Mp4FileMuxer {
     /// [`Mp4FileMuxer`] インスタンスを生成する
+    ///
+    /// # エラー
+    ///
+    /// 初期出力のメモリ確保に失敗した場合は [`MuxError::Overflow`] を返す。
     pub fn new() -> Result<Self, MuxError> {
         Self::with_options(Mp4FileMuxerOptions::default())
     }
 
     /// 指定したオプションで [`Mp4FileMuxer`] インスタンスを生成する
+    ///
+    /// # エラー
+    ///
+    /// `options.reserved_moov_box_size` の長さの計算がオーバーフローする場合や、
+    /// 初期出力のメモリ確保に失敗した場合は [`MuxError::Overflow`] を返す。
     pub fn with_options(options: Mp4FileMuxerOptions) -> Result<Self, MuxError> {
         let mut this = Self {
             options,
@@ -673,22 +692,26 @@ impl Mp4FileMuxer {
             compatible_brands: vec![Brand::ISOM, Brand::ISO2, Brand::MP41],
         };
 
-        // ftyp ボックスをヘッダーバイト列に追加
-        self.initial_boxes_bytes = ftyp_box.encode_to_vec()?;
-
         // ftyp 更新用の余白と moov 用の予約領域を、共有 free ボックスとして確保する
         // （finalize 時に実際の利用状況に合わせて先頭領域を書き換える）
         let shared_free_payload_size = self
             .options
             .reserved_moov_box_size
-            .saturating_add(RESERVED_FTYP_UPDATE_FREE_PAYLOAD_SIZE);
-        let free_box = FreeBox {
-            payload: vec![0; shared_free_payload_size],
-        };
-        self.initial_boxes_bytes
-            .extend_from_slice(&free_box.encode_to_vec()?);
+            .checked_add(RESERVED_FTYP_UPDATE_FREE_PAYLOAD_SIZE)
+            .ok_or(MuxError::Overflow)?;
+        let shared_free_payload_size_u64 =
+            u64::try_from(shared_free_payload_size).map_err(|_| MuxError::Overflow)?;
+        let free_box_size = BoxSize::with_payload_size(FreeBox::TYPE, shared_free_payload_size_u64)
+            .map_err(|_| MuxError::Overflow)?;
+        let free_box_header = BoxHeader::new(FreeBox::TYPE, free_box_size);
 
-        self.mdat_box_offset = self.initial_boxes_bytes.len() as u64;
+        let ftyp_box_bytes = ftyp_box.encode_to_vec()?;
+
+        let head_region_size = ftyp_box_bytes
+            .len()
+            .checked_add(free_box_header.external_size())
+            .and_then(|size| size.checked_add(shared_free_payload_size))
+            .ok_or(MuxError::Overflow)?;
 
         // 可変長の mdat ボックスのヘッダーを書きこむ
         //
@@ -701,11 +724,32 @@ impl Mp4FileMuxer {
         // 処理が複雑になる割にサイズ的なメリットが薄い（4 バイト削減できるかどうか）ので、
         // ここではシンプルな方法を採用している
         let mdat_box_header = BoxHeader::new(MdatBox::TYPE, BoxSize::LARGE_VARIABLE_SIZE);
-        self.initial_boxes_bytes
-            .extend_from_slice(&mdat_box_header.encode_to_vec()?);
+        let initial_boxes_size = head_region_size
+            .checked_add(mdat_box_header.external_size())
+            .ok_or(MuxError::Overflow)?;
+
+        // 予約領域を含む初期出力を 1 回の容量確保で構築する。
+        // free のペイロードは一時 Vec を作らず、出力先の残り領域を直接ゼロ埋めする
+        let mut initial_boxes_bytes = Vec::new();
+        initial_boxes_bytes
+            .try_reserve_exact(initial_boxes_size)
+            .map_err(|_| MuxError::Overflow)?;
+        initial_boxes_bytes.extend_from_slice(&ftyp_box_bytes);
+
+        let mut box_header_bytes = [0u8; BoxHeader::MAX_SIZE];
+        let free_box_header_size = free_box_header.encode(&mut box_header_bytes)?;
+        initial_boxes_bytes.extend_from_slice(&box_header_bytes[..free_box_header_size]);
+        initial_boxes_bytes.resize(head_region_size, 0);
+
+        let mdat_box_header_size = mdat_box_header.encode(&mut box_header_bytes)?;
+        initial_boxes_bytes.extend_from_slice(&box_header_bytes[..mdat_box_header_size]);
+        debug_assert_eq!(initial_boxes_bytes.len(), initial_boxes_size);
+
+        self.initial_boxes_bytes = initial_boxes_bytes;
+        self.mdat_box_offset = u64::try_from(head_region_size).map_err(|_| MuxError::Overflow)?;
 
         // サンプルのデータが mdat ボックスに追記されていくように、ポジションを更新
-        self.next_position = self.initial_boxes_bytes.len() as u64;
+        self.next_position = u64::try_from(initial_boxes_size).map_err(|_| MuxError::Overflow)?;
 
         Ok(())
     }
@@ -713,7 +757,8 @@ impl Mp4FileMuxer {
     /// 構築する MP4 ファイルに含まれる初期ボックス群を表すバイト列を取得する
     ///
     /// 利用側は [`Mp4FileMuxer::append_sample()`] を呼び出す前に、このメソッドが返す内容で
-    /// 出力先を初期化しておく必要がある
+    /// 出力先を初期化しておく必要がある。この内容は [`Mp4FileMuxer::finalize()`] 後も
+    /// 変更されないが、初期化時のみ使うものであり、確定後に先頭へ書き戻してはならない。
     pub fn initial_boxes_bytes(&self) -> &[u8] {
         &self.initial_boxes_bytes
     }
@@ -924,6 +969,7 @@ impl Mp4FileMuxer {
     ///
     /// 映像トラックの全サンプルが `keyframe = false` の場合は
     /// [`MuxError::NoSyncSamples`] を返す。
+    /// 先頭の書き戻しのメモリ確保に失敗した場合は [`MuxError::Overflow`] を返す。
     ///
     /// 利用側は、このメソッドが返した結果を、出力先に反映する必要がある。
     pub fn finalize(&mut self) -> Result<&FinalizedBoxes, MuxError> {
@@ -1002,6 +1048,7 @@ impl Mp4FileMuxer {
         }
     }
 
+    /// 初期出力の先頭に上書きするボックスのバイト列と moov のオフセットを返す
     fn build_head_boxes_bytes(
         &self,
         ftyp_box_bytes: &[u8],
@@ -1016,13 +1063,13 @@ impl Mp4FileMuxer {
         {
             let trailing_size = head_region_size - required_head_size;
             if trailing_size == 0 || trailing_size >= BoxHeader::MIN_SIZE {
-                let mut head_boxes_bytes = ftyp_box_bytes.to_vec();
-                let moov_box_offset = ftyp_box_bytes.len() as u64;
-                head_boxes_bytes.extend_from_slice(moov_box_bytes);
-                if trailing_size > 0 {
-                    let free_box_bytes = Self::build_free_box_bytes(trailing_size)?;
-                    head_boxes_bytes.extend_from_slice(&free_box_bytes);
-                }
+                let head_boxes_bytes = Self::build_head_writeback_bytes(
+                    ftyp_box_bytes,
+                    Some(moov_box_bytes),
+                    trailing_size,
+                )?;
+                let moov_box_offset =
+                    u64::try_from(ftyp_box_bytes.len()).map_err(|_| MuxError::Overflow)?;
                 return Ok((head_boxes_bytes, moov_box_offset));
             }
         }
@@ -1032,33 +1079,69 @@ impl Mp4FileMuxer {
             .checked_sub(ftyp_box_bytes.len())
             .expect("bug: finalized ftyp should fit in reserved head region");
 
-        let mut head_boxes_bytes = ftyp_box_bytes.to_vec();
-        if trailing_size > 0 {
-            let free_box_bytes = Self::build_free_box_bytes(trailing_size)?;
-            head_boxes_bytes.extend_from_slice(&free_box_bytes);
-        }
+        let head_boxes_bytes =
+            Self::build_head_writeback_bytes(ftyp_box_bytes, None, trailing_size)?;
         Ok((head_boxes_bytes, self.next_position))
     }
 
-    fn build_free_box_bytes(total_size: usize) -> Result<Vec<u8>, MuxError> {
+    /// 先頭の書き戻しに必要な `ftyp`、任意の `moov`、残余の free ヘッダーだけを並べる
+    ///
+    /// `trailing_size` は 0 または [`BoxHeader::MIN_SIZE`] 以上でなければならない。
+    fn build_head_writeback_bytes(
+        ftyp_box_bytes: &[u8],
+        moov_box_bytes: Option<&[u8]>,
+        trailing_size: usize,
+    ) -> Result<Vec<u8>, MuxError> {
+        debug_assert!(
+            trailing_size == 0 || trailing_size >= BoxHeader::MIN_SIZE,
+            "bug: trailing free box size should be zero or at least BoxHeader::MIN_SIZE",
+        );
+        let free_header_bytes = if trailing_size > 0 {
+            Self::build_free_header_bytes(trailing_size)?
+        } else {
+            Vec::new()
+        };
+        let moov_len = moov_box_bytes.map_or(0, |bytes| bytes.len());
+        let head_size = ftyp_box_bytes
+            .len()
+            .checked_add(moov_len)
+            .and_then(|size| size.checked_add(free_header_bytes.len()))
+            .ok_or(MuxError::Overflow)?;
+        let mut head_boxes_bytes = Vec::new();
+        head_boxes_bytes
+            .try_reserve_exact(head_size)
+            .map_err(|_| MuxError::Overflow)?;
+        head_boxes_bytes.extend_from_slice(ftyp_box_bytes);
+        if let Some(moov_box_bytes) = moov_box_bytes {
+            head_boxes_bytes.extend_from_slice(moov_box_bytes);
+        }
+        head_boxes_bytes.extend_from_slice(&free_header_bytes);
+        Ok(head_boxes_bytes)
+    }
+
+    /// free ボックスのヘッダーのみを返す
+    ///
+    /// `total_size` はヘッダーを含む free ボックスの全長である。ペイロードは初期出力の
+    /// 残り領域をそのまま使うため、ここではヘッダーだけを構築する。
+    /// ISO/IEC 14496-12:2022 の 4.2.2 と 8.1.2 に従い、全長が u32 に収まる場合は 32 ビット、
+    /// 超える場合は 64 ビットのサイズ表現を使う (将来の改訂で変わる可能性がある)。
+    ///
+    /// # Panics
+    ///
+    /// `total_size` が [`BoxHeader::MIN_SIZE`] 未満の場合は panic する。
+    fn build_free_header_bytes(total_size: usize) -> Result<Vec<u8>, MuxError> {
         assert!(
             total_size >= BoxHeader::MIN_SIZE,
-            "bug: free box size should be larger than BoxHeader::MIN_SIZE",
+            "bug: free box size should be at least BoxHeader::MIN_SIZE",
         );
 
         let box_size = if let Ok(box_size) = u32::try_from(total_size) {
             BoxSize::U32(box_size)
         } else {
-            BoxSize::U64(total_size as u64)
+            BoxSize::U64(u64::try_from(total_size).map_err(|_| MuxError::Overflow)?)
         };
         let header = BoxHeader::new(FreeBox::TYPE, box_size);
-        let payload_size = total_size
-            .checked_sub(header.external_size())
-            .expect("free box total size should be larger than its header size");
-
-        let mut bytes = header.encode_to_vec()?;
-        bytes.extend_from_slice(&vec![0; payload_size]);
-        Ok(bytes)
+        Ok(header.encode_to_vec()?)
     }
 
     fn build_moov_box(&self) -> Result<MoovBox, MuxError> {
@@ -1551,8 +1634,9 @@ mod tests {
     use super::*;
     use alloc::format;
 
+    use crate::demux::{Input, Mp4FileDemuxer};
     use crate::{
-        Uint,
+        BoxType, Decode, Uint,
         boxes::{
             AudioSampleEntryFields, Avc1Box, AvccBox, BoxRecord, DopsBox, FtabBox, OpusBox,
             StppBox, StszBox, StyleRecord, Tx3gBox, VisualSampleEntryFields,
@@ -2752,6 +2836,372 @@ mod tests {
 
         let finalized = muxer.finalize().expect("failed to finalize");
         assert!(finalized.is_faststart_enabled());
+    }
+
+    /// 初期出力の予約領域レイアウトと、確定時の書き戻しが初期出力を変更しないことを確認する
+    #[test]
+    fn test_initial_boxes_layout_and_head_writeback() {
+        let options = Mp4FileMuxerOptions {
+            reserved_moov_box_size: 4096,
+            ..Default::default()
+        };
+        let mut muxer =
+            Mp4FileMuxer::with_options(options).expect("オプション付き muxer の作成に失敗した");
+        let initial_before = muxer.initial_boxes_bytes().to_vec();
+        // 初期出力は ftyp 28 + free ヘッダー 8 + (予約 + 64) + mdat ヘッダー 16 バイト
+        assert_eq!(initial_before.len(), 4096 + 116);
+
+        let (ftyp_box, ftyp_size) =
+            FtypBox::decode(&initial_before).expect("初期 ftyp のデコードに失敗した");
+        assert_eq!(ftyp_size, 28);
+        assert_eq!(ftyp_box.major_brand, Brand::ISOM);
+        let (free_header, free_header_size) = BoxHeader::decode(&initial_before[ftyp_size..])
+            .expect("free ヘッダーのデコードに失敗した");
+        assert_eq!(free_header.box_type, BoxType::Normal(*b"free"));
+        assert_eq!(free_header.box_size, BoxSize::U32(4096 + 64 + 8));
+        assert_eq!(free_header_size, 8);
+        let mdat_offset =
+            usize::try_from(muxer.mdat_box_offset).expect("mdat オフセットが usize に収まらない");
+        assert_eq!(mdat_offset, initial_before.len() - 16);
+        assert!(
+            initial_before[ftyp_size + free_header_size..mdat_offset]
+                .iter()
+                .all(|&byte| byte == 0),
+            "予約領域の free ペイロードはゼロ埋めされている"
+        );
+        assert_eq!(&initial_before[mdat_offset..mdat_offset + 4], &[0, 0, 0, 1]);
+        assert_eq!(&initial_before[mdat_offset + 4..mdat_offset + 8], b"mdat");
+        assert!(
+            initial_before[mdat_offset + 8..mdat_offset + 16]
+                .iter()
+                .all(|&byte| byte == 0),
+            "mdat の largesize は可変長を示す 0 になっている"
+        );
+
+        let sample_data = [11u8, 22, 33, 44, 55];
+        let initial_size = initial_before.len() as u64;
+        let sample = Sample {
+            encryption_info: None,
+            track_kind: TrackKind::Video,
+            sample_entry: Some(create_avc1_sample_entry()),
+            keyframe: true,
+            timescale: NonZeroU32::MIN.saturating_add(90_000 - 1),
+            duration: 3000,
+            composition_time_offset: None,
+            data_offset: initial_size,
+            data_size: sample_data.len(),
+        };
+        muxer
+            .append_sample(&sample)
+            .expect("サンプルの追加に失敗した");
+        let finalized = muxer.finalize().expect("確定に失敗した");
+        assert!(finalized.is_faststart_enabled());
+        assert!(
+            finalized.head_boxes_bytes.len() < mdat_offset,
+            "先頭の書き戻しに予約領域の free ペイロードを含めない"
+        );
+        let (final_ftyp, final_ftyp_size) =
+            FtypBox::decode(&finalized.head_boxes_bytes).expect("確定後 ftyp のデコードに失敗した");
+        assert_eq!(final_ftyp.major_brand, Brand::ISOM);
+        assert!(final_ftyp.compatible_brands.contains(&Brand::AVC1));
+        let moov_end = final_ftyp_size + finalized.moov_box_bytes.len();
+        assert_eq!(
+            finalized.moov_box_offset, final_ftyp_size as u64,
+            "moov は ftyp の直後に配置される"
+        );
+        assert_eq!(
+            finalized.head_boxes_bytes.len(),
+            moov_end + 8,
+            "先頭の書き戻しは ftyp + moov + free ヘッダーのみ"
+        );
+        let trailing_size = mdat_offset - moov_end;
+        let (free_header, _) = BoxHeader::decode(&finalized.head_boxes_bytes[moov_end..])
+            .expect("末尾 free ヘッダーのデコードに失敗した");
+        assert_eq!(free_header.box_type, BoxType::Normal(*b"free"));
+        assert_eq!(free_header.box_size, BoxSize::U32(trailing_size as u32));
+        assert_eq!(
+            muxer.initial_boxes_bytes(),
+            initial_before.as_slice(),
+            "確定後も初期出力は変わらない"
+        );
+    }
+
+    /// 先頭の free ボックス配置と残り 0 / 1〜7 / 8 / 余裕ありの境界を確認する
+    #[test]
+    fn test_head_boxes_bytes_placement_and_free_header() {
+        let ftyp_bytes = [0x11u8; 28];
+        let moov_bytes = [0x22u8; 40];
+        let mut muxer = Mp4FileMuxer::new().expect("muxer の作成に失敗した");
+        for trailing_size in [0usize, 1, 2, 7, 8, 4096] {
+            let head_region_size = ftyp_bytes.len() + moov_bytes.len() + trailing_size;
+            muxer.mdat_box_offset = head_region_size as u64;
+            muxer.next_position = 1_000_000;
+            let (head_bytes, moov_offset) = muxer
+                .build_head_boxes_bytes(&ftyp_bytes, &moov_bytes)
+                .expect("先頭ボックスの構築に失敗した");
+            if trailing_size == 0 || trailing_size >= 8 {
+                assert_eq!(moov_offset, ftyp_bytes.len() as u64);
+                assert_eq!(&head_bytes[..ftyp_bytes.len()], &ftyp_bytes[..]);
+                assert_eq!(
+                    &head_bytes[ftyp_bytes.len()..ftyp_bytes.len() + moov_bytes.len()],
+                    &moov_bytes[..]
+                );
+                if trailing_size == 0 {
+                    assert_eq!(head_bytes.len(), head_region_size);
+                } else {
+                    let free_header = Mp4FileMuxer::build_free_header_bytes(trailing_size)
+                        .expect("free ヘッダーの構築に失敗した");
+                    assert_eq!(
+                        head_bytes.len(),
+                        ftyp_bytes.len() + moov_bytes.len() + free_header.len()
+                    );
+                    assert_eq!(
+                        &head_bytes[ftyp_bytes.len() + moov_bytes.len()..],
+                        &free_header[..]
+                    );
+                    if trailing_size > 8 {
+                        assert!(head_bytes.len() < head_region_size);
+                    }
+                }
+            } else {
+                assert_eq!(moov_offset, muxer.next_position);
+                let free_header =
+                    Mp4FileMuxer::build_free_header_bytes(head_region_size - ftyp_bytes.len())
+                        .expect("free ヘッダーの構築に失敗した");
+                assert_eq!(
+                    head_bytes,
+                    [&ftyp_bytes[..], &free_header[..]].concat(),
+                    "残りが 1〜7 バイトなら moov を末尾に置き、free はヘッダーのみ返す"
+                );
+            }
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            // 全長が u32 を超えると free ヘッダーが 64 ビット表現になる
+            let trailing_size = u32::MAX as usize + 1;
+            let head_region_size = ftyp_bytes.len() + moov_bytes.len() + trailing_size;
+            muxer.mdat_box_offset = head_region_size as u64;
+            let (head_bytes, moov_offset) = muxer
+                .build_head_boxes_bytes(&ftyp_bytes, &moov_bytes)
+                .expect("先頭ボックスの構築に失敗した");
+            assert_eq!(moov_offset, ftyp_bytes.len() as u64);
+            assert_eq!(head_bytes.len(), ftyp_bytes.len() + moov_bytes.len() + 16);
+            let (free_header, _) =
+                BoxHeader::decode(&head_bytes[ftyp_bytes.len() + moov_bytes.len()..])
+                    .expect("64 ビット free ヘッダーのデコードに失敗した");
+            assert_eq!(free_header.box_type, BoxType::Normal(*b"free"));
+            assert_eq!(free_header.box_size, BoxSize::U64(trailing_size as u64));
+        }
+    }
+
+    /// free ヘッダーの 32 / 64 ビット表現を確認する
+    #[test]
+    fn test_build_free_header_bytes_width() {
+        let header_32 = Mp4FileMuxer::build_free_header_bytes(4096)
+            .expect("32 ビット free ヘッダーの構築に失敗した");
+        assert_eq!(header_32.len(), 8);
+        let (decoded_32, _) =
+            BoxHeader::decode(&header_32).expect("32 ビット free ヘッダーのデコードに失敗した");
+        assert_eq!(decoded_32.box_size, BoxSize::U32(4096));
+        let header_32_max = Mp4FileMuxer::build_free_header_bytes(u32::MAX as usize)
+            .expect("u32 境界の free ヘッダーの構築に失敗した");
+        assert_eq!(header_32_max.len(), 8);
+        let (decoded_32_max, _) = BoxHeader::decode(&header_32_max)
+            .expect("u32 境界の free ヘッダーのデコードに失敗した");
+        assert_eq!(decoded_32_max.box_size, BoxSize::U32(u32::MAX));
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let total_size = u32::MAX as usize + 1;
+            let header_64 = Mp4FileMuxer::build_free_header_bytes(total_size)
+                .expect("64 ビット free ヘッダーの構築に失敗した");
+            assert_eq!(header_64.len(), 16);
+            let (decoded_64, _) =
+                BoxHeader::decode(&header_64).expect("64 ビット free ヘッダーのデコードに失敗した");
+            assert_eq!(decoded_64.box_size, BoxSize::U64(total_size as u64));
+        }
+    }
+
+    /// 予約サイズが過大で長さ計算がオーバーフローするか容量確保に失敗する場合に拒否されることを確認する
+    #[test]
+    fn test_muxer_creation_rejects_excessive_reserved_moov_box_size() {
+        // 64 ビット環境では、最大値付近の各値が予約 + 64 の加算、free ボックスの全長計算、
+        // 先頭領域の加算、初期出力長の加算、容量確保の失敗という各経路を通る。
+        // 32 ビット環境では主に容量確保の失敗経路になるが、いずれも Overflow を返す
+        for reserved_moov_box_size in [
+            usize::MAX,
+            usize::MAX - 64,
+            usize::MAX - 80,
+            usize::MAX - 116,
+            usize::MAX - 200,
+        ] {
+            let options = Mp4FileMuxerOptions {
+                reserved_moov_box_size,
+                ..Default::default()
+            };
+            let error =
+                Mp4FileMuxer::with_options(options).expect_err("過大な予約サイズは拒否される");
+            assert!(
+                matches!(error, MuxError::Overflow),
+                "予約サイズ {reserved_moov_box_size} で予期しないエラー: {error}"
+            );
+        }
+    }
+
+    /// 初期出力に確定結果を上書きしたファイルを demux して読み戻せることを確認する
+    fn assert_reconstructed_file_roundtrip(reserved: usize, expected_faststart: bool) {
+        let options = Mp4FileMuxerOptions {
+            reserved_moov_box_size: reserved,
+            ..Default::default()
+        };
+        let mut muxer =
+            Mp4FileMuxer::with_options(options).expect("オプション付き muxer の作成に失敗した");
+        let initial_before = muxer.initial_boxes_bytes().to_vec();
+        let sample_data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let initial_size = initial_before.len() as u64;
+        let sample = Sample {
+            encryption_info: None,
+            track_kind: TrackKind::Video,
+            sample_entry: Some(create_avc1_sample_entry()),
+            keyframe: true,
+            timescale: NonZeroU32::MIN.saturating_add(90_000 - 1),
+            duration: 3000,
+            composition_time_offset: None,
+            data_offset: initial_size,
+            data_size: sample_data.len(),
+        };
+        muxer
+            .append_sample(&sample)
+            .expect("サンプルの追加に失敗した");
+        let finalized = muxer.finalize().expect("確定に失敗した");
+        assert_eq!(finalized.is_faststart_enabled(), expected_faststart);
+        let head_region_size = usize::try_from(finalized.mdat_box_offset)
+            .expect("mdat オフセットが usize に収まらない");
+        assert!(
+            finalized.head_boxes_bytes.len() <= head_region_size,
+            "先頭の書き戻しは先頭領域の範囲内に収まる"
+        );
+
+        let mut file = initial_before.clone();
+        file.extend_from_slice(&sample_data);
+        for (offset, bytes) in finalized.offset_and_bytes_pairs() {
+            let start = usize::try_from(offset).expect("オフセットが usize に収まらない");
+            let end = start + bytes.len();
+            if file.len() < end {
+                file.resize(end, 0);
+            }
+            file[start..end].copy_from_slice(bytes);
+        }
+
+        let (ftyp_box, _) = FtypBox::decode(&file).expect("ftyp のデコードに失敗した");
+        assert_eq!(ftyp_box.major_brand, Brand::ISOM);
+        assert!(ftyp_box.compatible_brands.contains(&Brand::AVC1));
+        let mdat_offset = usize::try_from(finalized.mdat_box_offset)
+            .expect("mdat オフセットが usize に収まらない");
+        assert_eq!(&file[mdat_offset + 4..mdat_offset + 8], b"mdat");
+        let moov_offset = usize::try_from(finalized.moov_box_offset)
+            .expect("moov オフセットが usize に収まらない");
+        assert_eq!(&file[moov_offset + 4..moov_offset + 8], b"moov");
+        assert_eq!(
+            muxer.initial_boxes_bytes(),
+            initial_before.as_slice(),
+            "確定後も初期出力は変わらない"
+        );
+        assert_eq!(
+            &file[initial_size as usize..initial_size as usize + sample_data.len()],
+            &sample_data[..],
+            "サンプルデータは書き戻しで壊れない"
+        );
+
+        let mut demuxer = Mp4FileDemuxer::new();
+        while let Some(required) = demuxer.required_input() {
+            let start = usize::try_from(required.position).expect("要求位置が usize に収まらない");
+            let end = match required.size {
+                Some(size) => start + size,
+                None => file.len(),
+            };
+            demuxer.handle_input(Input {
+                position: required.position,
+                data: &file[start..end],
+            });
+        }
+        let tracks = demuxer.tracks().expect("トラックの読み出しに失敗した");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].kind, TrackKind::Video);
+        let demuxed = demuxer
+            .next_sample()
+            .expect("サンプルの読み出しに失敗した")
+            .expect("サンプルが存在しない");
+        assert_eq!(demuxed.track.kind, TrackKind::Video);
+        assert_eq!(demuxed.timestamp, 0);
+        assert_eq!(demuxed.duration, 3000);
+        assert_eq!(demuxed.data_size, sample_data.len());
+        let data_offset =
+            usize::try_from(demuxed.data_offset).expect("サンプルオフセットが usize に収まらない");
+        assert_eq!(
+            &file[data_offset..data_offset + demuxed.data_size],
+            &sample_data[..]
+        );
+        assert!(
+            demuxer
+                .next_sample()
+                .expect("次のサンプルの読み出しに失敗した")
+                .is_none()
+        );
+    }
+
+    /// 十分な予約がある場合に先頭 moov の faststart 往復を確認する
+    #[test]
+    fn test_reconstructed_file_roundtrip_with_faststart() {
+        assert_reconstructed_file_roundtrip(8192, true);
+    }
+
+    /// 予約なしの場合に末尾 moov の往復を確認する
+    #[test]
+    fn test_reconstructed_file_roundtrip_without_reservation() {
+        assert_reconstructed_file_roundtrip(0, false);
+    }
+
+    /// 先頭 moov の残余サイズ境界でも確定結果を上書きして demux できることを確認する
+    #[test]
+    fn test_reconstructed_file_roundtrip_boundaries() {
+        // 確定後の ftyp と moov の長さは予約サイズに依存しないため、十分な予約で測る
+        let (ftyp_size, moov_size) = {
+            let options = Mp4FileMuxerOptions {
+                reserved_moov_box_size: 8192,
+                ..Default::default()
+            };
+            let mut probe =
+                Mp4FileMuxer::with_options(options).expect("境界計測用 muxer の作成に失敗した");
+            let initial_size = probe.initial_boxes_bytes().len() as u64;
+            let sample = Sample {
+                encryption_info: None,
+                track_kind: TrackKind::Video,
+                sample_entry: Some(create_avc1_sample_entry()),
+                keyframe: true,
+                timescale: NonZeroU32::MIN.saturating_add(90_000 - 1),
+                duration: 3000,
+                composition_time_offset: None,
+                data_offset: initial_size,
+                data_size: 8,
+            };
+            probe
+                .append_sample(&sample)
+                .expect("境界計測用サンプルの追加に失敗した");
+            let finalized = probe.finalize().expect("境界計測用 muxer の確定に失敗した");
+            let (_, ftyp_size) = FtypBox::decode(&finalized.head_boxes_bytes)
+                .expect("境界計測用 ftyp のデコードに失敗した");
+            (ftyp_size, finalized.moov_box_size())
+        };
+
+        // 初期出力の固定長は ftyp 28 + free ヘッダー 8 + 64 + mdat ヘッダー 16 = 116
+        for trailing_size in [0usize, 1, 2, 7, 8, 4096] {
+            let reserved_moov_box_size = (trailing_size + moov_size + ftyp_size)
+                .checked_sub(100)
+                .expect("境界用の予約サイズが負になった");
+            let expected_faststart = trailing_size == 0 || trailing_size >= 8;
+            assert_reconstructed_file_roundtrip(reserved_moov_box_size, expected_faststart);
+        }
     }
 
     /// 複数ビデオサンプルのテスト

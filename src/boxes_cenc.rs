@@ -719,15 +719,37 @@ impl From<&SampleEncryptionInfo> for SencSample {
 /// 常に [`crate::ErrorKind::Unsupported`] を返す。正式な API は
 /// [`SencBox::decode_with_iv_size()`] である。
 ///
-/// # 対応フラグ
+/// # サブサンプル暗号化フラグ
 ///
 /// flags はサブサンプル暗号化を示す `0x000002` のみ対応する。それ以外のビットが立っている
 /// 入力のデコードは [`crate::ErrorKind::InvalidData`] を返す。
+/// フラグの値は [`SencBox::subsample_encryption`] に保持し、デコードとエンコードで共用する。
+/// `sample_count` が 0 の箱もフラグを保持したまま受理し、再エンコードでは同じフラグを書く。
 ///
-/// なお、ここでの扱いは ISO/IEC 23001-7:2023 に基づくものであり、将来の改訂で
-/// 変わる可能性がある。
+/// `subsample_encryption` が `true` の場合、各サンプルの IV の後に `subsample_count`
+/// (16 ビット) を書き、`subsamples` が空でも 0 を書く。`false` の場合は
+/// `subsample_count` を書かず、空でない `subsamples` を持つサンプルがあるとエンコードは
+/// [`crate::ErrorKind::InvalidInput`] を返す。
+///
+/// # サブサンプル数 0 の扱い
+///
+/// ISO/IEC 23001-7:2023 9.1 は `subsample_count` に正の値を要求するが、このライブラリの
+/// デコーダーは 0 を受理し、エンコードでも 0 をそのまま出力する。これは既存の入出力との
+/// 互換性のための扱いであり、規格に適合する値として扱うものではない。
+///
+/// なお、ここでの扱いは ISO/IEC 23001-7:2023 7.2.1〜7.2.3 と 9.1 に基づくものであり、
+/// 将来の改訂で変わる可能性がある。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SencBox {
+    /// サブサンプル暗号化フラグ (flags の `0x000002`)
+    ///
+    /// `true` の場合は各サンプルの IV の後に `subsample_count` (16 ビット) を書き、
+    /// `subsamples` が空でも 0 を書く。`false` の場合は `subsample_count` を書かず、
+    /// 空でない `subsamples` を持つサンプルがあるとエンコードは
+    /// [`crate::ErrorKind::InvalidInput`] を返す。
+    /// デコードでは flags の値をそのまま保持し、`sample_count` が 0 の箱でも保持する。
+    pub subsample_encryption: bool,
+
     /// サンプルごとの SAI
     ///
     /// 要素数が `sample_count` になる。constant IV を使うサンプルは `iv` が空になる。
@@ -846,17 +868,21 @@ impl SencBox {
                 return Err(Error::invalid_data("SencBox has trailing bytes"));
             }
 
-            Ok((Self { samples }, header.external_size() + payload.len()))
+            Ok((
+                Self {
+                    subsample_encryption,
+                    samples,
+                },
+                header.external_size() + payload.len(),
+            ))
         })
     }
 
-    /// サブサンプル暗号化を示す flags を立てる必要があるかを返す
+    /// サブサンプル暗号化フラグを返す
     ///
-    /// サブサンプルを 1 つでも持つサンプルがあれば `true` になる。
+    /// [`SencBox::subsample_encryption`] の値をそのまま返す。
     fn uses_subsample_encryption(&self) -> bool {
-        self.samples
-            .iter()
-            .any(|sample| !sample.subsamples.is_empty())
+        self.subsample_encryption
     }
 
     /// エンコードする IV サイズを決める
@@ -890,6 +916,18 @@ impl SencBox {
 impl Encode for SencBox {
     fn encode(&self, buf: &mut [u8]) -> Result<usize> {
         let subsample_encryption = self.uses_subsample_encryption();
+        // サブサンプル暗号化フラグが立っていないのにサブサンプル表がある場合、
+        // その表を表現できないため書き込み前に拒否する
+        if !subsample_encryption
+            && self
+                .samples
+                .iter()
+                .any(|sample| !sample.subsamples.is_empty())
+        {
+            return Err(Error::invalid_input(
+                "SencBox has subsamples but subsample_encryption is false",
+            ));
+        }
         // IV サイズは書き込みには使わないが、全サンプルで同じ長さかつ
         // 0 / 8 / 16 であることを書き込み前に検査する
         self.resolve_iv_size()?;

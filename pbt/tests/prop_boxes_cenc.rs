@@ -418,7 +418,21 @@ fn arb_senc_box(ctx: &mut TestCaseContext) -> (SencBox, u8) {
     for _ in 0..sample_count {
         samples.push(arb_senc_sample(ctx, usize::from(iv_size)));
     }
-    (SencBox { samples }, iv_size)
+    // 空でないサブサンプル表を持つサンプルがあればフラグは必ず true にする。
+    // 全サンプルのサブサンプル表が空またはサンプルが 0 件の場合は true と false の
+    // 両方を生成できるようにする
+    let subsample_encryption = if samples.iter().any(|sample| !sample.subsamples.is_empty()) {
+        true
+    } else {
+        noprop::sample_bool(ctx)
+    };
+    (
+        SencBox {
+            subsample_encryption,
+            samples,
+        },
+        iv_size,
+    )
 }
 
 /// `SaizBox` を生成する
@@ -487,7 +501,8 @@ fn arb_saio_box(ctx: &mut TestCaseContext) -> SaioBox {
 /// SencBox の encode / decode (IV サイズ指定) roundtrip
 ///
 /// サブサンプルあり・なしと、constant IV (IV サイズ 0) と per-sample IV (8 / 16) の
-/// 組み合わせを検証する。
+/// 組み合わせ、`subsample_encryption` が `true` / `false` の場合と、`true` で
+/// サブサンプル表が空の場合も含めて検証する。
 #[test]
 fn senc_box_roundtrip() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("MP4_RS_PBT_SEED")?;

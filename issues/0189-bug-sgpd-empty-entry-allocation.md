@@ -1,29 +1,31 @@
-# `SgpdBox` の空エントリでメモリが 12 倍に増幅する
+# `SgpdBox` が空または短い `Unknown` エントリーを件数の上限なく展開する
 
 - Created: 2026-12-21
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-sgpd-empty-entry-allocation
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-22
 
 ## 目的
 
-`SgpdBox` がエントリを持たない長さ 0 のエントリを大量に含む場合に、4 バイトの `description_length` ごとに 48 バイトの `SgpdEntry` を確保するのを抑える。
+`sgpd` 1 個で保持する `SgpdEntry::Unknown` の件数を制限し、空や短いエントリーが多い場合に、外側の `Vec<SgpdEntry>` の要素領域が入力に比例して増え続けるのを防ぐ。
 
 ## 現状
 
-`src/boxes_cenc.rs` の `SgpdBox::decode` は、version 1 の `default_length == 0` のとき、各エントリの前に 4 バイトの `description_length` を持つ。`grouping_type` が `seig` 以外の場合は、各エントリを `SgpdEntry::Unknown` として保持する。`SgpdEntry` は `Seig(SeigEntry)` と `Unknown(Vec<u8>)` の列挙型で、64 bit 環境で 48 バイトである。最小 4 バイトの空エントリごとに 48 バイトを確保するので 12 倍になる。
+ISO/IEC 14496-12:2022 8.9.3.2〜8.9.3.3 では `entry_count` は 32 ビットで、version 1 の `default_length` が 0 なら各エントリーの前に 32 ビットの `description_length` があり、非 0 なら指定された固定長の本体だけが並ぶ。`src/boxes_cenc.rs` の `SgpdBox::decode` はそれぞれ件数と 4 バイトまたは固定長との積が残りに収まるか検査するが、件数自体に独自の上限はない。
 
-`default_length` が 0 でない場合は `description_length` を持たず、エントリのペイロード長に従う。open / pending の issue に重複はない。
+`grouping_type` が `seig` 以外なら本体を `SgpdEntry::Unknown(Vec<u8>)` に保持する。x86_64 Linux、rustc 1.95.0 では `SgpdEntry` は 48 バイト。通常ヘッダーの version 1 で空の可変長エントリーが N 件なら入力は `24 + 4N` バイト、固定長 1 バイトなら `24 + N` バイトに対し、要素領域はどちらも `48N` バイトとなる。エントリー部分に対してそれぞれ 12 倍、48 倍であり、余剰容量や本体の確保は含めない。空の本体自体には確保がなく、共有バッファに替えるだけではこの問題は解消しない。これらは現行実装の受理例であり、任意のグループ種別で空の記述が規格に適合することを意味しない。
+
+`validate_box` などの構造検証も対応版の `SgpdBox::decode` を呼ぶ。一方、`Fmp4SegmentDemuxer` が型付きで解釈するのは `seig` だけで、`Fmp4SegmentMuxer` が作る `sgpd` も `seig` である。issue 0172 の `seig` 解釈や既存の encode 時の一時領域削減とは別の問題である。
 
 ## 設計方針
 
-- エントリ数に上限を設け、入力長と `SgpdEntry` のサイズから最大メモリを見積もって、上限を超える場合は `InvalidData` を返す。
-- 必要ならエントリのペイロードを共有バッファの範囲として保持する。公開 API が変わる場合は `CHANGES.md` に `[CHANGE]` を記載する。
-- 空の `Unknown` エントリを並べた入力で、確保メモリと拒否条件をテストする。
+- version 1 かつ `grouping_type != seig` に限り、固定長・可変長ともに `SgpdBox::MAX_UNKNOWN_ENTRIES` を 65,535 件とする。8.9.4 のフラグメント利用時の `stbl` 内の同一トラック・同一種別の定義数（65,536 未満）を目安とし、上記環境で要素分を約 3 MiB に抑える。これは `traf` 内を含めて適用する本ライブラリの制限であり、規格がすべての `sgpd` に課す上限ではない。従来読めた入力も超過時は拒否する。
+- decode は `entry_count` を読んだ直後、残量計算とエントリーの展開より前に超過を `InvalidData` とする。上限内は既存の長さ・末尾検査と `Vec::new()` からの追加を維持する。encode も version と `default_length` の組を検査した後、`entry_sizes` の確保前に同じ上限を検査し、超過を `InvalidInput` とする。
+- 公開型は変えず、`seig` の version 0 / 1 と未対応形式の扱いは維持する。`SgpdBox` の doc と `skills/shiguredo-mp4/SKILL.md` に対象と制限を明記し、`CHANGES.md` の `## develop` に `[FIX]` で受理範囲の変更と公開定数を記載する。
 
 ## 完了条件
 
-- `default_length == 0` で空エントリを大量に並べた `SgpdBox` が、4 バイトごとに 48 バイトを確保する実装にならない。
-- `seig` と `Unknown` のエントリ内容がデコード・エンコードで維持される。
-- エントリ数の境界値と空エントリのテストが追加される。
+- `tests/test_boxes_cenc.rs` で空の可変長と固定長 1 バイトの `Unknown` が各 0 件、65,535 件なら往復し、65,536 件なら本体が揃っていても decode は `InvalidData`、encode は `InvalidInput` になる。件数欄で終わる超過入力でも切り詰めより先に件数超過を報告する。`tests/test_boxes.rs` で `validate_box` からも超過を検出する。
+- 上限時の要素分は上記環境で `65,535 × 48` = 3,145,680 バイト。`entries.capacity()` と要素サイズの積も別途記録する。容量と件数の一致や、上限内の 1 件当たりのサイズ削減は要求しない。
+- 可変長で空と非空が混在する場合の順序・内容を保持する。上限内の切り詰め、末尾の余分なデータ、固定長不一致のエラーと、`seig` の既知バイト列・`pbt/tests/prop_boxes_cenc.rs` の往復試験を維持する。`seig` には上記件数制限を適用しないことを確認し、上記の doc・利用者向けスキル・変更履歴を更新する。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。

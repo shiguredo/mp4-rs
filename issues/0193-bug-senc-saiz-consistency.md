@@ -3,8 +3,8 @@
 - Created: 2026-12-21
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-senc-saiz-consistency
-- Polished: {YYYY-MM-DD}
-- Deps-Open: 0190, 0199
+- Polished: 2026-12-22
+- Deps-Open: 0179, 0190, 0199
 
 ## 目的
 
@@ -16,22 +16,21 @@
 
 本ライブラリは `senc` を正として受理するが、`saiz` / `saio` を参照する別の実装は異なる件数や位置で SAI を読む可能性がある。open / pending の issue に重複はない。
 
+ISO/IEC 14496-12:2022 8.7.8.1 は `saiz` に対応する `saio` を要求するが、8.7.8.3 は末尾に SAI のないサンプルがある場合に短い `saiz` を許す。8.7.9.3 と 8.8.14 は `saio` の個数と基準位置を定める。ISO/IEC 23001-7:2023 7.2.1 の `senc` は SAI の格納先の一つである。件数の完全一致と `senc` 内の位置への限定は、同じ SAI を参照することを保証するための本ライブラリの受理条件とする。
+
 ## 設計方針
 
-- 0190 の `SencSamples` と 0199 の `subsample_encryption` を使い、`SencBox` のアクセサーでサンプル数と各サンプルの SAI 長を取得する。`samples.len()` や `SencSample` の直接走査に依存しない。
-- `senc` がある場合も、`saiz` が存在すれば `saiz.sample_count == sample_count` を必須にする。
-- `saiz.default_sample_info_size` が 0 でない場合は、各 `senc` サンプルの SAI 長が既定長と一致することを確認する。0 の場合は `saiz.sample_info_sizes` の各値と照合する。
-- `saio` が存在する場合は、`saio.offsets` の数が 1 または `traf.trun_boxes.len()` のどちらかであることを確認する。各 offset を `saio_base_offset` の基準位置から解決し、対応する `trun` の先頭サンプルの SAI 開始位置と一致することを、入力 `moof` 内の `senc` ボックスの位置とサンプルごとの SAI 長の累積から計算して確認する。offset が 1 個の場合は全サンプルの SAI が連続するものとして先頭サンプルの開始位置を見る。
-- 不一致は `DemuxError::DecodeError(Error::invalid_data(...))` にする。`senc` と `saiz` の整合が取れている既存の入力は受理を維持する。
-- 整合検査は `senc` のサンプル数分の比較になるため、サンプル数上限の検査より前に巨大な比較ループを始めない。
+- `handle_media_segment_inner` で入力 `data` の `moof_offset` から `moof_size` バイトの範囲を `BoxHeader` で一度走査し、各 `traf` 直下の `senc` の位置を出現順に対応付ける。`senc` のない `traf` と読み飛ばすトラックも順番に含める。`TrafBox` は子の入力順を保持しないので、再エンコード結果や mux 用の `compute_senc_sai_offsets` から位置を推定しない。
+- `resolve_traf_encryption` に入力スライス先頭基準の位置を渡す。0179 の出力総数検査、既存の重複・型・基準位置の検査、`senc` のデコードと `SencBox::sample_count()` による `traf` との件数照合を通ってから、暗号化情報への変換前に以下を検査する。`senc` 単独と `senc` のない経路は変えない。片方だけ併存する場合も存在する箱を照合し、対の欠落自体の扱いは変更しない。
+- `saiz` があれば、まず `saiz.sample_count` と `senc` の件数の一致を確認する。0190 の `SencBox::aux_info_sizes()` を順に読み、`saiz.default_sample_info_size` が 0 でなければ既定長、0 なら `saiz.sample_info_sizes` の各値と `usize` で比較する。0199 のフラグを使い、`CountOnly` は全件 0 バイトとする。
+- `saio` があれば `saio_base_offset` と `saio_offset_position` で各 offset を同じスライス先頭基準に直す。期待位置 P は入力の `senc` 先頭 + 実際のヘッダー長（8 または 16 バイト）+ FullBox の 4 バイト + `sample_count` の 4 バイト。offset が 1 個なら P と照合する。それ以外は `trun` 数と同数を要求し、各 `trun` について P に先行する全 `trun` の SAI 長を加えた位置と照合する。空の `trun` や全件 0 バイトでも同じ規則を使い、位置を進めない。`trun` がなければ offset は 0 個または P を指す 1 個とする。
+- サンプルごとの配列を追加せず、長さの比較と位置の累積は 1 回の走査で行う。範囲外、算術オーバーフロー、件数・長さ・位置の不一致は `DemuxError::DecodeError(Error::invalid_data(...))` とする。
 - 入力の受理条件が変わるため、`CHANGES.md` の `## develop` に `[FIX]` を記載する。
 
 ## 完了条件
 
-- `senc` と `saiz` の `sample_count` が異なる入力が `InvalidData` になる。
-- `saiz` の既定 SAI 長またはサンプルごとの SAI 長が、`senc` の各サンプルの SAI 長と一致しない入力が `InvalidData` になる。
-- `saio` の offset が対応する `senc` の SAI 開始位置と一致しない入力が `InvalidData` になる。
-- 0199 のサブサンプル暗号化フラグが立ち、全サブサンプルが空の `senc` でも、SAI 長がフラグに従って計算される。
-- 両者の整合が取れた入力は従来どおり成功し、`senc` の暗号化情報が返る。
+- `tests/test_demux_fmp4_segment.rs` で `senc` を残し、IV 16 バイト、サブサンプル数 `[1, 0]` の 2 件に対し、`saiz` の件数 1、既定長 24、個別長 `[18, 24]` をそれぞれ `InvalidData` とする。正しい長さは `[24, 18]`。フラグありで全件空なら `[18, 18]` とする（ISO/IEC 23001-7:2023 9.1 では件数欄があれば正の値が必要だが、0 の扱いは 0199 の互換方針に従う）。
+- 上記 `[24, 18]` を各 1 件の 2 つの `trun` に分け、解決後の位置 `[P]` と `[P, P + 24]` で成功し、個数違い、先頭または後続の 1 バイトのずれで `InvalidData` になる。空の `trun`、`CountOnly`、0 件でも上記の位置規則を確認する。
+- `moof` より前に別のボックスがある場合、複数の `traf`、子の順番が mux と異なる場合、`largesize` の `senc`、明示的な `base_data_offset` と非ゼロの `file_offset` でも、整合する入力から従来どおり暗号化情報が返る。`senc` のない経路と `seig` 適用の既存テストも成功する。
 - `CHANGES.md` の `## develop` に `[FIX]` がある。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。

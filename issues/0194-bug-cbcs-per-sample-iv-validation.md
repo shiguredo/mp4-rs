@@ -1,7 +1,7 @@
 # `cbcs` の per-sample IV 0 要件を検証する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/fix-cbcs-per-sample-iv-validation
 - Polished: 2026-12-22
 
@@ -41,3 +41,13 @@ open / pending の issue に重複はない。
 - 上記の mux / demux テストと 3 つの PBT が成功し、`cens` の per-sample IV と `cbcs` の constant IV の検証が両方残る。
 - `CHANGES.md` の `## develop` に `[FIX]` がある。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
+
+## 解決方法
+
+- `src/boxes_cenc.rs` の `check_tenc_for_scheme` で、パターン暗号化パラメーターの検査の後、`scheme_type == cbcs` かつ `default_is_protected == 1` では `default_per_sample_iv_size == 0` を要求し、違反を `ErrorKind::InvalidInput` で拒否するようにした。既存の `default_constant_iv` 16 バイト検査は維持している。`SinfBox::decode` にも同じ要件を追加し、デコードでは `ErrorKind::InvalidData` を返す。`TencBox` 単体の検査、保護なし `cbcs` の IV 0・constant IV なし、`cbcs` 以外のスキームの扱いは変えていない。
+- `src/demux_fmp4_segment.rs` の `check_seig_entry_against_tenc` で、`is_protected` の一致検査の後、`tenc` との `Per_Sample_IV_Size` 比較より前に、参照された保護あり `cbcs` の `seig` が `per_sample_iv_size != 0` なら `DemuxError::DecodeError(ErrorKind::InvalidData)` を返すようにした。未参照の `seig` にはスキーム別検査を追加していない。`cbcs` のパターン・KID・constant IV の既存検査と KID 切り替えの扱いは維持している。
+- `tests/test_boxes_cenc.rs` で保護あり `cbcs` の per-sample IV 8 / 16 について、`SinfBox` のエンコードが `InvalidInput`、デコードが `InvalidData` になることを確認した。デコード入力は `SinfBox` のエンコードを通さず、子ボックスを個別にエンコードして組み立てた。保護あり `cbcs` の IV 0 + constant IV 16 バイトは既存テストで成功し、保護なし `cbcs` の IV 0 + constant IV なしは PBT `sinf_box_roundtrip` で往復を確認している。
+- `tests/test_mux_fmp4_segment.rs` で保護あり `cbcs` の IV 8 / 16 をサンプルエントリーに持つ入力を `create_media_segment_metadata` に渡すと、サンプルエントリー投入時に `MuxError::EncodeError(ErrorKind::InvalidInput)` になることを確認した。共通の `create_encv_sinf_box` と `create_encv_sample_entry_with_zero_pattern_tenc` は `cens` の per-sample IV 16 に変更し、`drm_video_sample` と呼び出し元は `cbcs` 専用エントリー (IV 0、constant IV 16、`hev1`) を使うようにして、`cmaf_ftyp_uses_cmfc_brand` を含む既存テストの検証を維持した。`muxer_rejects_kid_rotation_with_pattern_per_sample_tenc` は `cens` の KID 切り替え拒否を維持する。
+- `tests/test_demux_fmp4_segment.rs` では、共通の `create_encv_sample_entry` を `cens` の per-sample IV 16 に、`create_video_drm_sample` とその呼び出し元を `cbcs` の constant IV 専用に変更した。`build_cbcs_constant_iv_segments` の正しい初期化セグメントに対し、パターンを揃えて KID を切り替えた per-sample IV 8 / 16 バイトで constant IV を持たない `seig` を `sbgp` から参照させ、初期化セグメント処理は成功し、メディアセグメント処理で `InvalidData` になることを確認した。`seig_kid_rotation_with_pattern_per_sample_tenc_is_unsupported` は `cens` の KID 切り替え拒否を維持する。
+- `pbt/tests/prop_boxes_cenc.rs` の `arb_tenc_box` / `arb_tenc_box_for_scheme` と `pbt/tests/prop_additional_boxes.rs` の `arb_tenc_box` で、`cbcs` かつ `default_is_protected == 1` の場合は `default_per_sample_iv_size` を 0 にし、constant IV を 16 バイトに固定した。`pbt/tests/prop_fmp4_segment_mux_demux.rs` の `cbcs` 生成器は既に同じ値を使っていたため変更していない。
+- `TencBox` / `SeigEntry` / `SinfBox` / `EncvBox` / `EncaBox` の doc、`skills/shiguredo-mp4/SKILL.md`、`CHANGES.md` の `## develop` に `[FIX]` で、保護あり `cbcs` の per-sample IV 0 と constant IV 16 バイト、参照された `seig` の拒否、未参照 `seig` を検査しないことを記載した。

@@ -63,7 +63,7 @@ use crate::{
     boxes::{
         Brand, DinfBox, FtypBox, HdlrBox, MdatBox, MdhdBox, MdiaBox, MediaHeader, MfhdBox, MfraBox,
         MfroBox, MinfBox, MoofBox, MoovBox, MvexBox, MvhdBox, NmhdBox, PsshBox, SaioBox, SaizBox,
-        SampleEncryptionInfo, SampleEntry, SbgpBox, SbgpEntry, SeigEntry, SencBox, SencSample,
+        SampleEncryptionInfo, SampleEntry, SbgpBox, SbgpEntry, SeigEntry, SencBox, SencSampleList,
         SencSamples, SgpdBox, SgpdEntry, SidxBox, SidxReference, SmhdBox, StblBox, StcoBox,
         SthdBox, StscBox, StsdBox, StssBox, StszBox, SttsBox, StypBox, TencBox, TfdtBox, TfhdBox,
         TfraBox, TfraEntry, TkhdBox, TrafBox, TrakBox, TrexBox, TrunBox, TrunSampleColumns,
@@ -303,6 +303,12 @@ struct ResolvedSegmentTrack {
     ///
     /// `senc` / `saiz` / `saio` を書き出すときに使う。暗号化されていないトラックは `None`。
     encryption_samples: Option<Vec<SampleEncryptionInfo>>,
+
+    /// `tenc` の `default_per_sample_iv_size`
+    ///
+    /// [`ResolvedSegmentTrack::encryption_samples`] が `Some` のときだけ値を持つ。
+    /// `senc` はサンプルごとの IV サイズを保持しないため、`senc` を組み立てるときに使う。
+    encryption_iv_size: Option<u8>,
 
     /// `seig` サンプルグループで KID または constant IV を切り替える場合に
     /// `traf` へ書き出すボックス群
@@ -1736,69 +1742,68 @@ impl Fmp4SegmentMuxer {
             // 3 つを常に揃えて書く。
             let mut unknown_boxes = Vec::new();
             if let Some(encryption_samples) = &resolved_track.encryption_samples {
-                let sample_count = u32::try_from(encryption_samples.len()).map_err(|_| {
-                    MuxError::EncodeError(Error::invalid_input(
-                        "sample auxiliary information sample count exceeds u32::MAX",
-                    ))
-                })?;
                 // サンプルごとの SAI (IV とサブサンプル) を 1 件でも持つかどうかで、
-                // `senc` の保持形式と `saiz` の SAI 長の求め方を切り替える
+                // `senc` の保持形式を切り替える
                 let has_aux_info = encryption_samples
                     .iter()
                     .any(|sample| !sample.iv.is_empty() || !sample.subsamples.is_empty());
-                let (senc_box, sample_info_sizes) = if has_aux_info {
+                let senc_box = if has_aux_info {
                     // `senc` は KID を持たないため、`SampleEncryptionInfo` から
-                    // `SencSample` に変換して書き出す
-                    let senc_samples: Vec<SencSample> =
-                        encryption_samples.iter().map(SencSample::from).collect();
+                    // `SencSampleList` を構築して書き出す。IV サイズはトラックの
+                    // `tenc.default_per_sample_iv_size` を使う
+                    let iv_size = resolved_track
+                        .encryption_iv_size
+                        .expect("encrypted track must have a per-sample IV size");
                     // 空でないサブサンプル表を持つサンプルが 1 件でもある場合だけ
-                    // サブサンプル暗号化フラグを立てる。同じ値を `senc` の flags と
-                    // `saiz` の SAI 長の計算に使う
-                    let subsample_encryption = senc_samples
+                    // サブサンプル暗号化フラグを立てる
+                    let subsample_encryption = encryption_samples
                         .iter()
                         .any(|sample| !sample.subsamples.is_empty());
-                    // `saiz` は `default_sample_info_size` を使わず、サンプルごとの SAI 長を並べる。
-                    // 長さが u8 に収まらない場合は `saiz` で表現できないためエラーにする
-                    let mut sample_info_sizes = Vec::new();
-                    for sample in &senc_samples {
-                        let size = sample
-                            .aux_info_size(subsample_encryption)
-                            .ok_or(MuxError::Overflow)?;
-                        sample_info_sizes.push(u8::try_from(size).map_err(|_| {
-                            MuxError::EncodeError(Error::invalid_input(
-                                "sample auxiliary information size exceeds u8::MAX",
-                            ))
-                        })?);
+                    SencBox {
+                        subsample_encryption,
+                        samples: SencSamples::PerSample(SencSampleList::try_from_encryption_infos(
+                            iv_size,
+                            encryption_samples,
+                        )?),
                     }
-                    (
-                        SencBox {
-                            subsample_encryption,
-                            samples: SencSamples::PerSample(senc_samples),
-                        },
-                        sample_info_sizes,
-                    )
                 } else {
                     // サンプルごとの SAI がない場合は `senc` に件数だけを書き、
-                    // サンプル数分の `SencSample` を確保しない。`saiz` は
+                    // サンプル数分の SAI の領域を確保しない。`saiz` は
                     // `default_sample_info_size` を使わず、各サンプルの長さ 0 を件数分並べる
                     // (ISO/IEC 14496-12:2022 8.7.8.2)
                     // デコードできない `CountOnly` の `senc` を書き出さないよう、
                     // デコード側と同じ上限を検査する
                     check_count_only_sample_count(encryption_samples.len())?;
-                    (
-                        SencBox {
-                            subsample_encryption: false,
-                            samples: SencSamples::CountOnly(sample_count),
-                        },
-                        vec![0u8; encryption_samples.len()],
-                    )
+                    let sample_count = u32::try_from(encryption_samples.len()).map_err(|_| {
+                        MuxError::EncodeError(Error::invalid_input(
+                            "sample auxiliary information sample count exceeds u32::MAX",
+                        ))
+                    })?;
+                    SencBox {
+                        subsample_encryption: false,
+                        samples: SencSamples::CountOnly(sample_count),
+                    }
                 };
+                // `saiz` は `SencBox` の件数と SAI 長から組み立てる。
+                // 長さが u8 に収まらない場合は `saiz` で表現できないためエラーにする
+                let mut sample_info_sizes = Vec::new();
+                for size in senc_box.aux_info_sizes() {
+                    sample_info_sizes.push(u8::try_from(size).map_err(|_| {
+                        MuxError::EncodeError(Error::invalid_input(
+                            "sample auxiliary information size exceeds u8::MAX",
+                        ))
+                    })?);
+                }
                 let saiz_box = SaizBox {
                     // 省略時はトラックの保護スキームの 4CC が既定値になるため、mux では省略する
                     aux_info_type: None,
                     aux_info_type_parameter: 0,
                     default_sample_info_size: 0,
-                    sample_count,
+                    sample_count: u32::try_from(senc_box.sample_count()).map_err(|_| {
+                        MuxError::EncodeError(Error::invalid_input(
+                            "sample auxiliary information sample count exceeds u32::MAX",
+                        ))
+                    })?,
                     sample_info_sizes,
                 };
                 let saio_box = SaioBox {
@@ -2286,7 +2291,7 @@ fn resolve_segment_tracks(
 
         // `default_is_protected = 1` のトラックは、`validate_sample_encryption()` により
         // 全サンプルが暗号化情報を持つことが保証されている
-        let encryption_samples = match &track_encryption {
+        let (encryption_samples, encryption_iv_size) = match &track_encryption {
             Some(track_encryption) if track_encryption.tenc_box.default_is_protected == 1 => {
                 let mut encryption_samples = Vec::new();
                 for resolved_sample in &resolved_samples {
@@ -2298,9 +2303,12 @@ fn resolve_segment_tracks(
                         })?;
                     encryption_samples.push(encryption_info.clone());
                 }
-                Some(encryption_samples)
+                (
+                    Some(encryption_samples),
+                    Some(track_encryption.tenc_box.default_per_sample_iv_size),
+                )
             }
-            _ => None,
+            _ => (None, None),
         };
 
         // KID が切り替わるサンプルがあれば、`sgpd` / `sbgp` に書き出す内容を組み立てる
@@ -2335,6 +2343,7 @@ fn resolve_segment_tracks(
             first_data_offset: first_data_offset.expect("track must contain at least one sample"),
             payload_end,
             encryption_samples,
+            encryption_iv_size,
             seig_sample_groups,
         });
     }

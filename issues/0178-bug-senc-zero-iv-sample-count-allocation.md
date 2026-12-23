@@ -4,7 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-senc-zero-iv-sample-count-allocation
 - Polished: 2026-12-22
-- Deps-Open: 0199
+- Deps-Closed: 0199
 
 ## 目的
 

@@ -4,7 +4,8 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-senc-subsample-allocation
 - Polished: 2026-12-22
-- Deps-Open: 0178, 0199
+- Deps-Open: 0178
+- Deps-Closed: 0199
 
 ## 目的
 

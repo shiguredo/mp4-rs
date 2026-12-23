@@ -853,6 +853,9 @@ pub struct HvccBox {
     pub length_size_minus_one: Uint<u8, 2, 0>,
 
     /// NAL ユニット種別ごとの配列（VPS / SPS / PPS など）
+    ///
+    /// 全配列の `nalus.len()` の合計は [`HvccBox::MAX_TOTAL_NALUS`] 以下である必要があり、
+    /// 超える場合は encode が [`crate::ErrorKind::InvalidInput`] を返す。
     pub nalu_arrays: Vec<HvccNalUintArray>,
 }
 
@@ -860,11 +863,43 @@ impl HvccBox {
     /// ボックス種別
     pub const TYPE: BoxType = BoxType::Normal(*b"hvcC");
 
+    /// `hvcC` 1 個が保持できる NAL ユニットの総数の上限
+    ///
+    /// VPS、SPS、PPS、prefix SEI、suffix SEI の 5 種類それぞれに 1 配列分を
+    /// 確保できる値 (`5 × 65,535 = 327,675`) を目安にした本ライブラリの制限である。
+    /// ISO/IEC 14496-15:2022 8.3.2.1.2〜8.3.2.1.3 が定める総数の上限でも、
+    /// 配列数を 5 に制限するものでもない。
+    ///
+    /// 種類の重複や NAL ユニット本体の長さによらず、全配列の `nalus.len()` の
+    /// 合計で判定する。従来は表現できた非空の入力も、上限を超える場合は
+    /// decode と encode の両方で拒否する。
+    ///
+    /// 配列数 (`numOfArrays`、`u8` の最大 255)、配列ごとの NALU 数 (`numNalus`、
+    /// `u16` の最大 65,535)、NALU 長 (`nalUnitLength`、`u16` の最大 65,535 バイト) の
+    /// 制限は変えない。
+    ///
+    /// 上限を超える入力は decode で [`crate::ErrorKind::InvalidData`]、encode で
+    /// [`crate::ErrorKind::InvalidInput`] を返す。この上限は本ライブラリ独自の制限であり、
+    /// ISO/IEC 14496-15:2022 の将来の改訂で解釈が変わる可能性がある。
+    pub const MAX_TOTAL_NALUS: usize = 5 * 65_535;
+
     const CONFIGURATION_VERSION: u8 = 1;
 }
 
 impl Encode for HvccBox {
     fn encode(&self, buf: &mut [u8]) -> Result<usize> {
+        // 総数の上限を超える設定を書き出すと、その出力を decode で読めなくなる。
+        // 書き込みを始める前に拒否し、自分で書いた設定が読めない状態を作らない
+        let total_nalus = self.nalu_arrays.iter().fold(0usize, |total, array| {
+            total.saturating_add(array.nalus.len())
+        });
+        if total_nalus > Self::MAX_TOTAL_NALUS {
+            return Err(Error::invalid_input(format!(
+                "total NAL unit count in hvcC exceeds limit {} (actual {total_nalus})",
+                Self::MAX_TOTAL_NALUS
+            )));
+        }
+
         let header = BoxHeader::new_variable_size(Self::TYPE);
         let mut offset = header.encode(buf)?;
         offset += Self::CONFIGURATION_VERSION.encode(&mut buf[offset..])?;
@@ -967,12 +1002,24 @@ impl Decode for HvccBox {
 
             let num_of_arrays = u8::decode_at(payload, &mut offset)?;
             let mut nalu_arrays = Vec::new();
+            let mut total_nalus = 0usize;
             for _ in 0..num_of_arrays {
                 let b = u8::decode_at(payload, &mut offset)?;
                 let array_completeness = Uint::from_bits(b);
                 let nal_unit_type = Uint::from_bits(b);
 
                 let num_nalus = u16::decode_at(payload, &mut offset)?;
+                // 総数の上限は、その配列の長さ欄や本体を読む前に検査する。
+                // 上限を超える宣言をここで拒否すれば、長さ欄の有無にかかわらず
+                // 総数超過として報告できる
+                let next = total_nalus.saturating_add(usize::from(num_nalus));
+                if next > Self::MAX_TOTAL_NALUS {
+                    return Err(Error::invalid_data(format!(
+                        "total NAL unit count in hvcC exceeds limit {} (count so far {next})",
+                        Self::MAX_TOTAL_NALUS
+                    )));
+                }
+                total_nalus = next;
                 let mut nalus = Vec::new();
                 for _ in 0..num_nalus {
                     let nal_unit_length = u16::decode_at(payload, &mut offset)? as usize;

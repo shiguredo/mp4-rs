@@ -156,6 +156,11 @@
   - `PrftBox` と `SsixBox` / `SsixSubsegment` / `SsixRange` を追加する
   - `Fmp4SegmentDemuxer` の既定動作は変えない。`senc` は `tenc` の文脈が必要なため、単体の検証 API の対象外とする
   - @voluntas
+- [FIX] `HvccBox` が保持できる NAL ユニットの総数を 327,675 件に制限し、公開定数 `HvccBox::MAX_TOTAL_NALUS` を追加する
+  - 1 個の `hvcC` が保持する NAL ユニットの総数を全配列の合計で 327,675 件までとし、上限を超える入力は decode で `ErrorKind::InvalidData`、encode で `ErrorKind::InvalidInput` を返す。従来は表現できた非空の入力も上限を超える場合は拒否する
+  - 上限は VPS / SPS / PPS / prefix SEI / suffix SEI の 5 種類それぞれに 1 配列分を確保できる値を目安にした本ライブラリの制限であり、ISO/IEC 14496-15 の総数上限でも配列数を 5 に制限するものでもない。配列数 255、配列ごとの NALU 数 65,535、NALU 長 65,535 バイトの制限は変えない
+  - wasm の `hev1` / `hvc1` の JSON でも `naluArrays` の `units` 合計が 327,675 件を超える入力を例外にする
+  - @voluntas
 - [FIX] wasm の `Fmp4SegmentDemuxer` がメディアセグメントの全サンプルを一括 JSON 化する際に上限を設ける
   - `handleMediaSegment()` と `handleMediaSegmentWithFileOffset()` の 1 回の出力を 32,768 件、UTF-8 で 8 MiB (配列の括弧と区切り、エスケープ後を含む) までとする。超過時は `sample count exceeds output limit` または `sample JSON exceeds output limit` の例外にする
   - サンプル数超過では JSON 整形を始めず、出力長超過では計数の途中で中断し、いずれも出力用の `String` を確保せず 2 回目の整形に進まない

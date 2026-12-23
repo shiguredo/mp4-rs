@@ -101,13 +101,25 @@ pub(crate) fn parse_json(
             "naluArrays must contain at most 255 arrays",
         ));
     }
+    let mut total_units = 0usize;
     for nalu_array in nalu_arrays_value.to_array()? {
         let nal_unit_type: Uint<u8, 6> = super::uint_u8_member(nalu_array, "naluType")?;
         // hvcC の numNalus は 16 ビット。変換で大きな Vec を確保する前に検査する
         let units_value = nalu_array.to_member("units")?.required()?;
-        if units_value.to_array()?.count() > usize::from(u16::MAX) {
+        let units_count = units_value.to_array()?.count();
+        if units_count > usize::from(u16::MAX) {
             return Err(units_value.invalid("units must contain at most 65535 NALUs"));
         }
+        // hvcC の NALU 総数の上限は全配列の合計で判定する。変換で大きな Vec を
+        // 確保する前に、この配列の件数を累計へ加えて検査する
+        let next = total_units.saturating_add(units_count);
+        if next > HvccBox::MAX_TOTAL_NALUS {
+            return Err(units_value.invalid(format!(
+                "total NAL units in naluArrays must be at most {} (count so far {next})",
+                HvccBox::MAX_TOTAL_NALUS
+            )));
+        }
+        total_units = next;
         let nalus: Vec<Vec<u8>> = units_value.try_into()?;
         // hvcC の NALU 長は 16 ビットであり、それ以上の要素はエンコードできない
         if nalus.iter().any(|nalu| nalu.len() > usize::from(u16::MAX)) {

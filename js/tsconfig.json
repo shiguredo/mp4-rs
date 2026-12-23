@@ -28,7 +28,12 @@
     "noErrorTruncation": true,
     "newLine": "LF"
   },
-  "files": ["src/node.js", "src/webcodecs.js", "src/webcodecs-pending.js"],
+  "files": [
+    "src/node.js",
+    "src/webcodecs.js",
+    "src/webcodecs-pending.js",
+    "src/webcodecs-pending-utils.js"
+  ],
   "include": [
     "src/**/*.d.ts",
     "tests/**/*.ts",

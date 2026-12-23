@@ -93,18 +93,25 @@ impl Fmp4SegmentMuxer {
     /// `samplesJson` の出現順に並んだペイロードを muxer の要求順に並べ替え、
     /// メタデータの後ろに連結したものを返す。したがって返り値をそのまま書き込めば
     /// 完全なメディアセグメントになる。
+    ///
+    /// 中間の並べ替えバッファは作らず、コアが返すメタデータの `Vec` にペイロード長を
+    /// 予約してから、入力の各範囲を muxer の要求順に直接追記する。
     #[wasm_bindgen(js_name = createMediaSegment)]
     pub fn create_media_segment(
         &mut self,
         #[wasm_bindgen(js_name = samplesJson)] samples_json: &str,
         #[wasm_bindgen(js_name = sampleData)] sample_data: &[u8],
     ) -> Result<Vec<u8>, JsError> {
-        let (samples, payload) = prepare_media_segment(samples_json, sample_data)?;
+        let prepared = prepare_media_segment(samples_json, sample_data)?;
         let metadata = self
             .inner
-            .create_media_segment_metadata(&samples)
+            .create_media_segment_metadata(&prepared.samples)
             .map_err(|error| JsError::new(&format!("failed to create media segment: {error}")))?;
-        Ok(concat(metadata, payload))
+        Ok(append_payload(
+            metadata,
+            &prepared.payload_ranges,
+            prepared.payload_size,
+        ))
     }
 
     /// `sidx` 付きのメディアセグメント全体を返す
@@ -116,16 +123,20 @@ impl Fmp4SegmentMuxer {
         #[wasm_bindgen(js_name = samplesJson)] samples_json: &str,
         #[wasm_bindgen(js_name = sampleData)] sample_data: &[u8],
     ) -> Result<Vec<u8>, JsError> {
-        let (samples, payload) = prepare_media_segment(samples_json, sample_data)?;
+        let prepared = prepare_media_segment(samples_json, sample_data)?;
         let metadata = self
             .inner
-            .create_media_segment_metadata_with_sidx(&samples)
+            .create_media_segment_metadata_with_sidx(&prepared.samples)
             .map_err(|error| {
                 JsError::new(&format!(
                     "failed to create media segment with sidx: {error}"
                 ))
             })?;
-        Ok(concat(metadata, payload))
+        Ok(append_payload(
+            metadata,
+            &prepared.payload_ranges,
+            prepared.payload_size,
+        ))
     }
 
     /// 初期化セグメント（`ftyp` と `moov`）を返す
@@ -149,22 +160,39 @@ impl Fmp4SegmentMuxer {
     }
 }
 
-/// メタデータの後ろにペイロードを連結する
-fn concat(mut metadata: Vec<u8>, payload: Vec<u8>) -> Vec<u8> {
-    metadata.extend_from_slice(&payload);
+/// メタデータの後ろにペイロードの各範囲を muxer の要求順に追記する
+///
+/// `metadata` の容量を、必要なペイロード長だけ先に確保してから入力範囲を追記する。
+/// 並べ替え済みのペイロードを作らずに済むため、入力全体の追加コピーを避けられる。
+fn append_payload(mut metadata: Vec<u8>, payload_ranges: &[&[u8]], payload_size: usize) -> Vec<u8> {
+    metadata.reserve(payload_size);
+    for range in payload_ranges {
+        metadata.extend_from_slice(range);
+    }
     metadata
 }
 
-/// コアを呼び出す前にサンプルの JSON を読み取り、ペイロードを配置する
-fn prepare_media_segment(
+/// コアを呼び出す前にサンプルの JSON を読み取り、並べ替え順と入力範囲を確定する
+fn prepare_media_segment<'a>(
     samples_json: &str,
-    sample_data: &[u8],
-) -> Result<(Vec<Sample>, Vec<u8>), JsError> {
+    sample_data: &'a [u8],
+) -> Result<ArrangedPayload<'a>, JsError> {
     crate::json_limit::check(samples_json)
         .map_err(|error| JsError::new(&format!("failed to parse samples JSON: {error}")))?;
     let samples = parse_json_samples(samples_json)
         .map_err(|error| JsError::new(&format!("failed to parse samples JSON: {error}")))?;
     arrange_payload(samples, sample_data).map_err(js_error)
+}
+
+/// muxer に渡すサンプルと、そのサンプルデータが入力に占める範囲
+#[derive(Debug)]
+struct ArrangedPayload<'a> {
+    /// muxer の要求順（トラック初出順、同一トラック内は追加順）に並べたサンプル
+    samples: Vec<Sample>,
+    /// `samples` と同じ順に並べた、入力 `sample_data` 内の各サンプルデータの範囲
+    payload_ranges: Vec<&'a [u8]>,
+    /// 全サンプルのデータ長の合計
+    payload_size: usize,
 }
 
 /// JSON から読み取ったサンプル 1 件分の情報
@@ -188,14 +216,17 @@ fn parse_json_samples(text: &str) -> Result<Vec<SampleWithSize>, nojson::JsonPar
         .collect()
 }
 
-/// サンプルデータをトラック単位に並べ替え、各サンプルの `data_offset` を確定する
+/// サンプルと入力上のデータ範囲をトラック単位に並べ替え、各サンプルの `data_offset` を確定する
 ///
 /// muxer は同一トラックのペイロードが連続した 1 区間に並んでいることを前提とするため、
-/// トラックの初出順にペイロードを連結し直す。この順序は `sidx` の参照先にも使われる。
-fn arrange_payload(
+/// トラックの初出順に並べる。この順序は `sidx` の参照先にも使われる。
+/// 入力の長さ過不足とオーバーフローはコアを呼ぶ前に検査し、入力全体の追加コピーは作らない。
+fn arrange_payload<'a>(
     samples: Vec<SampleWithSize>,
-    sample_data: &[u8],
-) -> Result<(Vec<Sample>, Vec<u8>), String> {
+    sample_data: &'a [u8],
+) -> Result<ArrangedPayload<'a>, String> {
+    // sample_count は JSON から実際にパースできたサンプル数であり、8 MiB の JSON 長上限で有界である。
+    let sample_count = samples.len();
     let mut tracks: Vec<(TrackKind, Vec<_>)> = Vec::new();
     let mut offset = 0usize;
     for SampleWithSize {
@@ -229,9 +260,9 @@ fn arrange_payload(
         ));
     }
 
-    let mut arranged_payload = Vec::new();
+    let mut payload_ranges = Vec::with_capacity(sample_count);
     let mut next_offset = 0u64;
-    let mut mux_samples = Vec::new();
+    let mut mux_samples = Vec::with_capacity(sample_count);
     for (track_kind, track_samples) in tracks {
         for (metadata, payload) in track_samples {
             mux_samples.push(Sample {
@@ -245,19 +276,30 @@ fn arrange_payload(
                 data_offset: next_offset,
                 data_size: payload.len(),
             });
-            next_offset = next_offset
-                .checked_add(payload.len() as u64)
-                .ok_or_else(|| "payload size overflow".to_string())?;
-            arranged_payload.extend_from_slice(payload);
+            // 1 ループ目で全サンプルの合計が usize に収まることを確認済みであり、
+            // 対応するターゲットでは usize は u64 以下なので、この加算はオーバーフローしない。
+            next_offset += payload.len() as u64;
+            payload_ranges.push(payload);
         }
     }
 
-    Ok((mux_samples, arranged_payload))
+    Ok(ArrangedPayload {
+        samples: mux_samples,
+        payload_ranges,
+        payload_size: offset,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
+
+    /// テスト用の AVC1 サンプルエントリー JSON
+    const AVC1_SAMPLE_ENTRY_JSON: &str = r#"{"kind":"avc1","width":640,"height":480,"avcProfileIndication":66,"profileCompatibility":0,"avcLevelIndication":30,"lengthSizeMinusOne":3,"sps":[[103,66,0,30]],"pps":[[104,206,60]]}"#;
+
+    /// テスト用の Opus サンプルエントリー JSON
+    const OPUS_SAMPLE_ENTRY_JSON: &str = r#"{"kind":"opus","channelCount":2,"sampleRate":48000,"sampleSize":16,"preSkip":0,"inputSampleRate":48000,"outputGain":0}"#;
 
     /// テスト用のサンプルメタデータを構築する
     fn build_sample(track_kind: TrackKind, data_size: usize) -> SampleWithSize {
@@ -285,7 +327,8 @@ mod tests {
         ];
         let data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
 
-        let (mux_samples, payload) = arrange_payload(samples, &data).expect("並べ替えられること");
+        let arranged = arrange_payload(samples, &data).expect("並べ替えられること");
+        let mux_samples = arranged.samples;
 
         // 映像 2 件が先、音声 1 件が後になる
         assert_eq!(mux_samples.len(), 3);
@@ -299,8 +342,13 @@ mod tests {
         assert_eq!(mux_samples[2].data_offset, 6);
         assert_eq!(mux_samples[2].data_size, 3);
 
-        // ペイロードも同じ順に並べ替えられる
-        assert_eq!(payload, vec![1, 2, 6, 7, 8, 9, 3, 4, 5]);
+        // 入力範囲も同じ順になり、全体の長さは入力と一致する
+        assert_eq!(arranged.payload_size, data.len());
+        assert_eq!(
+            arranged.payload_ranges,
+            vec![&data[0..2], &data[5..9], &data[2..5],],
+            "入力範囲が muxer の要求順になっている"
+        );
     }
 
     #[test]
@@ -315,5 +363,90 @@ mod tests {
         let samples = vec![build_sample(TrackKind::Video, 2)];
         let error = arrange_payload(samples, &[1, 2, 3]).expect_err("余剰データは拒否されること");
         assert!(error.contains("mismatch"), "{error}");
+    }
+
+    #[test]
+    fn test_arrange_payload_rejects_data_size_overflow() {
+        let samples = vec![
+            build_sample(TrackKind::Video, 1),
+            build_sample(TrackKind::Video, usize::MAX),
+        ];
+        let error =
+            arrange_payload(samples, &[1]).expect_err("入力長のオーバーフローは拒否されること");
+        assert!(error.contains("sample data size overflow"), "{error}");
+    }
+
+    /// 映像と音声を交互に並べた入力を mux し、データと時刻を読み戻して確認する
+    fn assert_interleaved_segment_roundtrip(with_sidx: bool) {
+        let samples_json = format!(
+            r#"[
+                {{"track_kind":"video","timescale":90000,"duration":3000,"keyframe":true,"composition_time_offset":null,"data_size":3,"sample_entry":{AVC1_SAMPLE_ENTRY_JSON}}},
+                {{"track_kind":"audio","timescale":48000,"duration":960,"keyframe":true,"composition_time_offset":null,"data_size":2,"sample_entry":{OPUS_SAMPLE_ENTRY_JSON}}},
+                {{"track_kind":"video","timescale":90000,"duration":3000,"keyframe":false,"composition_time_offset":null,"data_size":4}},
+                {{"track_kind":"audio","timescale":48000,"duration":960,"keyframe":true,"composition_time_offset":null,"data_size":3}}
+            ]"#
+        );
+        let sample_data = [11u8, 12, 13, 21, 22, 31, 32, 33, 34, 41, 42, 43];
+        let mut muxer =
+            Inner::with_options(SegmentMuxerOptions::default()).expect("muxer を作れること");
+        let prepared =
+            prepare_media_segment(&samples_json, &sample_data).expect("入力を準備できること");
+        assert_eq!(prepared.samples.len(), 4);
+        assert_eq!(prepared.payload_size, sample_data.len());
+        assert_eq!(
+            prepared.payload_ranges,
+            vec![
+                &sample_data[0..3],
+                &sample_data[5..9],
+                &sample_data[3..5],
+                &sample_data[9..12],
+            ],
+            "入力範囲が muxer の要求順になっている"
+        );
+
+        let metadata = if with_sidx {
+            muxer.create_media_segment_metadata_with_sidx(&prepared.samples)
+        } else {
+            muxer.create_media_segment_metadata(&prepared.samples)
+        }
+        .expect("メタデータを作れること");
+        let segment = append_payload(metadata, &prepared.payload_ranges, prepared.payload_size);
+        let init_segment = muxer
+            .init_segment_bytes()
+            .expect("初期化セグメントを作れること");
+
+        let mut demuxer = Fmp4SegmentDemuxer::new();
+        demuxer
+            .handle_init_segment(&init_segment)
+            .expect("初期化セグメントを読めること");
+        let demuxed = demuxer
+            .handle_media_segment(&segment)
+            .expect("メディアセグメントを読めること");
+        let expected = [
+            (TrackKind::Video, 0u64, 3000u32, &sample_data[0..3]),
+            (TrackKind::Video, 3000, 3000, &sample_data[5..9]),
+            (TrackKind::Audio, 0, 960, &sample_data[3..5]),
+            (TrackKind::Audio, 960, 960, &sample_data[9..12]),
+        ];
+        assert_eq!(demuxed.len(), expected.len());
+        for (sample, (track_kind, timestamp, duration, payload)) in demuxed.iter().zip(expected) {
+            assert_eq!(sample.track.kind, track_kind);
+            assert_eq!(sample.timestamp, timestamp);
+            assert_eq!(sample.duration, duration);
+            assert_eq!(sample.data_size, payload.len());
+            let start =
+                usize::try_from(sample.data_offset).expect("オフセットが usize に収まること");
+            assert_eq!(&segment[start..start + sample.data_size], payload);
+        }
+    }
+
+    #[test]
+    fn test_media_segment_roundtrips_interleaved_tracks() {
+        assert_interleaved_segment_roundtrip(false);
+    }
+
+    #[test]
+    fn test_media_segment_with_sidx_roundtrips_interleaved_tracks() {
+        assert_interleaved_segment_roundtrip(true);
     }
 }

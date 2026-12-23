@@ -1,7 +1,7 @@
 # `WebCodecsFmp4Muxer` の保留量に上限がなく、セグメント生成時にペイロード全体を多重にコピーする
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/fix-webcodecs-fmp4-muxer-buffer-limit
 - Polished: 2026-12-22
 - Deps-Closed: 0181
@@ -33,3 +33,11 @@
 - 0181 の内部テストで生成用の入力が保留バッファを共有することを、Rust のテストで入力範囲と出力順を検査する。通常版と `sidx` 付きで映像・音声を交互に追加し、生成物から各サンプルのデータと時刻を読み戻せる。
 - 新しい Wasm インスタンスごとに、映像のみで 32 MiB を 1 件と 1 MiB × 32 件にした場合の生成前後の `memory.buffer.byteLength` の差を同じビルド条件で変更前後に測り、削減を確認する。`js/README.md` に条件と結果、`js/src/webcodecs.d.ts` と同 README に上限・エラー・分割方法を記載する。テストでは環境依存の増分を固定値にしない。
 - `cargo test -p wasm --lib`、`wasm/scripts/build-wasm.sh all` 後の `node --test wasm/tests/wasm_api.test.mjs`、`js/` での `pnpm build`、`pnpm test` と `pnpm typecheck` が成功する。
+
+## 解決方法
+
+- `js/src/webcodecs-pending.js` と `js/src/webcodecs-pending-utils.js` に、1 メディアセグメントのサンプル数 32,768 件、ペイロード 32 MiB、サンプル JSON 8 MiB (UTF-8 で配列の括弧と区切りを含む) の上限を追加した。サンプルデータは初回が必要長、以降は必要長と現在容量の倍の大きい方を上限で打ち切る単一の `Uint8Array` に追加し、生成時は使用範囲の `subarray` を Wasm へ渡す。`commit()` 成功時と `clear()` (`free()` から呼ぶ) でバッファとカウンターをリセットする。
+- `WebCodecsFmp4Muxer.#addChunk` はサンプルエントリーの解決とチャンクデータのコピーより前に件数とペイロード長を検査し、サンプル JSON 長は設定解決後に追加する。上限超過や拒否された入力では保留内容、トラック設定、時刻原点、次の DTS を変更しない。通常のチャンクは `chunk.copyTo` でバッファへ直接書き、AV1 の設定取得でコピー済みのキーチャンクはそのデータを使う。
+- `wasm/src/fmp4_segment_mux.rs` の `arrange_payload` は、サンプルと入力上のデータ範囲をトラック初出順・同一トラック内追加順に並べ、`data_offset` を確定する。`append_payload` はコアから返ったメタデータの `Vec` にペイロード長を予約してから入力範囲を直接追記し、通常版と `sidx` 付きの両経路から中間の並べ替え用バッファを除いた。Wasm の公開シグネチャは変更していない。
+- Rust の単体テストで入力範囲と出力順、データ不足、余剰、オーバーフロー、通常版と `sidx` 付きの映像・音声交互入力のデータと時刻の読み戻しを確認した。Node.js テストで 3 つの上限の境界、UTF-8 長、バッファ拡張とリセット、実際の muxer 生成を、ブラウザーテストで実際の WebCodecs と Wasm を使って上限超過時の事前拒否、状態不変、直前までの生成を確認した。
+- Node.js の新規 Wasm インスタンスで、映像のみ 32 MiB を 1 件または 1 MiB × 32 件にした場合の `createMediaSegment()` 前後の `memory.buffer.byteLength` の差を、変更前 100,859,904 / 133,693,440 バイトから変更後 67,239,936 / 67,239,936 バイトへ削減した。条件と結果を `js/README.md` に、上限・エラー・分割方法を `js/README.md` と `js/src/webcodecs.d.ts` に、変更を `CHANGES.md` に記載した。

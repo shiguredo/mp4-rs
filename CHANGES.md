@@ -499,6 +499,13 @@
   - この生走査では `moof` と `traf` の直下に size=0 のボックスがあると `ErrorKind::InvalidData` を返す。`senc` 単独、`senc` + `saiz` のみ、`senc` の無い入力では生走査を行わない
   - これまでは `senc` があれば `saiz` / `saio` の件数・長さ・位置を照合せずに `senc` の SAI を返していた。`senc` 単独の入力と `senc` の無い入力の扱いは変えない
   - @voluntas
+- [FIX] 保護ありの `cbcs` で `tenc` と `seig` の per-sample IV が 0 であることを検証するようにする
+  - ISO/IEC 23001-7:2023 10.4.1 に従い、保護ありの `cbcs` の `tenc.default_per_sample_iv_size` が 8 / 16 の入力は、`SinfBox` の decode が `ErrorKind::InvalidData`、encode が `ErrorKind::InvalidInput` を返す。`cbcs` の constant IV 16 バイト検査は維持する
+  - fMP4 mux では、保護ありの `cbcs` の `tenc` で per-sample IV が 8 / 16 のサンプルエントリーを `create_media_segment_metadata()` 系に渡すと、投入時に `MuxError::EncodeError` の `ErrorKind::InvalidInput` を返す
+  - fMP4 demux では、`sbgp` から参照された保護ありの `cbcs` の `seig` が `Per_Sample_IV_Size` 8 / 16 を持つとき、`tenc` との IV サイズ比較より前に `DemuxError::DecodeError` の `ErrorKind::InvalidData` を返す。参照されていない `seig` にスキーム別の検査は追加しない
+  - 保護ありの `cbcs` で per-sample IV 0 と constant IV 16 バイト、保護なしの `cbcs` で per-sample IV 0 と constant IV なしの入力は従来どおり受理する
+  - これまでは保護ありの `cbcs` の `tenc` で per-sample IV 8 / 16 を受理し、参照された `seig` でも `Per_Sample_IV_Size` を上書きとして `Unsupported` にするか、`tenc` と同じ IV サイズなら受理していた
+  - @voluntas
 
 ### misc
 

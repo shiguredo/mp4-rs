@@ -116,18 +116,20 @@ fn arb_schm_box(ctx: &mut TestCaseContext) -> SchmBox {
 /// constant IV あり・なしの組み合わせを生成する。
 /// constant IV は `default_is_protected == 1 && default_per_sample_iv_size == 0` の場合だけ
 /// 持てるため、その条件を満たすときだけ付与する。
-/// `scheme_type` が `Some(*b"cbcs")` の場合は constant IV を 16 バイトに固定する。
+/// `scheme_type` が `Some(*b"cbcs")` かつ `default_is_protected == 1` の場合は
+/// per-sample IV を 0 にし、constant IV を 16 バイトに固定する。
 fn arb_tenc_box(ctx: &mut TestCaseContext, scheme_type: Option<[u8; 4]>) -> TencBox {
     let default_is_protected: u8 = noprop::sample_u64_in(ctx, 0..=1) as u8;
+    let is_protected_cbcs = scheme_type == Some(*b"cbcs") && default_is_protected == 1;
     let use_constant_iv = default_is_protected == 1 && noprop::sample_bool(ctx);
     let (default_per_sample_iv_size, default_constant_iv): (u8, Option<Vec<u8>>) =
         if default_is_protected == 0 {
             // 保護されていないトラックの per-sample IV サイズは 0 でなければならない
             (0, None)
-        } else if use_constant_iv {
-            // `cbcs` の constant IV は 16 バイトでなければならない。
+        } else if is_protected_cbcs || use_constant_iv {
+            // 保護ありの `cbcs` は per-sample IV 0 と 16 バイトの constant IV でなければならない。
             // それ以外のスキームでは 8 バイトまたは 16 バイトを生成する
-            let iv_len = if scheme_type == Some(*b"cbcs") {
+            let iv_len = if is_protected_cbcs {
                 16
             } else if noprop::sample_bool(ctx) {
                 8

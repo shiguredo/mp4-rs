@@ -1552,7 +1552,7 @@ const AUDIO_KID: [u8; 16] = [0x22; 16];
 ///
 /// CMSF 4.2 が要求する `schm` と `schi` / `tenc` をすべて含める。
 /// `frma` は `hev1` にして、init セグメントの `ftyp` に `hev1` ブランドが立つことを
-/// 確認できるようにする。`cbcs` はパターン暗号化を使うスキームなので、
+/// 確認できるようにする。`cens` はパターン暗号化を使うスキームなので、
 /// `tenc` はパターン暗号化パラメーターを持つ version 1 にする。
 fn create_encv_sinf_box() -> SinfBox {
     SinfBox {
@@ -1560,7 +1560,7 @@ fn create_encv_sinf_box() -> SinfBox {
             data_format: *b"hev1",
         },
         schm_box: Some(SchmBox {
-            scheme_type: *b"cbcs",
+            scheme_type: *b"cens",
             // 保護スキームのバージョンは任意値
             scheme_version: 0x0001_0000,
             scheme_uri: None,
@@ -1659,6 +1659,9 @@ fn create_pssh_boxes() -> Vec<PsshBox> {
 }
 
 /// DRM サンプルエントリーを持つ映像サンプルを組み立てる
+///
+/// `cbcs` の constant IV トラック用のサンプルエントリーを渡す前提で、
+/// per-sample IV を持たない空の `iv` と既定の constant IV を使う `None` にする。
 fn drm_video_sample(sample_entry: SampleEntry, data_offset: u64, data_size: usize) -> Sample {
     Sample {
         track_kind: TrackKind::Video,
@@ -1669,9 +1672,9 @@ fn drm_video_sample(sample_entry: SampleEntry, data_offset: u64, data_size: usiz
         composition_time_offset: None,
         data_offset,
         data_size,
-        // `create_encv_sample_entry()` の `tenc` の `default_per_sample_iv_size` は 16
+        // `cbcs` の constant IV トラックは per-sample IV を持たない
         encryption_info: Some(SampleEncryptionInfo {
-            iv: vec![0x33; 16],
+            iv: Vec::new(),
             subsamples: Vec::new(),
             kid: None,
             constant_iv: None,
@@ -1710,7 +1713,11 @@ fn create_media_segment_metadata_accepts_drm_sample_entries() {
     let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
     let video_size = 16usize;
     let samples = [
-        drm_video_sample(create_encv_sample_entry(320, 240), 0, video_size),
+        drm_video_sample(
+            create_cbcs_constant_iv_encv_sample_entry(vec![0x77; 16]),
+            0,
+            video_size,
+        ),
         drm_audio_sample(create_enca_sample_entry(), video_size as u64, 8),
     ];
 
@@ -1742,7 +1749,7 @@ fn init_segment_contains_pssh_and_drm_sample_entries() {
     let mut muxer =
         Fmp4SegmentMuxer::with_options(options).expect("Fmp4SegmentMuxer::with_options に失敗した");
 
-    let video_entry = create_encv_sample_entry(320, 240);
+    let video_entry = create_cbcs_constant_iv_encv_sample_entry(vec![0x77; 16]);
     let audio_entry = create_enca_sample_entry();
     let video_size = 16usize;
     let samples = [
@@ -1997,12 +2004,12 @@ fn create_encv_sample_entry_with_pattern_tenc(
 /// `tenc` version 1 でパターン暗号化パラメーターが 0 / 0 の `encv` のサンプルエントリーを
 /// 組み立てる
 ///
-/// `cbcs` はパターン暗号化を使うスキームなので `tenc` は version 1 でなければならない。
+/// `cens` はパターン暗号化を使うスキームなので `tenc` は version 1 でなければならない。
 /// version 1 の 0 / 0 はパターン暗号化を使わないことを表す。`seig` のパターン値も
 /// 0 / 0 であるため、KID の切り替えで復号結果は変わらない。
 fn create_encv_sample_entry_with_zero_pattern_tenc() -> SampleEntry {
     create_encv_sample_entry_from_tenc(
-        *b"cbcs",
+        *b"cens",
         TencBox {
             default_is_protected: 1,
             default_per_sample_iv_size: 16,
@@ -3051,17 +3058,54 @@ fn muxer_writes_sgpd_and_sbgp_for_constant_iv_rotation() {
 /// 変わらないが、per-sample IV とパターン暗号化の組み合わせは対象外である。
 #[test]
 fn muxer_rejects_kid_rotation_with_pattern_per_sample_tenc() {
-    for scheme_type in [*b"cens", *b"cbcs"] {
+    let sample = encrypted_video_sample(
+        create_encv_sample_entry_with_pattern_tenc(*b"cens", 16),
+        Some(kid_encryption_info(0x11, Some(ROTATED_KID_A))),
+        0,
+        16,
+    );
+    let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+    let err = muxer.create_media_segment_metadata(&[sample]).expect_err(
+        "パターン暗号化を使う per-sample IV トラックの KID 切り替えを受け付けてしまった",
+    );
+    match err {
+        MuxError::EncodeError(error) => {
+            assert_eq!(
+                error.kind,
+                ErrorKind::InvalidInput,
+                "エラー種別が InvalidInput ではない (reason={})",
+                error.reason,
+            );
+            assert!(
+                error.reason.contains("pattern encryption parameters"),
+                "パターン暗号化パラメーターの検査とは別のエラーである (reason={})",
+                error.reason,
+            );
+        }
+        other => panic!("EncodeError を期待したが {other:?} だった"),
+    }
+}
+
+/// 保護ありの `cbcs` の `tenc` で per-sample IV が 8 / 16 バイトの場合に
+/// サンプルエントリーの投入時点で InvalidInput になること
+#[test]
+fn muxer_rejects_cbcs_per_sample_iv_tenc() {
+    for iv_size in [8u8, 16] {
         let sample = encrypted_video_sample(
-            create_encv_sample_entry_with_pattern_tenc(scheme_type, 16),
-            Some(kid_encryption_info(0x11, Some(ROTATED_KID_A))),
+            create_encv_sample_entry_with_pattern_tenc(*b"cbcs", iv_size),
+            Some(SampleEncryptionInfo {
+                iv: vec![0x11; usize::from(iv_size)],
+                subsamples: Vec::new(),
+                kid: None,
+                constant_iv: None,
+            }),
             0,
             16,
         );
         let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
-        let err = muxer.create_media_segment_metadata(&[sample]).expect_err(
-            "パターン暗号化を使う per-sample IV トラックの KID 切り替えを受け付けてしまった",
-        );
+        let err = muxer
+            .create_media_segment_metadata(&[sample])
+            .expect_err("保護ありの cbcs の per-sample IV を受け付けてしまった");
         match err {
             MuxError::EncodeError(error) => {
                 assert_eq!(
@@ -3071,8 +3115,10 @@ fn muxer_rejects_kid_rotation_with_pattern_per_sample_tenc() {
                     error.reason,
                 );
                 assert!(
-                    error.reason.contains("pattern encryption parameters"),
-                    "パターン暗号化パラメーターの検査とは別のエラーである (reason={})",
+                    error.reason.contains(
+                        "default_per_sample_iv_size must be 0 for the protected 'cbcs' scheme"
+                    ),
+                    "per-sample IV サイズの検査とは別のエラーである (reason={})",
                     error.reason,
                 );
             }
@@ -3971,7 +4017,11 @@ fn cmaf_ftyp_uses_cmfc_brand() {
         Fmp4SegmentMuxer::with_options(options).expect("Fmp4SegmentMuxer::with_options に失敗した");
 
     // `encv` の `frma` が `hev1` なので、映像のコーデックブランドとして `hev1` が加わる
-    let samples = [drm_video_sample(create_encv_sample_entry(320, 240), 0, 16)];
+    let samples = [drm_video_sample(
+        create_cbcs_constant_iv_encv_sample_entry(vec![0x77; 16]),
+        0,
+        16,
+    )];
     let media_segment = muxer
         .create_media_segment_metadata(&samples)
         .expect("CMAF 指定のメディアセグメントの作成に失敗した");

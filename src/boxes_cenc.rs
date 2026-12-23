@@ -69,6 +69,16 @@ fn check_tenc_for_scheme(scheme_type: [u8; 4], tenc: &TencBox) -> Result<()> {
             BoxType::Normal(scheme_type)
         )));
     }
+    // ISO/IEC 23001-7:2023 10.4.1 は `cbcs` で `default_per_sample_iv_size` を 0 とし、
+    // constant IV を使うことを要求している
+    if scheme_type == *b"cbcs"
+        && tenc.default_is_protected == 1
+        && tenc.default_per_sample_iv_size != 0
+    {
+        return Err(Error::invalid_input(
+            "TencBox default_per_sample_iv_size must be 0 for the protected 'cbcs' scheme",
+        ));
+    }
     // ISO/IEC 23001-7:2023 10.4.1 は `cbcs` の `default_constant_IV_size` を 16 とすることを
     // 要求している
     if scheme_type == *b"cbcs"
@@ -383,6 +393,8 @@ impl FullBox for SchmBox {
 /// エンコードで [`crate::ErrorKind::InvalidInput`]、デコードで
 /// [`crate::ErrorKind::InvalidData`] を返す。per-sample IV なのに `default_constant_iv` が
 /// ある入力のエンコードは [`crate::ErrorKind::InvalidInput`] を返す。
+/// スキーム固有の `cbcs` の検査 (保護ありの per-sample IV 0 と constant IV 16 バイト) は
+/// [`SinfBox`] のスキーム整合性検査で行う。
 ///
 /// なお、ここでの扱いは ISO/IEC 23001-7:2023 9.1 に基づくものであり、将来の改訂で
 /// 変わる可能性がある。
@@ -1704,8 +1716,8 @@ pub struct SeigEntry {
     /// `per_sample_iv_size == 0` の場合だけ存在し、長さは 8 / 16 バイトでなければ
     /// ならない。`is_protected == 0` のエントリーでは `per_sample_iv_size` が 0 に
     /// なるため、この場合も必要になる。
-    /// スキーム固有の `cbcs` の 16 バイト検査 (ISO/IEC 23001-7:2023 10.4.1) は、
-    /// スキームを知るトラック層で行う。
+    /// スキーム固有の `cbcs` の検査 (ISO/IEC 23001-7:2023 10.4.1) のうち、
+    /// 保護ありの per-sample IV 0 と constant IV 16 バイトは、スキームを知るトラック層で行う。
     pub constant_iv: Option<Vec<u8>>,
 }
 
@@ -2567,6 +2579,7 @@ impl BaseBox for SchiBox {
 /// `schm` と `schi` は両方存在するか両方存在しないかでなければならない。
 /// CENC 系 scheme では `schi.tenc` が必須で、`cens` / `cbcs` は version 1 のパターン暗号化
 /// パラメーター、`cenc` / `cbc1` は version 0 でなければならない。
+/// 保護ありの `cbcs` では `tenc.default_per_sample_iv_size` が 0 でなければならない。
 /// `cbcs` で `tenc.default_constant_iv` が存在する場合は 16 バイトでなければならない
 /// (ISO/IEC 23001-7:2023 10.4.1)。
 /// これらに違反する場合、エンコードは [`crate::ErrorKind::InvalidInput`]、
@@ -2720,6 +2733,16 @@ impl Decode for SinfBox {
                         "tenc pattern encryption parameters do not match scheme '{}'",
                         BoxType::Normal(schm.scheme_type)
                     )));
+                }
+                // ISO/IEC 23001-7:2023 10.4.1 は `cbcs` で `default_per_sample_iv_size` を 0 とし、
+                // constant IV を使うことを要求している
+                if schm.scheme_type == *b"cbcs"
+                    && tenc.default_is_protected == 1
+                    && tenc.default_per_sample_iv_size != 0
+                {
+                    return Err(Error::invalid_data(
+                        "TencBox default_per_sample_iv_size must be 0 for the protected 'cbcs' scheme",
+                    ));
                 }
                 // ISO/IEC 23001-7:2023 10.4.1 は `cbcs` の `default_constant_IV_size` を 16 とすることを
                 // 要求している

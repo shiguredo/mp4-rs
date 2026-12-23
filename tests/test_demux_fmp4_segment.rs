@@ -28,6 +28,9 @@
 //!   （サンプル行を持つ `trun` と、1 件以上の `TrunSamples::CountOnly` の `trun` の両方）
 //! - 読み飛ばすトラックの `TrunSamples::CountOnly` の `trun` で、データ末尾が `usize` に収まらないデータ
 //! - 暗号化情報の解決より前にサンプル総数を検査するデータ（`senc` / `saiz` / `saio` を持つデータ）
+//! - `senc` と `saiz` / `saio` の整合検査で、件数、SAI 長、SAI 位置、`trun` のサンプル数合計が
+//!   一致しないデータ
+//! - `senc` と `saio` を併存させ、生 `moof` 走査でサイズ 0 のボックスが見つかるデータ
 //! - 1 回の呼び出しで返すサンプルの総数が `data` のバイト数を超えるデータ
 //!   （サイズ 0 の件数だけの `trun`、複数の `trun` が同じ範囲を指すデータ、複数の `traf` にわたるデータ）
 //! - 1 回の呼び出しで返すサンプルの総数が、`L = data.len()` として
@@ -64,8 +67,8 @@ use shiguredo_mp4::{
     boxes::{
         AudioSampleEntryFields, Avc1Box, AvccBox, Brand, EncaBox, EncvBox, FrmaBox, FtypBox,
         MoofBox, MoovBox, PsshBox, SaioBox, SaizBox, SampleEncryptionInfo, SampleEntry, SchiBox,
-        SchmBox, SencBox, SencSamples, SidxBox, SinfBox, StypBox, Subsample, TencBox, TrunBox,
-        TrunSample, TrunSamples, UnknownBox, VisualSampleEntryFields,
+        SchmBox, SencBox, SencSample, SencSampleList, SencSamples, SidxBox, SinfBox, StypBox,
+        Subsample, TencBox, TrunBox, TrunSample, TrunSamples, UnknownBox, VisualSampleEntryFields,
     },
     demux::{DemuxError, Fmp4SegmentDemuxer},
     mux::{CmafTrackFileBrand, Fmp4SegmentMuxer, Sample, SegmentMuxerOptions},
@@ -80,6 +83,9 @@ mod media_segment;
 
 #[path = "test_demux_fmp4_segment/sample_budget.rs"]
 mod sample_budget;
+
+#[path = "test_demux_fmp4_segment/senc_consistency.rs"]
+mod senc_consistency;
 
 const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = 48_000;
@@ -4519,6 +4525,10 @@ fn total_sample_count_check_precedes_encryption_for_multiple_trafs() {
         let mut second_traf = base_traf;
         second_traf.trun_boxes[0].samples = TrunSamples::CountOnly(per_traf_count);
         moof_box.traf_boxes = vec![first_traf, second_traf];
+        // 1 つ目の traf は `senc` と整合するように `saio` の位置を合わせる。
+        // 2 つ目の traf は `senc` の解決より前に累積サンプル数の検査で拒否される
+        point_saio_to_senc_sai(moof_box, 0);
+        point_saio_to_senc_sai(moof_box, 1);
     });
     assert_eq!(
         rewritten.len(),
@@ -4578,6 +4588,92 @@ fn unknown_box_from_bytes(bytes: Vec<u8>) -> UnknownBox {
         "エンコード結果が複数のボックスを含んでいる"
     );
     unknown_box
+}
+
+/// エンコード済みの `moof` から、指定した `traf` の `senc` の SAI 先頭位置を返す
+///
+/// 位置は `moof` 先頭からのバイト数である。`senc` が無い場合は `None` を返す。
+/// ボックスヘッダーの実際の長さを使うため、`largesize` の `senc` にも対応する。
+fn moof_relative_senc_sai_offset(moof_bytes: &[u8], traf_index: usize) -> Option<usize> {
+    let (moof_header, moof_header_size) =
+        BoxHeader::decode(moof_bytes).expect("moof ヘッダーのデコードに失敗した");
+    assert_eq!(
+        moof_header.box_type,
+        MoofBox::TYPE,
+        "moof 以外のボックスが渡された"
+    );
+    let mut offset = moof_header_size;
+    let mut current_traf = 0usize;
+    while offset < moof_bytes.len() {
+        let (header, header_size) = BoxHeader::decode(&moof_bytes[offset..])
+            .expect("moof の子ボックスのヘッダーを読めない");
+        let box_size = usize::try_from(header.box_size.get())
+            .expect("moof の子ボックスのサイズが usize に収まる");
+        let box_end = offset
+            .checked_add(box_size)
+            .expect("moof の子ボックスの終端が usize に収まる");
+        if header.box_type.as_bytes() == b"traf" {
+            if current_traf == traf_index {
+                let mut child_offset = offset
+                    .checked_add(header_size)
+                    .expect("traf の子ボックスの開始位置が usize に収まる");
+                while child_offset < box_end {
+                    let (child_header, child_header_size) =
+                        BoxHeader::decode(&moof_bytes[child_offset..box_end])
+                            .expect("traf の子ボックスのヘッダーを読めない");
+                    let child_size = usize::try_from(child_header.box_size.get())
+                        .expect("traf の子ボックスのサイズが usize に収まる");
+                    if child_header.box_type.as_bytes() == b"senc" {
+                        // SAI はボックスヘッダー + FullBox ヘッダー 4 バイト +
+                        // sample_count 4 バイトの後ろから始まる
+                        return Some(child_offset + child_header_size + 8);
+                    }
+                    child_offset = child_offset
+                        .checked_add(child_size)
+                        .expect("traf の子ボックスの終端が usize に収まる");
+                }
+                return None;
+            }
+            current_traf += 1;
+        }
+        offset = box_end;
+    }
+    None
+}
+
+/// 指定した `traf` の `saio` の offset を、その `traf` の `senc` の SAI 先頭に揃える
+///
+/// `saio` の offset が 1 個のときだけ使う。`senc` や `trun` を書き換えて位置関係が
+/// 変わった後に呼び出すこと。
+fn point_saio_to_senc_sai(moof_box: &mut MoofBox, traf_index: usize) {
+    let moof_bytes = moof_box
+        .encode_to_vec()
+        .expect("saio を書き換える前の moof のエンコードに失敗した");
+    let sai_offset = moof_relative_senc_sai_offset(&moof_bytes, traf_index)
+        .expect("traf に senc が見つからない");
+    let traf_box = &mut moof_box.traf_boxes[traf_index];
+    let saio_index = traf_box
+        .unknown_boxes
+        .iter()
+        .position(|unknown_box| unknown_box.box_type.as_bytes() == b"saio")
+        .expect("traf に saio が見つからない");
+    let (mut saio_box, _) = SaioBox::decode(
+        &traf_box.unknown_boxes[saio_index]
+            .encode_to_vec()
+            .expect("saio のエンコードに失敗した"),
+    )
+    .expect("saio のデコードに失敗した");
+    assert_eq!(
+        saio_box.offsets.len(),
+        1,
+        "このヘルパーは offset が 1 個の saio だけを扱う"
+    );
+    saio_box.offsets = vec![u64::try_from(sai_offset).expect("senc の SAI 位置が u64 に収まる")];
+    traf_box.unknown_boxes[saio_index] = unknown_box_from_bytes(
+        saio_box
+            .encode_to_vec()
+            .expect("saio のエンコードに失敗した"),
+    );
 }
 
 /// 最初の `traf` の `saio` の offset を書き換える

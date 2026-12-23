@@ -491,6 +491,14 @@
   - `TencBox` と `SinfBox` の検査なので、非 fragmented MP4 の mux / demux も同じ入力を拒否するようになる
   - `wasm` の `parse_tenc` も `default_is_protected == 0` で `default_per_sample_iv_size` が 8 / 16 の JSON を拒否する
   - @voluntas
+- [FIX] `Fmp4SegmentDemuxer` と `Fmp4FileDemuxer` が `senc` と `saiz` / `saio` を併存させる入力を整合検査せずに受理していたのを修正する
+  - `senc` を残したまま `saiz` / `saio` を併存させる入力でも、`saiz.sample_count` と `senc` の件数、`saiz` の各サンプルの SAI 長、`saio` の offset が `senc` の SAI と一致しなければ `DemuxError::DecodeError(ErrorKind::InvalidData)` を返す
+  - `saiz` の SAI 長は `default_sample_info_size` が 0 でなければ既定長、0 なら `sample_info_sizes` の各値と比較し、`senc` が `CountOnly` の場合は全サンプル 0 バイトとして扱う
+  - `saio` の offset は 1 個なら `senc` の SAI 先頭、それ以外は `trun` ごとに 1 個で、`senc` の SAI 先頭に先行する `trun` の SAI 長を加えた位置を指さなければならない。`trun` が無い場合は offset が 0 個または `senc` の SAI 先頭を指す 1 個を受理する
+  - `senc` の位置は、`senc` と `saio` が併存する場合だけ入力の `moof` の生バイト列を `BoxHeader` で走査して求め、`senc` の実際のボックスヘッダー長を使う。`TrafBox` の再エンコード順や mux 側の位置計算には依存しない
+  - この生走査では `moof` と `traf` の直下に size=0 のボックスがあると `ErrorKind::InvalidData` を返す。`senc` 単独、`senc` + `saiz` のみ、`senc` の無い入力では生走査を行わない
+  - これまでは `senc` があれば `saiz` / `saio` の件数・長さ・位置を照合せずに `senc` の SAI を返していた。`senc` 単独の入力と `senc` の無い入力の扱いは変えない
+  - @voluntas
 
 ### misc
 

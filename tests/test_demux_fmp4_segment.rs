@@ -30,6 +30,13 @@
 //! - 暗号化情報の解決より前にサンプル総数を検査するデータ（`senc` / `saiz` / `saio` を持つデータ）
 //! - 1 回の呼び出しで返すサンプルの総数が `data` のバイト数を超えるデータ
 //!   （サイズ 0 の件数だけの `trun`、複数の `trun` が同じ範囲を指すデータ、複数の `traf` にわたるデータ）
+//! - 1 回の呼び出しで返すサンプルの総数が、`L = data.len()` として
+//!   `min(L, max(65_536, L / 4))` 件の予算を超えるデータ
+//!
+//! サンプル数の予算については、65,536 件と 1 MiB における 262,144 件の境界、複数の `trun` / `traf`、
+//! 入力長超過の優先順位、暗号化情報の解決より前の判定、単一の `traf` の超過時に展開が始まらないことを
+//! テストする。成功時に全件分の出力配列を二重に確保しないことは、テスト専用のグローバルアロケーターで
+//! 割り当て中のバイト数の最大値と、返却された `Vec<Sample>` の容量を記録して確認する。
 //!
 //! `moof` の前後にあるボックスを読み飛ばせる正常系は PBT で検証する。
 //! 先頭の `styp` だけは型付きで読むため、`styp()` の値 (CMAF 指定で muxer が組み立てた値を含む)、
@@ -64,8 +71,21 @@ use shiguredo_mp4::{
     mux::{CmafTrackFileBrand, Fmp4SegmentMuxer, Sample, SegmentMuxerOptions},
 };
 
+// テストターゲットのルートは tests/ なので、共有ヘルパーとサブモジュールの配置先を明示する
+#[path = "helpers/allocation.rs"]
+mod allocation;
+
+#[path = "helpers/media_segment.rs"]
+mod media_segment;
+
+#[path = "test_demux_fmp4_segment/sample_budget.rs"]
+mod sample_budget;
+
 const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = 48_000;
+
+/// サンプル数の予算を求める除数（実装の `SAMPLE_BUDGET_DIVISOR` と同じ値）
+const SAMPLE_BUDGET_DIVISOR: usize = 4;
 
 /// 指定解像度の `SampleEntry::Avc1` を組み立てる
 fn create_avc1_sample_entry(width: u16, height: u16) -> SampleEntry {
@@ -3983,11 +4003,14 @@ fn per_sample_sai_limit_is_checked_when_total_sample_count_within_data_size() {
                 .expect("saiz のエンコードに失敗した"),
         );
     });
-    let padded = prepend_free_box_to_min_len(&rewritten, SAMPLE_COUNT as usize);
+    // サンプル数の予算は入力長の 1 / SAMPLE_BUDGET_DIVISOR なので、
+    // 予算で先に拒否されないよう入力長を 4 倍にする
+    let padded_min_len = SAMPLE_COUNT as usize * SAMPLE_BUDGET_DIVISOR;
+    let padded = prepend_free_box_to_min_len(&rewritten, padded_min_len);
     assert_eq!(
         padded.len(),
-        SAMPLE_COUNT as usize,
-        "data の長さをサンプル数と等しくする"
+        padded_min_len,
+        "data の長さをサンプル数の 4 倍と等しくする"
     );
 
     let mut demuxer = Fmp4SegmentDemuxer::new();
@@ -4153,11 +4176,14 @@ fn senc_limit_is_checked_when_total_sample_count_within_data_size() {
         traf_box.unknown_boxes[senc_index] = build_count_only_senc_box(SAMPLE_COUNT);
         traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(SAMPLE_COUNT);
     });
-    let padded = prepend_free_box_to_min_len(&rewritten, SAMPLE_COUNT as usize);
+    // サンプル数の予算は入力長の 1 / SAMPLE_BUDGET_DIVISOR なので、
+    // 予算で先に拒否されないよう入力長を 4 倍にする
+    let padded_min_len = SAMPLE_COUNT as usize * SAMPLE_BUDGET_DIVISOR;
+    let padded = prepend_free_box_to_min_len(&rewritten, padded_min_len);
     assert_eq!(
         padded.len(),
-        SAMPLE_COUNT as usize,
-        "data の長さをサンプル数と等しくする"
+        padded_min_len,
+        "data の長さをサンプル数の 4 倍と等しくする"
     );
 
     let mut demuxer = Fmp4SegmentDemuxer::new();

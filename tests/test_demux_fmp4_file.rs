@@ -1,7 +1,7 @@
 //! `Fmp4FileDemuxer` の意図的なエラーパスと、
 //! `Fmp4SegmentMuxer` の出力を書き換えないと作れない入力の単体テスト
 //!
-//! 意図的なエラーパスの対象は次の 5 つである。
+//! 意図的なエラーパスの対象は次の 6 つである。
 //!
 //! - `moof` と `mdat` の間にサイズが 0 のボックスがあるファイル。
 //!   32 ビットの size=0 はコンテナの最後のボックスなので、その後ろに `mdat` は存在し得ず、
@@ -12,6 +12,9 @@
 //!   読み飛ばし先がファイルの外になるため、`mdat` が見つからないエラーにする
 //! - 入力のバイト数を超えるサンプル数を宣言する件数だけの `trun` を含むファイル。
 //!   内部の `Fmp4SegmentDemuxer` が返すサンプルの総数の上限で `InvalidData` になる
+//! - `moof` 先頭から `mdat` 末尾までの長さを `L` として、サンプル数の予算
+//!   `min(L, max(65_536, L / 4))` を超えるサンプル数を宣言する件数だけの `trun` を含むファイル。
+//!   `handle_input` が保持したエラーを `last_error` と `next_sample` の両方で確認する
 //!
 //! サイズが 0 のボックスの検査がないと `mdat` を探す位置が進まず、`required_input()` が同じ範囲を要求し続けて
 //! 入力の供給ループが終わらなくなる。これを検出するため、供給ループには回数の上限を設ける。
@@ -32,12 +35,10 @@
 //! 大きな未知サンプルエントリーと多数のサンプルを持つ入力では、サンプル数分の
 //! サンプルエントリーを複製しないことを、テスト専用のグローバルアロケーターで
 //! 割り当て量を計測して確認する。
+//! 同じアロケーターで、サンプル数の予算超過時に展開が始まらないことと、
+//! 予算内の 1 MiB のメディアセグメントを処理するときに全件分の出力配列を二重に確保しないことも確認する。
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    num::NonZeroU32,
-};
+use std::num::NonZeroU32;
 
 use shiguredo_mp4::{
     BoxSize, BoxType, Decode, Encode, ErrorKind, TrackKind, Uint,
@@ -48,6 +49,18 @@ use shiguredo_mp4::{
     demux::{DemuxError, Fmp4FileDemuxer, Input},
     mux::{Fmp4SegmentMuxer, Sample, SegmentMuxerOptions},
 };
+
+// テストターゲットのルートは tests/ なので、共有ヘルパーとサブモジュールの配置先を明示する
+#[path = "helpers/allocation.rs"]
+mod allocation;
+
+#[path = "helpers/media_segment.rs"]
+mod media_segment;
+
+#[path = "test_demux_fmp4_file/sample_budget.rs"]
+mod sample_budget;
+
+use allocation::measure_thread_allocations_and_peak;
 
 const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = 48_000;
@@ -60,76 +73,6 @@ const MAX_FEED_COUNT: usize = 64;
 
 /// 未知サンプルエントリーの複製量を測るテストで使うサンプル数
 const CLONE_TEST_SAMPLE_COUNT: usize = 20_000;
-
-thread_local! {
-    /// 現在のスレッドで割り当て量を数えるかどうか
-    static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
-
-    /// 現在のスレッドで数えた割り当てバイト数の合計
-    static ALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) };
-}
-
-/// テスト中だけスレッドごとの割り当てバイト数を数えるアロケーター
-struct CountingAllocator;
-
-// 安全性: すべての割り当て操作を標準ライブラリの `System` に委譲する。
-// `GlobalAlloc` の契約は `System` が満たし、追加の操作は割り当て量の記録だけである。
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_allocation(layout.size());
-        // 安全性: `System` に委譲する。レイアウトの妥当性は呼び出し側の `GlobalAlloc` 契約による。
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_allocation(layout.size());
-        // 安全性: `System` に委譲する。レイアウトの妥当性は呼び出し側の `GlobalAlloc` 契約による。
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // 安全性: `System` に委譲する。ポインターとレイアウトの妥当性は呼び出し側の契約による。
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record_allocation(new_size);
-        // 安全性: `System` に委譲する。ポインターとレイアウトの妥当性は呼び出し側の契約による。
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
-
-/// 現在のスレッドが割り当て量を数えていれば、バイト数を加算する
-fn record_allocation(size: usize) {
-    let _ = COUNT_ALLOCATIONS.try_with(|counting| {
-        if counting.get() {
-            let _ = ALLOCATED_BYTES.try_with(|allocated| {
-                allocated.set(allocated.get().saturating_add(size));
-            });
-        }
-    });
-}
-
-/// 割り当て量の計測中だけ有効にし、終了時に必ず無効へ戻す
-struct AllocationCountingGuard;
-
-impl Drop for AllocationCountingGuard {
-    fn drop(&mut self) {
-        let _ = COUNT_ALLOCATIONS.try_with(|counting| counting.set(false));
-    }
-}
-
-/// 現在のスレッドで発生した割り当てバイト数の合計を測りながら `f` を実行する
-fn measure_thread_allocations(f: impl FnOnce()) -> usize {
-    ALLOCATED_BYTES.with(|allocated| allocated.set(0));
-    COUNT_ALLOCATIONS.with(|counting| counting.set(true));
-    let _guard = AllocationCountingGuard;
-    f();
-    ALLOCATED_BYTES.with(|allocated| allocated.get())
-}
 
 /// 指定解像度の `SampleEntry::Avc1` を組み立てる
 fn create_avc1_sample_entry(width: u16, height: u16) -> SampleEntry {
@@ -214,6 +157,20 @@ fn build_init_and_media_segments() -> (Vec<u8>, Vec<u8>) {
         .expect("init セグメントの作成に失敗した");
 
     (init_segment, media_segment)
+}
+
+/// init セグメントだけを処理するまで入力を供給する
+fn feed_init_segment(demuxer: &mut Fmp4FileDemuxer, file_data: &[u8]) {
+    let mut feed_count = 0;
+    loop {
+        match demuxer.tracks() {
+            Ok(_) => break,
+            Err(DemuxError::InputRequired(_)) => {
+                feed_one_required_input(demuxer, file_data, &mut feed_count);
+            }
+            Err(error) => panic!("init セグメントの処理に失敗した: {error}"),
+        }
+    }
 }
 
 /// メディアセグメントの `moof` の直後に `between_bytes` を挿し込む
@@ -1081,18 +1038,9 @@ fn measure_large_sample_entry_allocations(payload_len: usize) -> usize {
     file_data.extend_from_slice(&media_segment);
 
     let mut demuxer = Fmp4FileDemuxer::new();
-    let mut feed_count = 0;
-    loop {
-        match demuxer.tracks() {
-            Ok(_) => break,
-            Err(DemuxError::InputRequired(_)) => {
-                feed_one_required_input(&mut demuxer, &file_data, &mut feed_count);
-            }
-            Err(error) => panic!("init セグメントの処理に失敗した: {error}"),
-        }
-    }
+    feed_init_segment(&mut demuxer, &file_data);
 
-    measure_thread_allocations(|| {
+    let ((), allocated, _peak) = measure_thread_allocations_and_peak(|| {
         let mut feed_count = 0;
         while demuxer.required_input().is_some() {
             feed_one_required_input(&mut demuxer, &file_data, &mut feed_count);
@@ -1126,7 +1074,8 @@ fn measure_large_sample_entry_allocations(payload_len: usize) -> usize {
             }
             assert_eq!(sample.data_size, 1, "各サンプルのデータサイズは 1 バイト");
         }
-    })
+    });
+    allocated
 }
 
 /// 大きな未知サンプルエントリーと多数のサンプルを持つ入力でも、サンプル数分のサンプルエントリーを複製しないこと

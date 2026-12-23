@@ -53,7 +53,6 @@ use crate::{
 
 #[derive(Debug, Clone)]
 struct TrackRuntime {
-    sample_entries: Vec<SampleEntry>,
     trex: TrexBox,
     current_sample_description_index: Option<u32>,
 
@@ -84,12 +83,14 @@ struct SkippedTrack {
     trex: Option<TrexBox>,
 }
 
-/// メディアセグメントの処理中に内部で使う保留サンプル
+/// メディアセグメントの処理中に、共通の展開処理から出力先へ渡すサンプル
 ///
-/// サンプルエントリーの実体は保持せず、内部のトラックの `sample_entries` における添字だけを保持する。
+/// サンプルエントリーの実体は保持せず、内部の demuxer の `sample_entries` における添字だけを保持する。
+/// セグメント demuxer の公開 API では即座に公開の [`Sample`] へ変換し、ファイル demuxer では
+/// 取り出し順に並べ替える保留要素を構築するために使う。
 #[derive(Debug)]
 pub(crate) struct PendingSample {
-    /// 内部の demuxer の `track_infos` と `track_runtimes` における添字
+    /// 内部の demuxer の `track_infos` / `track_runtimes` / `sample_entries` における添字
     pub(crate) track_index: usize,
 
     /// このサンプルに解決済みのサンプルエントリーの添字
@@ -120,6 +121,11 @@ pub(crate) struct PendingSample {
 pub struct Fmp4SegmentDemuxer {
     track_infos: Vec<TrackInfo>,
     track_runtimes: Option<Vec<TrackRuntime>>,
+    /// 初期化セグメントの各対応トラックの `stsd` エントリー
+    ///
+    /// `track_runtimes` を可変借用したまま、出力の [`Sample`] からサンプルエントリーを
+    /// 不変参照できるように、実行時の状態を持つ `TrackRuntime` から分離している。
+    sample_entries: Vec<Vec<SampleEntry>>,
     skipped_tracks: Vec<SkippedTrack>,
     pssh_boxes: Vec<PsshBox>,
     /// 直前の成功したメディアセグメントの先頭にあった `styp` ボックス
@@ -133,6 +139,7 @@ impl Fmp4SegmentDemuxer {
         Self {
             track_infos: Vec::new(),
             track_runtimes: None,
+            sample_entries: Vec::new(),
             skipped_tracks: Vec::new(),
             pssh_boxes: Vec::new(),
             styp: None,
@@ -200,6 +207,7 @@ impl Fmp4SegmentDemuxer {
 
         let mut track_infos = Vec::new();
         let mut track_runtimes = Vec::new();
+        let mut sample_entries_by_track = Vec::new();
         let mut skipped_tracks = Vec::new();
         for trak in moov_box.trak_boxes {
             let track_id = trak.tkhd_box.track_id;
@@ -232,6 +240,7 @@ impl Fmp4SegmentDemuxer {
                     "stsd box is empty for track_id={track_id}",
                 ))));
             }
+            sample_entries_by_track.push(sample_entries);
 
             let trex = trex_list
                 .iter()
@@ -253,7 +262,6 @@ impl Fmp4SegmentDemuxer {
                 edit_list,
             });
             track_runtimes.push(TrackRuntime {
-                sample_entries,
                 trex,
                 current_sample_description_index: None,
                 next_decode_time: 0,
@@ -263,6 +271,7 @@ impl Fmp4SegmentDemuxer {
 
         self.track_infos = track_infos;
         self.track_runtimes = Some(track_runtimes);
+        self.sample_entries = sample_entries_by_track;
         self.skipped_tracks = skipped_tracks;
         self.pssh_boxes = pssh_boxes;
         Ok(())
@@ -330,6 +339,18 @@ impl Fmp4SegmentDemuxer {
     /// サンプル duration も含める。フラグメント内の 2 個目以降のサンプルは、直前のサンプルの
     /// duration を足した値になる。`duration-is-empty` の空き時間も含める。
     ///
+    /// # サンプル数の上限
+    ///
+    /// 1 回の呼び出しで返すサンプルの総数は `data` のバイト数以下に制限される。さらに、
+    /// `L = data.len()` として `min(L, max(65_536, L / 4))` 件の予算を超える場合は
+    /// `ErrorKind::InvalidData` の [`DemuxError::DecodeError`] を返す。
+    /// これは出力サンプルと暗号化情報の固定費から決めるこのライブラリ独自の上限であり、実行環境の
+    /// 型サイズによって変わらない。ISO/IEC 14496-12:2022 の 8.8.8.2〜8.8.8.3 では `trun` の
+    /// 行は空でもよく、フィールドがある行は最小 4 バイトであるため、行にフィールドがない形式の
+    /// 小さなサンプルの列は、この上限により従来受理していたものも拒否することがある。
+    /// 可変長データや暗号化情報のヒープ確保を含む総メモリ使用量を保証するものではない。
+    /// なお、ここでの扱いは ISO/IEC 14496-12:2022 に基づくものであり、将来の改訂で変わる可能性がある。
+    ///
     /// # 対応していないトラック
     ///
     /// [`handle_init_segment()`](Self::handle_init_segment) で読み飛ばしたトラックの `traf` からは
@@ -357,7 +378,8 @@ impl Fmp4SegmentDemuxer {
     /// - `moof` と `mdat` の間にサイズが 0 のボックスがある場合
     /// - `mdat` の後ろに、size=1 + largesize=0 のボックス、宣言サイズが入力の末尾を超えるボックス、
     ///   ボックスヘッダーに満たない端数がある場合
-    /// - 1 回の呼び出しで返すサンプルの総数が `data` のバイト数を超える場合
+    /// - 1 回の呼び出しで返すサンプルの総数が `data` のバイト数を超える場合、
+    ///   または `min(L, max(65_536, L / 4))` 件の予算を超える場合（`L = data.len()`）
     ///
     /// `mdat` の後ろにある 32 ビットの size=0 のボックスは、入力の末尾まで続くボックスとして受け付ける。
     ///
@@ -385,8 +407,10 @@ impl Fmp4SegmentDemuxer {
     /// `tfhd` の `base_data_offset` がファイル先頭からの絶対値である場合に、
     /// スライス先頭からの相対値へ変換するために使う。
     ///
-    /// 返すサンプルの総数を `data` のバイト数以下に制限する点と、その上限を超えた場合の
-    /// エラーは [`handle_media_segment()`](Self::handle_media_segment) と同じである。
+    /// 返すサンプルの総数は `data` のバイト数以下かつ `min(L, max(65_536, L / 4))` 件以下に
+    /// 制限される（`L = data.len()`）。上限を超えた場合のエラーと、`trun` の行にフィールドがない
+    /// 形式の小さなサンプルを拒否することがあるという受理範囲の変更は
+    /// [`handle_media_segment()`](Self::handle_media_segment) と同じである。
     pub fn handle_media_segment_with_file_offset(
         &mut self,
         data: &[u8],
@@ -395,19 +419,35 @@ impl Fmp4SegmentDemuxer {
         self.handle_media_segment_inner(data, Some(file_offset))
     }
 
-    /// ファイル全体を読み込むデマルチプレクサ向けに、解決済みのサンプルエントリーの添字を保持した結果を返す
+    /// ファイル全体を読み込むデマルチプレクサ向けに、サンプルを `map_sample` で変換した `Vec<T>` を返す
     ///
-    /// 公開 API の [`Sample`] はサンプルエントリーへの参照しか持たないため、
-    /// [`Fmp4FileDemuxer`](crate::demux::Fmp4FileDemuxer) が並べ替え後の取り出し順で
-    /// サンプルエントリーの変更を判定するための添字をここで渡す。
+    /// `map_sample` は `traf` / `trun` 順に、1 サンプルにつき 1 回呼ばれ、`Result<T, DemuxError>` を
+    /// 返す。サンプルのデータ範囲の検査後に呼ばれ、そのサンプルの decode time のオーバーフロー検査や
+    /// `mdat` の後ろのトップレベルボックスを含む後続の検証は呼び出しより後に行われる。そのため、
+    /// 後続の検証で全体がエラーになった場合も、その時点までの `map_sample` は呼ばれている。
+    /// 呼び出しがエラーになった場合は変換済みの値を破棄し、内部状態を書き戻さない
+    /// （`map_sample` の副作用は取り消さない）。
+    /// [`Fmp4FileDemuxer`](crate::demux::Fmp4FileDemuxer) はここで、ファイル側の保留サンプルを
+    /// 直接構築する。
     ///
     /// `file_offset` は [`handle_media_segment_with_file_offset()`](Self::handle_media_segment_with_file_offset) と同じ意味である。
-    pub(crate) fn handle_media_segment_with_file_offset_pending(
+    pub(crate) fn handle_media_segment_with_file_offset_map<T>(
         &mut self,
         data: &[u8],
         file_offset: u64,
-    ) -> Result<Vec<PendingSample>, DemuxError> {
-        self.handle_media_segment_pending(data, Some(file_offset))
+        map_sample: impl FnMut(PendingSample) -> Result<T, DemuxError>,
+    ) -> Result<Vec<T>, DemuxError> {
+        let (samples, styp) = Self::handle_media_segment_into(
+            &self.track_infos,
+            &self.sample_entries,
+            &mut self.track_runtimes,
+            &self.skipped_tracks,
+            data,
+            Some(file_offset),
+            map_sample,
+        )?;
+        self.styp = styp;
+        Ok(samples)
     }
 
     /// 初期化済みのトラックのサンプルエントリーを返す
@@ -421,11 +461,10 @@ impl Fmp4SegmentDemuxer {
         track_index: usize,
         sample_entry_index: usize,
     ) -> &SampleEntry {
-        &self
-            .track_runtimes
-            .as_ref()
-            .expect("bug: track runtimes must exist after initialization")[track_index]
-            .sample_entries[sample_entry_index]
+        self.sample_entries
+            .get(track_index)
+            .and_then(|entries| entries.get(sample_entry_index))
+            .expect("bug: sample entries must be initialized and indices validated before access")
     }
 
     fn handle_media_segment_inner(
@@ -433,24 +472,23 @@ impl Fmp4SegmentDemuxer {
         data: &[u8],
         file_offset: Option<u64>,
     ) -> Result<Vec<Sample<'_>>, DemuxError> {
-        let pending_samples = self.handle_media_segment_pending(data, file_offset)?;
-        let track_runtimes = self
-            .track_runtimes
-            .as_ref()
-            .expect("bug: track runtimes must exist after initialization");
-        Ok(pending_samples
-            .into_iter()
-            .map(|pending| {
-                let track = &self.track_infos[pending.track_index];
+        let track_infos = &self.track_infos;
+        let sample_entries = &self.sample_entries;
+        let (samples, styp) = Self::handle_media_segment_into(
+            track_infos,
+            sample_entries,
+            &mut self.track_runtimes,
+            &self.skipped_tracks,
+            data,
+            file_offset,
+            |pending| {
+                let track = &track_infos[pending.track_index];
                 let sample_entry = if pending.emit_sample_entry {
-                    Some(
-                        &track_runtimes[pending.track_index].sample_entries
-                            [pending.sample_entry_index],
-                    )
+                    Some(&sample_entries[pending.track_index][pending.sample_entry_index])
                 } else {
                     None
                 };
-                Sample {
+                Ok(Sample {
                     track,
                     sample_entry,
                     keyframe: pending.keyframe,
@@ -460,16 +498,29 @@ impl Fmp4SegmentDemuxer {
                     data_size: pending.data_size,
                     composition_time_offset: pending.composition_time_offset,
                     encryption_info: pending.encryption_info,
-                }
-            })
-            .collect())
+                })
+            },
+        )?;
+        self.styp = styp;
+        Ok(samples)
     }
 
-    fn handle_media_segment_pending(
-        &mut self,
+    /// メディアセグメントを検証し、`map_sample` で変換したサンプルを 1 本の `Vec` に直接格納する
+    ///
+    /// `sample_entries` を `track_runtimes` から分離しているのは、`track_runtimes` を
+    /// 可変借用したまま、公開の [`Sample`] が `sample_entries` の要素を不変参照できるようにするためである。
+    /// `map_sample` は 1 サンプルにつき 1 回だけ呼ばれ、出力の要素数とサンプル数は一致する。
+    /// サンプルを `Vec<T>` へ積んだ後、`mdat` の後ろのトップレベルボックスの検証が成功した場合だけ
+    /// `track_runtimes` を書き戻し、`styp` とともに返す。
+    fn handle_media_segment_into<T>(
+        track_infos: &[TrackInfo],
+        sample_entries: &[Vec<SampleEntry>],
+        track_runtimes: &mut Option<Vec<TrackRuntime>>,
+        skipped_tracks: &[SkippedTrack],
         data: &[u8],
         file_offset: Option<u64>,
-    ) -> Result<Vec<PendingSample>, DemuxError> {
+        mut map_sample: impl FnMut(PendingSample) -> Result<T, DemuxError>,
+    ) -> Result<(Vec<T>, Option<StypBox>), DemuxError> {
         if data.is_empty() {
             return Err(DemuxError::DecodeError(Error::invalid_input(
                 "empty media segment",
@@ -581,14 +632,10 @@ impl Fmp4SegmentDemuxer {
             )));
         }
 
-        let (pending_samples, current_sample_description_indices, next_decode_times) = {
-            let track_infos = &self.track_infos;
-            let track_runtimes = self
-                .track_runtimes
-                .as_ref()
-                .ok_or(DemuxError::InvalidState(
-                    "Init segment has not been processed yet",
-                ))?;
+        let (output_samples, current_sample_description_indices, next_decode_times) = {
+            let track_runtimes = track_runtimes.as_ref().ok_or(DemuxError::InvalidState(
+                "Init segment has not been processed yet",
+            ))?;
 
             // エラーを返した場合に内部状態を変えないように、各トラックの直前の sample description index を
             // 作業用に複製し、このメディアセグメントの処理中はこちらだけを読み書きする。
@@ -610,7 +657,7 @@ impl Fmp4SegmentDemuxer {
                 .map(|track_runtime| track_runtime.next_decode_time)
                 .collect();
 
-            let mut pending_samples = Vec::new();
+            let mut output_samples = Vec::new();
             let mut prev_traf_data_end: Option<usize> = None;
 
             for traf in &moof.traf_boxes {
@@ -622,8 +669,7 @@ impl Fmp4SegmentDemuxer {
                 // ただし `default_base_is_moof = false` の場合は次の `traf` の基準位置が
                 // この `traf` のデータ末尾になるため、`default_base_is_moof` の値によらずデータ末尾を計算する
                 let Some(track_index) = track_index else {
-                    let skipped_track = self
-                        .skipped_tracks
+                    let skipped_track = skipped_tracks
                         .iter()
                         .find(|skipped| skipped.track_id == traf.tfhd_box.track_id)
                         .ok_or_else(|| {
@@ -647,7 +693,7 @@ impl Fmp4SegmentDemuxer {
                 let sample_description_index =
                     resolve_sample_description_index(&traf.tfhd_box, &track_runtime.trex)?;
                 let sample_entry_index = checked_sample_entry_index(
-                    track_runtime,
+                    &sample_entries[track_index],
                     sample_description_index,
                     track_infos[track_index].track_id,
                 )?;
@@ -655,19 +701,27 @@ impl Fmp4SegmentDemuxer {
                     != Some(sample_description_index);
 
                 let traf_sample_count = checked_traf_sample_count(traf)?;
-                // 1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限する。
+                // 1 回の呼び出しで返すサンプルの総数を入力のバイト数以下かつ
+                // `sample_budget()` 件以下に制限する。入力のバイト数超過を先に判定し、
+                // 予算超過だけの場合は理由の異なるエラーを返す。
                 // 件数だけの `trun` は既定のサンプルサイズが 0 ならサイズ 0 のサンプルになり、
                 // 複数の `trun` や `traf` が同じデータ範囲を指すこともできるため、
                 // サンプルごとの境界検査だけでは件数が入力の大きさで抑えられない。
                 // 暗号化情報を解決するとサンプル数分の領域を確保することがあるため、
-                // `resolve_traf_encryption` を呼ぶ前に、この `traf` までの累積件数で判定する
-                if pending_samples
+                // 予算は出力サンプルと暗号化情報の固定費から決め、`resolve_traf_encryption` と
+                // この `traf` のサンプル展開より前に、ここまでの累積件数で判定する
+                let total_sample_count = output_samples
                     .len()
                     .checked_add(traf_sample_count)
-                    .is_none_or(|total| total > data.len())
-                {
+                    .filter(|&total| total <= data.len())
+                    .ok_or_else(|| {
+                        DemuxError::DecodeError(Error::invalid_data(
+                            "total sample count exceeds data size",
+                        ))
+                    })?;
+                if total_sample_count > sample_budget(data.len()) {
                     return Err(DemuxError::DecodeError(Error::invalid_data(
-                        "total sample count exceeds data size",
+                        "total sample count exceeds sample budget",
                     )));
                 }
                 // この `traf` のサンプルごとの暗号化情報を SAI (`senc` または `saiz` / `saio`)
@@ -677,7 +731,7 @@ impl Fmp4SegmentDemuxer {
                     data,
                     moof_offset,
                     file_offset,
-                    &track_runtime.sample_entries[sample_entry_index],
+                    &sample_entries[track_index][sample_entry_index],
                     traf_sample_count,
                     track_runtime.seig_sgpd.as_ref(),
                 )?;
@@ -779,7 +833,7 @@ impl Fmp4SegmentDemuxer {
                         };
                         traf_sample_index += 1;
 
-                        pending_samples.push(PendingSample {
+                        output_samples.push(map_sample(PendingSample {
                             track_index,
                             sample_entry_index,
                             emit_sample_entry,
@@ -791,7 +845,7 @@ impl Fmp4SegmentDemuxer {
                             composition_time_offset: trun_row
                                 .and_then(|sample| sample.composition_time_offset),
                             encryption_info,
-                        });
+                        })?);
                         current_sample_description_indices[track_index] =
                             Some(sample_description_index);
                         emit_sample_entry = false;
@@ -837,7 +891,7 @@ impl Fmp4SegmentDemuxer {
             }
 
             (
-                pending_samples,
+                output_samples,
                 current_sample_description_indices,
                 next_decode_times,
             )
@@ -885,8 +939,7 @@ impl Fmp4SegmentDemuxer {
         }
 
         // ここより後でエラーを返すことはないので、作業用の sample description index と累積 DTS を書き戻す。
-        let track_runtimes = self
-            .track_runtimes
+        let track_runtimes = track_runtimes
             .as_mut()
             .expect("bug: track_runtimes must exist after initialization");
         for (track_runtime, sample_description_index) in track_runtimes
@@ -898,11 +951,7 @@ impl Fmp4SegmentDemuxer {
         for (track_runtime, next_decode_time) in track_runtimes.iter_mut().zip(next_decode_times) {
             track_runtime.next_decode_time = next_decode_time;
         }
-        // 先頭の `styp` も、すべての検証が通った後にまとめて書き戻す。
-        // これにより、エラーを返した呼び出しの前後で `styp()` の値が変わらない
-        self.styp = styp;
-
-        Ok(pending_samples)
+        Ok((output_samples, styp))
     }
 }
 
@@ -1076,7 +1125,7 @@ fn resolve_sample_description_index(
 }
 
 fn checked_sample_entry_index(
-    track_runtime: &TrackRuntime,
+    sample_entries: &[SampleEntry],
     sample_description_index: u32,
     track_id: u32,
 ) -> Result<usize, DemuxError> {
@@ -1085,7 +1134,7 @@ fn checked_sample_entry_index(
             "sample_description_index exceeds usize::MAX",
         )));
     };
-    if sample_entry_index >= track_runtime.sample_entries.len() {
+    if sample_entry_index >= sample_entries.len() {
         return Err(DemuxError::DecodeError(Error::invalid_data(format!(
             "sample_description_index={sample_description_index} is out of range for track_id={track_id}",
         ))));
@@ -1625,12 +1674,42 @@ impl TrackEncryption {
 
 /// `saiz` / `saio` から per-sample の SAI を復元するときに受理するサンプル数の上限
 ///
-/// 呼び出し元の総数検査で `sample_count` は入力のバイト数以下に制限される。ただし
+/// 呼び出し元の総数検査で `sample_count` は入力のバイト数とサンプル数の予算以下に制限される。ただし
 /// `saiz` / `saio` は SAI が 0 バイトのサンプルも表せ、`sample_info_sizes` やサンプルごとの
 /// 情報を件数分確保すると入力サイズの定数倍の領域になる。確保量が入力長に比例して
 /// 増え続けることを防ぐための絶対上限であり、入力サイズの定数倍の領域をなくすものではない。
 /// 仕様から決まる値ではない。
 const MAX_PER_SAMPLE_AUX_INFO_SAMPLES: usize = 1_048_576;
+
+/// サンプル数の予算の下限（上限の最小値）
+///
+/// 出力の [`Sample`] 約 160 バイト（[`SampleEncryptionInfo`] 約 96 バイトをインラインで含む）に、
+/// per-sample の暗号化情報を別の `Vec` として解決する経路の追加分約 96 バイトを合わせた
+/// 256 バイトを目安に、65,536 件で 16 MiB 相当となる値。暗号化情報の可変長データは
+/// 別途ヒープに確保される。実行環境の型サイズによって受理範囲を変えないため固定値とする。
+const MIN_SAMPLE_BUDGET: usize = 65_536;
+
+/// 入力のバイト数からサンプル数の上限を求めるための除数
+///
+/// `trun` の行にフィールドがある場合の最小 4 バイトに合わせている。`L / 4` 件のとき、
+/// 出力配列と別途解決する暗号化情報の固定費は入力長の約 64 倍に比例する。
+const SAMPLE_BUDGET_DIVISOR: usize = 4;
+
+/// 入力のバイト数 `L` から、1 回のメディアセグメント処理で返すサンプル数の上限を求める
+///
+/// `min(L, max(MIN_SAMPLE_BUDGET, L / SAMPLE_BUDGET_DIVISOR))` を返す。除算は整数除算である。
+/// `L <= MIN_SAMPLE_BUDGET` では `L` 件、`MIN_SAMPLE_BUDGET < L` では `L / 4` が
+/// `MIN_SAMPLE_BUDGET` を上回るまで `MIN_SAMPLE_BUDGET` 件を上限とし、それより大きい入力では
+/// `L / 4` 件を上限とする。固定費の上限を入力長に比例させるための制限であり、
+/// 合計メモリ使用量を保証するものではない。
+///
+/// ISO/IEC 14496-12:2022 の 8.8.8.2〜8.8.8.3 では `trun` の行は空でもよく、フィールドがある行は
+/// 最小 4 バイトである。全行にフィールドがある場合の件数は `L / 4` 以下だが、件数だけの `trun` を
+/// 含む場合には、規格に適合する小さなサンプルの列もこの上限で拒否することがある。
+/// なお、ここでの扱いは ISO/IEC 14496-12:2022 に基づくものであり、将来の改訂で変わる可能性がある。
+fn sample_budget(data_len: usize) -> usize {
+    data_len.min(MIN_SAMPLE_BUDGET.max(data_len / SAMPLE_BUDGET_DIVISOR))
+}
 
 /// `traf` のサンプルごとの暗号化情報
 ///
@@ -1818,7 +1897,7 @@ fn resolve_traf_encryption(
         ))));
     }
     // `saiz` / `saio` は `sample_count` を宣言するだけで、SAI が 0 バイトのサンプルも表せる。
-    // 総数検査で `sample_count` は入力のバイト数以下に制限されるが、件数分の `Vec` を
+    // 総数検査で `sample_count` は入力のバイト数とサンプル数の予算以下に制限されるが、件数分の `Vec` を
     // 確保すると入力サイズの定数倍の領域になるため、独立した上限を検査する。
     // `senc` を持つ場合は、総数検査の後に `SencBox::decode_with_iv_size` が
     // IV サイズ 0 かつサブサンプル暗号化フラグなしでは `MAX_SAMPLES_WITHOUT_AUX_INFO`、

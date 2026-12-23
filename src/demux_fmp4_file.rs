@@ -141,6 +141,9 @@ enum Phase {
 /// （メディアセグメントをまたいで判定する）。sample description index が変わっても値が等しければ付かない。
 /// この判定は [`next_sample()`](Self::next_sample) がサンプルを取り出すたびに行う。
 ///
+/// メディアセグメントから展開したサンプルを保持するキューの領域は、各メディアセグメントの
+/// 最後の保留サンプルを [`next_sample()`](Self::next_sample) で取り出した直後に解放する。
+///
 /// 1 回のメディアセグメントから展開するサンプルの総数は、入力の `moof` 先頭から `mdat` 末尾までの
 /// バイト数を `L` として `min(L, max(65_536, L / 4))` 件以下に制限される。この上限を超える場合は
 /// `ErrorKind::InvalidData` の [`DemuxError::DecodeError`] になり、
@@ -301,12 +304,22 @@ impl Fmp4FileDemuxer {
     }
 
     /// 次のサンプルを返す
+    ///
+    /// 各メディアセグメントの保留サンプルの最後の 1 件を取り出した直後に、保留サンプルの
+    /// キューが確保した領域を解放する。未出力のサンプルが残っている間は領域を縮小しない。
     pub fn next_sample(&mut self) -> Result<Option<Sample<'_>>, DemuxError> {
         if let Some(e) = self.handle_input_error.take() {
             return Err(e);
         }
 
         if let Some(pending) = self.pending_samples.pop_front() {
+            // 最後の 1 件を取り出した時点で、`VecDeque` が確保した領域を解放する。
+            // 次の呼び出しや EOF 判定まで待つと、最後のサンプルを返した後も
+            // サンプル数分の領域が残り続ける。`build_sample` は `pending_samples` を
+            // 参照しないため、サンプルを構築する前に置き換えてよい。
+            if self.pending_samples.is_empty() {
+                self.pending_samples = VecDeque::new();
+            }
             return Ok(Some(self.build_sample(pending)));
         }
 
@@ -789,4 +802,429 @@ fn compare_pending_samples(
         .cmp(&rhs_scaled)
         .then_with(|| lhs.track_index.cmp(&rhs.track_index))
         .then_with(|| lhs.data_offset.cmp(&rhs.data_offset))
+}
+
+// 20,000 件の保留サンプルを確保するため Miri では実行しない
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use alloc::vec;
+    use core::mem::size_of;
+    use core::num::NonZeroU32;
+
+    extern crate std;
+
+    use crate::{
+        BoxSize, BoxType, Encode,
+        boxes::{SampleEntry, TfdtBox, TrunSamples, UnknownBox},
+        mux::{Fmp4SegmentMuxer, Sample},
+    };
+
+    use super::*;
+
+    /// 未知サンプルエントリーのペイロード長
+    const SAMPLE_ENTRY_PAYLOAD_LEN: usize = 2_000;
+
+    /// 1 セグメント目に含めるサンプル数
+    const FIRST_SEGMENT_SAMPLE_COUNT: usize = 20_000;
+
+    /// テストで使うトラックのタイムスケール
+    const TIMESCALE: u32 = 1;
+
+    /// 入力の供給ループの回数の上限
+    ///
+    /// このテストの供給は初期化 4 回、メディアセグメントごとに 4 回、EOF 1 回の 13 回である。
+    /// `required_input()` が同じ範囲を要求し続ける実装を検出できるだけの余裕を持たせる
+    const MAX_FEED_COUNT: usize = 64;
+
+    /// payload が `SAMPLE_ENTRY_PAYLOAD_LEN` バイトの未知サンプルエントリーを組み立てる
+    fn create_unknown_sample_entry() -> SampleEntry {
+        let box_type = BoxType::Normal(*b"test");
+        SampleEntry::Unknown(UnknownBox {
+            box_type,
+            box_size: BoxSize::with_payload_size(box_type, SAMPLE_ENTRY_PAYLOAD_LEN as u64)
+                .expect("テスト用のボックスサイズが u64 に収まる"),
+            payload: vec![0u8; SAMPLE_ENTRY_PAYLOAD_LEN],
+        })
+    }
+
+    /// 指定したサンプルエントリーとデータサイズの映像サンプルを 1 個組み立てる
+    fn create_sample(sample_entry: SampleEntry, data_size: usize) -> Sample {
+        Sample {
+            track_kind: TrackKind::Video,
+            sample_entry: Some(sample_entry),
+            keyframe: true,
+            timescale: NonZeroU32::new(TIMESCALE).expect("タイムスケールは非ゼロ"),
+            duration: 1,
+            composition_time_offset: None,
+            data_offset: 0,
+            data_size,
+            encryption_info: None,
+        }
+    }
+
+    /// メディアセグメントの `moof` を `f` で書き換え、`trun` の `data_offset` を補正する
+    ///
+    /// `data_offset` は `moof` の先頭を基準にしているため、書き換えで `moof` のサイズが
+    /// 変わった分だけ補正する。補正しないとサンプルのデータ位置が入力とずれる。
+    fn rewrite_media_segment_moof(media_segment: &[u8], f: impl FnOnce(&mut MoofBox)) -> Vec<u8> {
+        let (mut moof_box, moof_box_size) = MoofBox::decode(media_segment)
+            .expect("メディアセグメントからの moof デコードに失敗した");
+        f(&mut moof_box);
+
+        for traf_box in &moof_box.traf_boxes {
+            assert!(
+                traf_box.tfhd_box.default_base_is_moof,
+                "書き換えた後の traf は default_base_is_moof = true である"
+            );
+            assert_eq!(
+                traf_box.tfhd_box.base_data_offset, None,
+                "書き換えた後の traf は base_data_offset を明示しない"
+            );
+        }
+
+        let rewritten_moof_size = moof_box
+            .encode_to_vec()
+            .expect("moof のエンコードに失敗した")
+            .len();
+        let size_delta = i32::try_from(rewritten_moof_size as i64 - moof_box_size as i64)
+            .expect("moof のサイズの差は i32 に収まる");
+        for traf_box in &mut moof_box.traf_boxes {
+            for trun_box in &mut traf_box.trun_boxes {
+                let data_offset = trun_box.data_offset.expect("muxer は data_offset を書く");
+                trun_box.data_offset = Some(
+                    data_offset
+                        .checked_add(size_delta)
+                        .expect("補正した data_offset は i32 に収まる"),
+                );
+            }
+        }
+
+        let mut rewritten = moof_box
+            .encode_to_vec()
+            .expect("moof のエンコードに失敗した");
+        rewritten.extend_from_slice(&media_segment[moof_box_size..]);
+        rewritten
+    }
+
+    /// メディアセグメント内の `mdat` ペイロードの開始位置を返す
+    fn mdat_payload_start(media_segment: &[u8]) -> usize {
+        let (_moof_box, moof_size) = MoofBox::decode(media_segment)
+            .expect("メディアセグメントからの moof デコードに失敗した");
+        let (mdat_header, _) = BoxHeader::decode(&media_segment[moof_size..])
+            .expect("moof の直後からの mdat ヘッダーデコードに失敗した");
+        assert_eq!(
+            mdat_header.box_type,
+            MdatBox::TYPE,
+            "moof の直後は mdat ボックスである"
+        );
+        moof_size + mdat_header.external_size()
+    }
+
+    /// `required_input()` が `Some` の間、要求された範囲だけを `handle_input` に渡す
+    ///
+    /// 上限を超えた場合はテスト失敗としてパニックする。`required_input()` が同じ範囲を
+    /// 要求し続けると、この関数が終わらずテストがハングするためである
+    fn feed_required_input(demuxer: &mut Fmp4FileDemuxer, file_data: &[u8]) {
+        let mut feed_count = 0;
+        while let Some(required) = demuxer.required_input() {
+            let start = required.position as usize;
+            let end = match required.size {
+                Some(required_size) => start.saturating_add(required_size).min(file_data.len()),
+                None => file_data.len(),
+            };
+            demuxer.handle_input(Input {
+                position: required.position,
+                data: file_data.get(start..end).unwrap_or(&[]),
+            });
+            feed_count += 1;
+            assert!(
+                feed_count <= MAX_FEED_COUNT,
+                "入力の供給が {MAX_FEED_COUNT} 回を超えた。required_input() が同じ範囲を要求し続けている"
+            );
+        }
+    }
+
+    /// 最後のサンプルを取り出した直後に、保留サンプルのキューの容量が解放されること
+    ///
+    /// 未知のサンプルエントリー (ペイロード 2,000 バイト) を持つ同一トラックで、
+    /// 20,000 件のサンプルを含むメディアセグメントと 1 件のサンプルを含むメディアセグメントを
+    /// 順に処理する。
+    /// 1 セグメント目は `trun` を件数だけの形式にし、`tfhd` の既定サイズと継続時間を
+    /// ともに 1、`tfdt` の開始 DTS を 0 にする。2 セグメント目は 1 件で開始 DTS を
+    /// 20,000 にする。各サンプルのデータは 1 バイトである。
+    ///
+    #[test]
+    fn pending_samples_capacity_is_released_after_last_sample() {
+        let sample_entry = create_unknown_sample_entry();
+        let mut muxer = Fmp4SegmentMuxer::new().expect("Fmp4SegmentMuxer::new に失敗した");
+
+        // 1 セグメント目: 20,000 件のサンプルを指す件数だけの `trun` を作る。
+        // muxer に mdat の payload を 20,000 バイト分として書かせ、後で trun を
+        // CountOnly(20_000) と tfhd の既定値に書き換える
+        let first_segment_metadata = muxer
+            .create_media_segment_metadata(&[create_sample(
+                sample_entry.clone(),
+                FIRST_SEGMENT_SAMPLE_COUNT,
+            )])
+            .expect("1 セグメント目のメタデータ作成に失敗した");
+        let mut first_segment = rewrite_media_segment_moof(&first_segment_metadata, |moof_box| {
+            let traf_box = &mut moof_box.traf_boxes[0];
+            traf_box.tfhd_box.sample_description_index = Some(1);
+            traf_box.tfhd_box.default_sample_duration = Some(1);
+            traf_box.tfhd_box.default_sample_size = Some(1);
+            traf_box.tfdt_box = Some(TfdtBox {
+                version: 1,
+                base_media_decode_time: 0,
+            });
+            traf_box.trun_boxes[0].samples =
+                TrunSamples::CountOnly(FIRST_SEGMENT_SAMPLE_COUNT as u32);
+        });
+        let first_payload_start = mdat_payload_start(&first_segment);
+        first_segment.resize(first_segment.len() + FIRST_SEGMENT_SAMPLE_COUNT, 0);
+        for (index, byte) in first_segment[first_payload_start..].iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        let first_segment_len = first_segment.len();
+
+        // 2 セグメント目: 同じトラックのサンプル 1 件を開始 DTS 20,000 で置く
+        let second_segment_metadata = muxer
+            .create_media_segment_metadata(&[create_sample(sample_entry.clone(), 1)])
+            .expect("2 セグメント目のメタデータ作成に失敗した");
+        let mut second_segment = rewrite_media_segment_moof(&second_segment_metadata, |moof_box| {
+            let traf_box = &mut moof_box.traf_boxes[0];
+            traf_box.tfhd_box.sample_description_index = Some(1);
+            traf_box.tfhd_box.default_sample_duration = Some(1);
+            traf_box.tfhd_box.default_sample_size = Some(1);
+            traf_box.tfdt_box = Some(TfdtBox {
+                version: 1,
+                base_media_decode_time: FIRST_SEGMENT_SAMPLE_COUNT as u64,
+            });
+            traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(1);
+        });
+        let second_payload_start = mdat_payload_start(&second_segment);
+        second_segment.resize(second_segment.len() + 1, 0);
+        second_segment[second_payload_start] = 0xA5;
+
+        let init_segment = muxer
+            .init_segment_bytes()
+            .expect("init セグメントの作成に失敗した");
+        let init_segment_len = init_segment.len();
+        let mut file_data = init_segment;
+        file_data.extend_from_slice(&first_segment);
+        file_data.extend_from_slice(&second_segment);
+
+        let mut demuxer = Fmp4FileDemuxer::new();
+        feed_required_input(&mut demuxer, &file_data);
+
+        // 1 セグメント目がキューに入った時点 (最初の `next_sample` より前) の確認
+        let first_segment_queued_capacity = demuxer.pending_samples.capacity();
+        assert_eq!(
+            demuxer.pending_samples.len(),
+            FIRST_SEGMENT_SAMPLE_COUNT,
+            "1 セグメント目の保留サンプル数が合わない"
+        );
+        assert!(
+            first_segment_queued_capacity >= FIRST_SEGMENT_SAMPLE_COUNT,
+            "1 セグメント目がキューに入った時点の容量が 20,000 件未満である (len={}, capacity={})",
+            demuxer.pending_samples.len(),
+            first_segment_queued_capacity
+        );
+        let first_segment_held_bytes = first_segment_queued_capacity * size_of::<PendingSample>();
+        std::eprintln!(
+            "1 セグメント目がキューに入った時点: len={}, capacity={}, 保持量={} バイト",
+            demuxer.pending_samples.len(),
+            first_segment_queued_capacity,
+            first_segment_held_bytes
+        );
+        assert!(
+            demuxer.required_input().is_none(),
+            "1 セグメント目の保留サンプルが残っている間は入力が要求されない"
+        );
+
+        // 先頭の 19,999 件を取り出す。各サンプルのタイムスタンプ、データ位置、
+        // データ内容、サンプルエントリーの有無を入力と突き合わせる
+        let mut sample_entry_count = 0;
+        for index in 0..FIRST_SEGMENT_SAMPLE_COUNT - 1 {
+            let sample = demuxer
+                .next_sample()
+                .expect("保留サンプルの取り出しに失敗した")
+                .expect("保留サンプルが不足している");
+            assert_eq!(
+                sample.timestamp, index as u64,
+                "1 セグメント目のタイムスタンプが取り出し順と一致しない (index={index})"
+            );
+            assert_eq!(sample.duration, 1, "各サンプルの継続時間は 1");
+            assert_eq!(sample.data_size, 1, "各サンプルのデータサイズは 1 バイト");
+            let expected_offset = (init_segment_len + first_payload_start + index) as u64;
+            assert_eq!(
+                sample.duration, 1,
+                "1 セグメント目の最後のサンプルの継続時間が 1 でない"
+            );
+            assert_eq!(
+                sample.data_size, 1,
+                "1 セグメント目の最後のサンプルのサイズが 1 でない"
+            );
+            assert_eq!(
+                sample.data_offset, expected_offset,
+                "1 セグメント目のサンプルデータ位置が入力と一致しない (index={index})"
+            );
+            assert_eq!(
+                file_data[expected_offset as usize],
+                (index % 251) as u8,
+                "1 セグメント目のサンプルデータ内容が入力と一致しない (index={index})"
+            );
+            if index == 0 {
+                match sample.sample_entry {
+                    Some(SampleEntry::Unknown(entry)) => {
+                        assert_eq!(
+                            entry.box_type,
+                            BoxType::Normal(*b"test"),
+                            "最初のサンプルの未知サンプルエントリーの種別が合わない"
+                        );
+                        assert_eq!(
+                            entry.payload.len(),
+                            SAMPLE_ENTRY_PAYLOAD_LEN,
+                            "最初のサンプルの未知サンプルエントリーのペイロード長が合わない"
+                        );
+                    }
+                    other => panic!("最初のサンプルは未知のサンプルエントリーである: {other:?}"),
+                }
+                sample_entry_count += 1;
+            } else {
+                assert!(
+                    sample.sample_entry.is_none(),
+                    "最初のサンプル以降は同じサンプルエントリーなので付かない (index={index})"
+                );
+            }
+        }
+
+        // 残り 1 件の時点では、未出力の要素があるため容量を縮小していない
+        assert_eq!(
+            demuxer.pending_samples.len(),
+            1,
+            "1 セグメント目の残りの保留サンプル数が合わない"
+        );
+        assert_eq!(
+            demuxer.pending_samples.capacity(),
+            first_segment_queued_capacity,
+            "未出力のサンプルが残っている間に容量が変わった"
+        );
+        assert!(
+            demuxer.required_input().is_none(),
+            "残りの保留サンプルがある間は入力が要求されない"
+        );
+
+        // 最後の 1 件を取り出し、返却値の借用を終えた直後に容量が 0 になることを確認する
+        {
+            let sample = demuxer
+                .next_sample()
+                .expect("最後の保留サンプルの取り出しに失敗した")
+                .expect("最後の保留サンプルが不足している");
+            let index = FIRST_SEGMENT_SAMPLE_COUNT - 1;
+            assert_eq!(
+                sample.timestamp, index as u64,
+                "1 セグメント目の最後のサンプルのタイムスタンプが合わない"
+            );
+            let expected_offset = (init_segment_len + first_payload_start + index) as u64;
+            assert_eq!(
+                sample.data_offset, expected_offset,
+                "1 セグメント目の最後のサンプルのデータ位置が入力と一致しない"
+            );
+            assert_eq!(
+                file_data[expected_offset as usize],
+                (index % 251) as u8,
+                "1 セグメント目の最後のサンプルのデータ内容が入力と一致しない"
+            );
+            assert!(
+                sample.sample_entry.is_none(),
+                "最初のサンプル以降は同じサンプルエントリーなので付かない"
+            );
+        }
+        assert_eq!(
+            demuxer.pending_samples.len(),
+            0,
+            "1 セグメント目の最後のサンプル取り出し後の保留サンプル数が 0 でない"
+        );
+        let first_segment_released_held_bytes =
+            demuxer.pending_samples.capacity() * size_of::<PendingSample>();
+        assert_eq!(
+            first_segment_released_held_bytes,
+            0,
+            "1 セグメント目の最後のサンプル取り出し後にキューが保持する領域が 0 バイトでない (capacity={}, element_size={})",
+            demuxer.pending_samples.capacity(),
+            size_of::<PendingSample>()
+        );
+        assert_eq!(
+            demuxer.pending_samples.capacity(),
+            0,
+            "1 セグメント目の最後のサンプル取り出し後のキュー容量が 0 でない"
+        );
+
+        // 2 セグメント目を入力し、同様に最後のサンプル取り出し直後で容量が 0 になることを確認する
+        feed_required_input(&mut demuxer, &file_data);
+        assert_eq!(
+            demuxer.pending_samples.len(),
+            1,
+            "2 セグメント目の保留サンプル数が合わない"
+        );
+        {
+            let sample = demuxer
+                .next_sample()
+                .expect("2 セグメント目のサンプル取り出しに失敗した")
+                .expect("2 セグメント目のサンプルが不足している");
+            assert_eq!(
+                sample.timestamp, FIRST_SEGMENT_SAMPLE_COUNT as u64,
+                "2 セグメント目のタイムスタンプが 20,000 でない"
+            );
+            assert_eq!(sample.duration, 1, "各サンプルの継続時間は 1");
+            assert_eq!(sample.data_size, 1, "各サンプルのデータサイズは 1 バイト");
+            let expected_offset =
+                (init_segment_len + first_segment_len + second_payload_start) as u64;
+            assert_eq!(
+                sample.data_offset, expected_offset,
+                "2 セグメント目のサンプルデータ位置が入力と一致しない"
+            );
+            assert_eq!(
+                file_data[expected_offset as usize], 0xA5,
+                "2 セグメント目のサンプルデータ内容が入力と一致しない"
+            );
+            assert!(
+                sample.sample_entry.is_none(),
+                "2 セグメント目のサンプルは同じサンプルエントリーなので付かない"
+            );
+        }
+        assert_eq!(
+            demuxer.pending_samples.len(),
+            0,
+            "2 セグメント目の最後のサンプル取り出し後の保留サンプル数が 0 でない"
+        );
+        let second_segment_released_held_bytes =
+            demuxer.pending_samples.capacity() * size_of::<PendingSample>();
+        assert_eq!(
+            second_segment_released_held_bytes,
+            0,
+            "2 セグメント目の最後のサンプル取り出し後にキューが保持する領域が 0 バイトでない (capacity={}, element_size={})",
+            demuxer.pending_samples.capacity(),
+            size_of::<PendingSample>()
+        );
+        assert_eq!(
+            demuxer.pending_samples.capacity(),
+            0,
+            "2 セグメント目の最後のサンプル取り出し後のキュー容量が 0 でない"
+        );
+        assert_eq!(
+            sample_entry_count, 1,
+            "sample_entry が付いたサンプル数が先頭の 1 件だけでない"
+        );
+
+        // ファイル末尾まで入力し、EOF で Ok(None) になることを確認する
+        feed_required_input(&mut demuxer, &file_data);
+        assert!(
+            demuxer
+                .next_sample()
+                .expect("EOF の確認に失敗した")
+                .is_none(),
+            "ファイル末尾で Ok(None) になる"
+        );
+    }
 }

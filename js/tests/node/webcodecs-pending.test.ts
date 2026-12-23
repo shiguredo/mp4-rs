@@ -74,7 +74,7 @@ function addAudioSample(batch: WebCodecsPendingBatch, sampleEntry: SampleEntry) 
   });
 }
 
-test("WebCodecsPendingBatch はトラックごとの初回だけ sample_entry を含める", () => {
+test("WebCodecsPendingBatch はトラックごとの初回だけ sample_entry を含め、生成用の入力が保留バッファを共有する", () => {
   const videoEntry = createVideoSampleEntry();
   const audioEntry = createAudioSampleEntry();
   const batch = new WebCodecsPendingBatch();
@@ -83,6 +83,15 @@ test("WebCodecsPendingBatch はトラックごとの初回だけ sample_entry �
     // 初回は映像のみを追加し、映像の最初の 1 件だけに sample_entry を含める
     addVideoSample(batch, videoEntry);
     addVideoSample(batch, videoEntry);
+    // 生成用の入力は保留バッファの同じ範囲を共有し、呼び出しごとにコピーしない
+    const firstInputs = batch.buildSegmentInputs();
+    const repeatedInputs = batch.buildSegmentInputs();
+    assert.strictEqual(
+      firstInputs.data.buffer,
+      repeatedInputs.data.buffer,
+      "生成用の入力が同じ保留バッファを共有する",
+    );
+    assert.deepEqual([...firstInputs.data], [...repeatedInputs.data]);
     const first = muxAndCommit(batch, muxer);
     assert.isAbove(first.segment.byteLength, 0);
     assert.deepEqual(sampleEntryPresence(first.samplesJson), [true, false]);

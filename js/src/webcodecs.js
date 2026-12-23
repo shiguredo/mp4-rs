@@ -278,6 +278,9 @@ export class WebCodecsFmp4Muxer {
         if (track === null) {
             throw new Error(`${kind} track is not configured`);
         }
+        // 件数とペイロード長の上限は、サンプルエントリーの解決とチャンクのコピーより前に
+        // 検査する。この事前検査で拒否するときは、AV1 のキーチャンクも含めてデータをコピーしない。
+        this.#pending.assertCanAddChunk(chunk.byteLength);
         const { sampleEntry, keyChunk } = resolveSampleEntry(track, chunk, options.decoderConfig);
         const timestamp = normalizeTimestamp(chunk.timestamp);
         const duration = chunk.duration ?? options.duration;
@@ -296,14 +299,14 @@ export class WebCodecsFmp4Muxer {
                     `: expected ${origin + track.nextDts}, got ${timestamp} (offset ${compositionTimeOffset})`,
             );
         }
-        const data = keyChunk ?? copyChunkData(chunk);
-        const roundedDuration = this.#pending.addSample({
+        const roundedDuration = this.#pending.addChunkSample({
             trackKind: kind,
             sampleEntry,
             keyframe: kind === "audio" || chunk.type === "key",
             duration,
             compositionTimeOffset: isAv1 ? null : compositionTimeOffset,
-            data,
+            chunk,
+            keyChunk,
         });
         // 拒否したチャンクの設定や時刻を、次のチャンクに引き継がない。
         track.nextDts += roundedDuration;

@@ -167,6 +167,35 @@ MP4 / fMP4 の読み書きは Node.js 22.14 以降でも利用できます。`@s
 
 `@shiguredo/mp4/webcodecs` だけを読み込んでも WebAssembly は初期化されません。`WebCodecsFmp4Muxer` を作る前に `import "@shiguredo/mp4";` または `require("@shiguredo/mp4");` を実行してください。
 
+### WebCodecs の保留量の上限とメモリ削減
+
+`WebCodecsFmp4Muxer` が 1 つのメディアセグメントとして保留できる量には、映像と音声の合計で次の上限があります。
+
+- サンプル数: 32,768 件
+- サンプルデータ: 32 MiB (33,554,432 バイト)
+- サンプル JSON: 8 MiB (8,388,608 バイト、UTF-8 で配列の括弧と区切りを含む)
+
+サンプルエントリーをまだ送っていないトラックの最初のサンプルには、サンプルエントリーも含まれます。`decoderConfig.description` は `webCodecsSampleEntry()` に数値配列の JSON として渡され、Wasm の JSON 長 8 MiB の上限を受けます。
+上限を超えるチャンクを `addVideoChunk()` / `addAudioChunk()` に渡すと `Error` が発生し、保留中のサンプル、トラック設定、時刻原点、次の DTS は変わりません。上限に達したら、それ以上追加する前に `createMediaSegment()` または `createMediaSegmentWithSidx()` を呼んでセグメントを区切り、成功後に次のセグメントへ進んでください。生成に成功するか `free()` を呼ぶと、保留バッファと、保留サンプル数、ペイロード長、サンプル JSON 長のカウンターはリセットされます。
+
+サンプルデータは単一の `Uint8Array` に追加し、生成時はその使用範囲を Wasm へ渡します。Wasm の `Fmp4SegmentMuxer` は入力を並べ替えるための中間コピーを作らず、メタデータの `Vec` にペイロードを直接追記します。
+
+次の条件で、新しい Wasm インスタンスごとに `createMediaSegment()` の前後の `WebAssembly.Memory.buffer.byteLength` の差を変更前後で測定しました。
+
+- Node.js v26.13.1、rustc 1.95.0、wasm-bindgen 0.2.130、wasm-opt 133 の `-Oz`、`wasm/scripts/build-wasm.sh all` で生成した `release-wasm` プロファイルの Wasm。CI と Release のワークフローは wasm-opt 125 を使うが、この測定は手元の wasm-opt 133 で変更前後を比較した
+- 映像のみの AVC1 サンプルデータを合計 32 MiB とし、1 件 (32 MiB × 1) または 32 件 (1 MiB × 32) を渡す
+- サンプルエントリーは 640 × 480 の AVC1 (`avcProfileIndication` 66、`profileCompatibility` 0、`avcLevelIndication` 30、`lengthSizeMinusOne` 3、SPS `[[103, 66, 0, 30]]`、PPS `[[104, 206, 60]]`) を使う
+- サンプルメタデータは `timescale` 90,000、`duration` 3,000、先頭サンプルだけ `keyframe` が真、`composition_time_offset` は `null` とする
+- 各測定を新しい Node.js プロセスで実行し、Web 向けバインディングの `initSync()` が返す `InitOutput` の `memory` を取得して、`createMediaSegment()` を呼ぶ直前と直後に `buffer.byteLength` を計測する。Node.js 向けラッパーは `memory` を公開しないため、計測には Web 向けバインディングを使う
+- 変更前はこの変更を適用する前のビルド成果物、変更後はこの変更を含むビルド成果物を使い、どちらも同じ Node.js と Wasm ビルド手順で用意する
+
+| 入力          |                      変更前の増加 |                    変更後の増加 |                          削減量 |
+| ------------- | --------------------------------: | ------------------------------: | ------------------------------: |
+| 32 MiB × 1 件 |  100,859,904 バイト (約 96.2 MiB) | 67,239,936 バイト (約 64.1 MiB) | 33,619,968 バイト (約 32.1 MiB) |
+| 1 MiB × 32 件 | 133,693,440 バイト (約 127.5 MiB) | 67,239,936 バイト (約 64.1 MiB) | 66,453,504 バイト (約 63.4 MiB) |
+
+この数値は Wasm 線形メモリの増加量であり、JS のヒープやプロセス全体のメモリ上限を表すものではありません。Wasm 線形メモリは解放後も縮小しません。
+
 ## ライセンス
 
 Apache License 2.0

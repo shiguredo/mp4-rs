@@ -90,6 +90,22 @@ export interface WebCodecsAudioChunkOptions {
  *
  * ブラウザーではインスタンスを作る前に wasm の `init()` を完了させてください。
  * Node.js ではインスタンスを作る前に `@shiguredo/mp4` を読み込んでください。
+ *
+ * 1 つのメディアセグメントに保留できる量には、映像と音声の合計で次の上限があります。
+ *
+ * - サンプル数: 32,768 件
+ * - サンプルデータ: 32 MiB (33,554,432 バイト)
+ * - サンプル JSON: 8 MiB (8,388,608 バイト、UTF-8 で配列の括弧と区切りを含む)
+ *
+ * 上限を超えるチャンクを `addVideoChunk()` / `addAudioChunk()` に渡すと `Error` が発生し、
+ * 保留中のサンプル、トラック設定、時刻原点、次の DTS は変更されません。
+ * サンプルエントリーをまだ送っていないトラックの最初のサンプルには、サンプルエントリーも含まれます。
+ * `decoderConfig.description` は `webCodecsSampleEntry()` に数値配列の JSON として渡され、
+ * Wasm の JSON 長 8 MiB の上限を受けます。
+ * 上限に達したら、それ以上追加する前に `createMediaSegment()` または
+ * `createMediaSegmentWithSidx()` を呼んでセグメントを区切ってください。生成に成功するか
+ * `free()` を呼ぶと、保留バッファと、保留サンプル数、ペイロード長、サンプル JSON 長の
+ * カウンターはリセットされます。
  */
 export class WebCodecsFmp4Muxer {
     /**
@@ -100,11 +116,13 @@ export class WebCodecsFmp4Muxer {
     /**
      * `EncodedVideoChunk` を 1 つ追加する。
      * AV1 で description を省略した場合は、最初のチャンクにキーフレームを渡す。
+     * 保留量の上限を超える場合は `Error` を投げる。
      */
     addVideoChunk(chunk: EncodedVideoChunk, options?: WebCodecsVideoChunkOptions): void;
 
     /**
      * `EncodedAudioChunk` を 1 つ追加する。
+     * 保留量の上限を超える場合は `Error` を投げる。
      */
     addAudioChunk(chunk: EncodedAudioChunk, options?: WebCodecsAudioChunkOptions): void;
 

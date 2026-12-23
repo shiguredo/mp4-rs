@@ -430,8 +430,10 @@ fn arb_tx3g_box(ctx: &mut TestCaseContext) -> Tx3gBox {
 /// エラーになるため、条件を満たすときだけ生成する。
 fn arb_tenc_box(ctx: &mut TestCaseContext, scheme_type: [u8; 4]) -> TencBox {
     let default_is_protected = noprop::sample_bool(ctx) as u8;
-    let default_per_sample_iv_size = if default_is_protected == 0 {
+    let is_protected_cbcs = scheme_type == *b"cbcs" && default_is_protected == 1;
+    let default_per_sample_iv_size = if default_is_protected == 0 || is_protected_cbcs {
         // 保護されていないトラックの per-sample IV サイズは 0 でなければならない
+        // 保護ありの `cbcs` も per-sample IV 0 でなければならない
         0
     } else {
         noprop::sample_choice(ctx, &[0u8, 8, 16])

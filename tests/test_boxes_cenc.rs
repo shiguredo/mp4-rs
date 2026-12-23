@@ -1204,6 +1204,62 @@ mod sinf_tests {
         assert_eq!(size, encoded.len());
         assert_eq!(decoded, sinf);
     }
+
+    /// 保護ありの `cbcs` の `tenc` で per-sample IV が 8 / 16 バイトの場合の
+    /// エンコードが InvalidInput になること
+    #[test]
+    fn sinf_box_cbcs_per_sample_iv_encode_is_invalid_input() {
+        for iv_size in [8u8, 16] {
+            let mut tenc_box = make_tenc_box(Some((1, 9)));
+            tenc_box.default_per_sample_iv_size = iv_size;
+            let sinf = SinfBox {
+                frma_box: FrmaBox {
+                    data_format: *b"avc1",
+                },
+                schm_box: Some(make_schm_box(*b"cbcs")),
+                schi_box: Some(make_schi_box(Some(tenc_box))),
+                unknown_boxes: Vec::new(),
+            };
+            let err = sinf
+                .encode_to_vec()
+                .expect_err("保護ありの cbcs の per-sample IV を受け付けてしまった");
+            assert_eq!(
+                err.kind,
+                ErrorKind::InvalidInput,
+                "エラー種別が InvalidInput ではない (reason={})",
+                err.reason,
+            );
+            assert!(
+                err.reason.contains(
+                    "default_per_sample_iv_size must be 0 for the protected 'cbcs' scheme"
+                ),
+                "per-sample IV サイズの検査とは別のエラーである (reason={})",
+                err.reason,
+            );
+        }
+    }
+
+    /// 保護ありの `cbcs` の `tenc` で per-sample IV が 8 / 16 バイトの場合の
+    /// デコードが InvalidData になること
+    ///
+    /// `SinfBox` のエンコードを通すとスキーム検査で拒否されるため、子ボックスを個別に
+    /// エンコードして組み立てる。
+    #[test]
+    fn sinf_box_cbcs_per_sample_iv_decode_is_invalid_data() {
+        for iv_size in [8u8, 16] {
+            let mut tenc_box = make_tenc_box(Some((1, 9)));
+            tenc_box.default_per_sample_iv_size = iv_size;
+            let schi_bytes = make_schi_box(Some(tenc_box))
+                .encode_to_vec()
+                .expect("テスト用の SchiBox はエンコードできる");
+            let buf = build_sinf_box(&[encode_frma_box(), encode_schm_box(*b"cbcs"), schi_bytes]);
+            assert_decode_invalid_data(
+                &buf,
+                "default_per_sample_iv_size must be 0 for the protected 'cbcs' scheme",
+                &format!("cbcs の per-sample IV {iv_size} バイト"),
+            );
+        }
+    }
 }
 
 // ===== SencBox / SaizBox / SaioBox の既知バイト列でのエンコード検証 =====

@@ -126,7 +126,7 @@ while let Ok(Some(sample)) = demuxer.next_sample() {
 
 鍵ローテーション (`seig` サンプルグループ) にも対応する。`traf` の `sbgp` の `group_description_index` を、track-level (`1..=0x10000`) または fragment-local (`0x10001` 以上) の `sgpd` のエントリーに解決し、サンプルごとの実効 KID と実効 constant IV を `Sample.encryption_info.kid` / `Sample.encryption_info.constant_iv` に設定する。`kid: None` / `constant_iv: None` は `tenc` の既定値を使うことを表し、既定値と同じ実効値は `None` に正規化される。track-level の `sbgp` は対象外でエラーになる。track fragment の `sbgp` は、`sample_count` の合計が `traf` のサンプル数と一致しなければならず、一致しない場合は `InvalidData` になる。
 
-`seig` による `is_protected` / IV サイズ / パターン暗号化パラメーターの上書きは対象外でエラーになる。`seig` のパターン値は `tenc` と一致しなければならない。`seig` の constant IV は `cbcs` のときだけ受け付け、長さは 16 バイトでなければならない。`cbcs` の constant IV トラックでは KID と constant IV の切り替えに対応する。`cbcs` 以外のスキームの constant IV と、per-sample IV かつ `tenc` にパターン値を持つトラックの KID の切り替えは対象外でエラーになる。
+`seig` による `is_protected` / IV サイズ / パターン暗号化パラメーターの上書きは対象外でエラーになる。`seig` のパターン値は `tenc` と一致しなければならない。`seig` の constant IV は `cbcs` のときだけ受け付け、長さは 16 バイトでなければならない。`sbgp` から参照された保護ありの `cbcs` の `seig` では `Per_Sample_IV_Size` が 0 でなければならず、8 / 16 の場合は `tenc` との IV サイズ比較より前に `DemuxError::DecodeError` の `ErrorKind::InvalidData` を返す。`cbcs` の constant IV トラックでは KID と constant IV の切り替えに対応する。`cbcs` 以外のスキームの constant IV と、per-sample IV かつ `tenc` にパターン値を持つトラックの KID の切り替えは対象外でエラーになる。
 
 ```rust
 use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
@@ -463,6 +463,7 @@ decode は残りのペイロードに収まることを確認してから、存�
 `sinf` / `tenc` は `EncvBox` / `EncaBox` (`SampleEntry::Encv` / `SampleEntry::Enca`) の `sinf_box` から型付きで参照できる。
 `EncvBox` / `EncaBox` のエンコードには `schm` と `schi` 内の `tenc` が必要で、コーデック設定ボックスは `unknown_boxes` に保持される。
 `codec_string::from_sample_entry` は `Encv` / `Enca` でも `frma` と `unknown_boxes` から元のコーデック文字列を生成する。
+保護ありの `cbcs` の `tenc` は `default_per_sample_iv_size == 0` と 16 バイトの `default_constant_iv` を要求する。`SinfBox` の decode は `ErrorKind::InvalidData`、encode は `ErrorKind::InvalidInput` を返す。保護なしの `cbcs` は `default_per_sample_iv_size == 0` と constant IV なしを維持する。
 
 ### サンプルエントリー (`boxes_sample_entry`)
 

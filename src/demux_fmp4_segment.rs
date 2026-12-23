@@ -1459,6 +1459,9 @@ fn resolve_sbgp_group_description_index(
 /// `Per_Sample_IV_Size` / パターン暗号化パラメーターの上書きは対象外であり、
 /// `tenc` の既定値と異なる場合は [`crate::ErrorKind::Unsupported`] を返す。
 ///
+/// 保護ありの `cbcs` では `Per_Sample_IV_Size` が 0 でなければならない
+/// (ISO/IEC 23001-7:2023 10.4.1)。`tenc` との比較より前に [`crate::ErrorKind::InvalidData`] を返す。
+///
 /// constant IV は `cbcs` のときだけ受け付け、長さは 16 バイトでなければならない
 /// (`cbc1` / `cenc` / `cens` のスキーム定義では constant IV が認められていない)。
 /// KID の切り替えは、per-sample IV かつ `tenc` に
@@ -1476,6 +1479,13 @@ fn check_seig_entry_against_tenc(
             "'seig' is_protected {} does not match tenc default_is_protected {}",
             entry.is_protected, tenc_box.default_is_protected,
         ))));
+    }
+    // ISO/IEC 23001-7:2023 10.4.1 は保護ありの `cbcs` の `Per_Sample_IV_Size` を 0 とすることを
+    // 要求している。`seig` の IV サイズは `tenc` との比較より前に検査する
+    if scheme_type == *b"cbcs" && entry.is_protected == 1 && entry.per_sample_iv_size != 0 {
+        return Err(DemuxError::DecodeError(Error::invalid_data(
+            "'seig' Per_Sample_IV_Size must be 0 for the protected 'cbcs' scheme",
+        )));
     }
     if entry.per_sample_iv_size != tenc_box.default_per_sample_iv_size {
         return Err(DemuxError::DecodeError(Error::unsupported(format!(

@@ -1582,7 +1582,7 @@ const AUDIO_KID: [u8; 16] = [0x22; 16];
 
 /// `frma=hev1` の `EncvBox` を持つ `SampleEntry::Encv` を組み立てる
 ///
-/// CMSF 4.2 が要求する `schm` と `schi` / `tenc` を含める。`cbcs` はパターン暗号化を
+/// CMSF 4.2 が要求する `schm` と `schi` / `tenc` を含める。`cens` はパターン暗号化を
 /// 使うスキームなので、`tenc` はパターン暗号化パラメーターを持つ version 1 にする。
 fn create_encv_sample_entry(width: u16, height: u16) -> SampleEntry {
     SampleEntry::Encv(EncvBox {
@@ -1601,7 +1601,7 @@ fn create_encv_sample_entry(width: u16, height: u16) -> SampleEntry {
                 data_format: *b"hev1",
             },
             schm_box: Some(SchmBox {
-                scheme_type: *b"cbcs",
+                scheme_type: *b"cens",
                 // 保護スキームのバージョンは任意値
                 scheme_version: 0x0001_0000,
                 scheme_uri: None,
@@ -1621,6 +1621,21 @@ fn create_encv_sample_entry(width: u16, height: u16) -> SampleEntry {
         },
         unknown_boxes: vec![],
     })
+}
+
+/// `cbcs` の constant IV トラックの `encv` サンプルエントリーを組み立てる
+///
+/// `frma` は `hev1`、`tenc` は per-sample IV 0 と 16 バイトの constant IV、
+/// パターン暗号化パラメーター (1, 9) を持つ。
+fn create_cbcs_constant_iv_encv_sample_entry() -> SampleEntry {
+    create_encv_sample_entry_with_tenc_and_pattern(
+        *b"cbcs",
+        1,
+        0,
+        Some(vec![0x77; 16]),
+        Some(1),
+        Some(9),
+    )
 }
 
 /// `frma=mp4a` の `EncaBox` を持つ `SampleEntry::Enca` を組み立てる
@@ -1684,6 +1699,9 @@ fn create_pssh_boxes() -> Vec<PsshBox> {
 }
 
 /// DRM サンプルエントリーを持つ映像サンプルを組み立てる
+///
+/// `cbcs` の constant IV トラック用のサンプルエントリーを渡す前提で、
+/// per-sample IV を持たない空の `iv` と既定の constant IV を使う `None` にする。
 fn create_video_drm_sample(
     sample_entry: SampleEntry,
     data_offset: u64,
@@ -1698,9 +1716,9 @@ fn create_video_drm_sample(
         composition_time_offset: None,
         data_offset,
         data_size,
-        // `create_encv_sample_entry()` の `tenc` の `default_per_sample_iv_size` は 16
+        // `cbcs` の constant IV トラックは per-sample IV を持たない
         encryption_info: Some(SampleEncryptionInfo {
-            iv: vec![0x33; 16],
+            iv: Vec::new(),
             subsamples: Vec::new(),
             kid: None,
             constant_iv: None,
@@ -1756,7 +1774,7 @@ fn pssh_and_drm_sample_entries_are_available_from_init_and_media_segments() {
     // サンプルはトラックごとに data_offset の昇順で連続して配置する
     let mut media_segment = muxer
         .create_media_segment_metadata(&[
-            create_video_drm_sample(create_encv_sample_entry(320, 240), 0, video_size),
+            create_video_drm_sample(create_cbcs_constant_iv_encv_sample_entry(), 0, video_size),
             create_audio_drm_sample(create_enca_sample_entry(), video_size as u64, audio_size),
         ])
         .expect("Encv / Enca のメディアセグメントの作成に失敗した");
@@ -3163,6 +3181,50 @@ fn seig_per_sample_iv_size_mismatch_is_unsupported() {
     );
 }
 
+/// 保護ありの `cbcs` の `tenc` に対し、パターンを揃えて KID を切り替えた per-sample IV 8 / 16 バイトの
+/// `seig` を `sbgp` から参照させると、初期化セグメントでは失敗せずメディアセグメントの
+/// 処理で InvalidData になること
+///
+/// 初期化セグメントの処理では `seig` を読まないため、参照されたときだけスキーム別の
+/// 検査で拒否されることを確認する。constant IV を持たない `seig` は `tenc` との
+/// IV サイズ比較より前に拒否される。
+#[test]
+fn seig_cbcs_per_sample_iv_is_invalid_data_on_media_segment() {
+    let default_constant_iv = vec![0x77; 16];
+    for iv_size in [8u8, 16] {
+        let (init_segment, media_segment) =
+            build_cbcs_constant_iv_segments(1, &default_constant_iv, 1, 9);
+        let sgpd = build_seig_sgpd(
+            &[build_seig_entry_with_pattern(
+                1,
+                9,
+                1,
+                iv_size,
+                ROTATED_KID_A,
+                None,
+            )],
+            None,
+        );
+        let sbgp = build_seig_sbgp(&[(1, 0x1_0001)]);
+        let media_segment = remove_all_sample_aux_info(&media_segment);
+        let rewritten = add_traf_sample_group_boxes(&media_segment, vec![sgpd, sbgp]);
+
+        let mut demuxer = Fmp4SegmentDemuxer::new();
+        demuxer
+            .handle_init_segment(&init_segment)
+            .expect("cbcs の constant IV トラックの init セグメントの処理に失敗した");
+        let err = demuxer
+            .handle_media_segment(&rewritten)
+            .expect_err("保護ありの cbcs の per-sample IV を持つ seig を解釈してしまった");
+        assert_demux_decode_error(
+            err,
+            ErrorKind::InvalidData,
+            "Per_Sample_IV_Size must be 0 for the protected 'cbcs' scheme",
+            &format!("保護ありの cbcs の seig の per-sample IV {iv_size} バイト"),
+        );
+    }
+}
+
 /// `cbcs` の constant IV トラックで、`seig` により KID と constant IV が
 /// 切り替わること
 ///
@@ -3427,52 +3489,42 @@ fn seig_constant_iv_with_non_cbcs_scheme_is_unsupported() {
 /// per-sample IV かつ `tenc` にパターン値を持つトラックで `seig` の KID が
 /// 切り替わる入力が Unsupported になること
 ///
-/// `cens` と `cbcs` の per-sample IV はパターン暗号化を使うため、`seig` の KID の
+/// `cens` の per-sample IV はパターン暗号化を使うため、`seig` の KID の
 /// 切り替えは対象外である。
 #[test]
 fn seig_kid_rotation_with_pattern_per_sample_tenc_is_unsupported() {
-    for scheme_type in [*b"cens", *b"cbcs"] {
-        let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
-            create_encv_sample_entry_with_tenc_and_pattern(
-                scheme_type,
-                1,
-                16,
-                None,
-                Some(1),
-                Some(9),
-            ),
-            vec![Some(SampleEncryptionInfo {
-                iv: vec![0x11; 16],
-                subsamples: Vec::new(),
-                kid: None,
-                constant_iv: None,
-            })],
-        );
-        // パターン値は `tenc` と一致させ、KID の切り替えだけを対象外にする
-        let sgpd = build_seig_sgpd(
-            &[build_seig_entry_with_pattern(
-                1,
-                9,
-                1,
-                16,
-                ROTATED_KID_A,
-                None,
-            )],
-            Some(20),
-        );
-        let sbgp = build_seig_sbgp(&[(1, 0x1_0001)]);
-        let rewritten = add_traf_sample_group_boxes(&media_segment, vec![sgpd, sbgp]);
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry_with_tenc_and_pattern(*b"cens", 1, 16, None, Some(1), Some(9)),
+        vec![Some(SampleEncryptionInfo {
+            iv: vec![0x11; 16],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    // パターン値は `tenc` と一致させ、KID の切り替えだけを対象外にする
+    let sgpd = build_seig_sgpd(
+        &[build_seig_entry_with_pattern(
+            1,
+            9,
+            1,
+            16,
+            ROTATED_KID_A,
+            None,
+        )],
+        Some(20),
+    );
+    let sbgp = build_seig_sbgp(&[(1, 0x1_0001)]);
+    let rewritten = add_traf_sample_group_boxes(&media_segment, vec![sgpd, sbgp]);
 
-        let err = demux_sample_kids(&init_segment, &rewritten).expect_err(
-            "パターン暗号化を使う per-sample IV トラックの KID 切り替えを解釈してしまった",
-        );
-        assert_demux_decode_error(
-            err,
-            ErrorKind::Unsupported,
-            "KID rotation",
-            "パターン暗号化を使う per-sample IV トラックの KID 切り替え",
-        );
-    }
+    let err = demux_sample_kids(&init_segment, &rewritten)
+        .expect_err("パターン暗号化を使う per-sample IV トラックの KID 切り替えを解釈してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::Unsupported,
+        "KID rotation",
+        "パターン暗号化を使う per-sample IV トラックの KID 切り替え",
+    );
 }
 
 /// `tenc` にパターン暗号化パラメーターを持つトラックで、`seig` のパターン値が
@@ -3481,7 +3533,7 @@ fn seig_kid_rotation_with_pattern_per_sample_tenc_is_unsupported() {
 /// `seig` のパターン値は `tenc` と一致しなければならず、上書きは対象外である。
 #[test]
 fn seig_pattern_override_is_unsupported() {
-    // `create_encv_sample_entry()` の `tenc` は `cbcs` かつパターン値 (1, 9) を持つ
+    // `create_encv_sample_entry()` の `tenc` は `cens` かつパターン値 (1, 9) を持つ
     let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
         create_encv_sample_entry(320, 240),
         vec![Some(SampleEncryptionInfo {

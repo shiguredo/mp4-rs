@@ -770,7 +770,7 @@ impl Mp4FileDemuxer {
             data_offset: sample_accessor.data_offset(),
             data_size: sample_accessor.data_size() as usize,
             composition_time_offset: sample_accessor.composition_time_offset(),
-            // 非 fragmented MP4 の暗号化には対応しないため、常に None を返す
+            // Mp4FileDemuxer は非 fragmented MP4 の暗号化に対応していないため、常に None を返す
             encryption_info: None,
         }
     }

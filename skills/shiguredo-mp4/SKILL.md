@@ -246,14 +246,14 @@ while let Some(required) = detector.required_input() {
 | `composition_time_offset: Option<i64>` | PTS - DTS。負値は `i32::MIN..=-1`、非負値は `0..=u32::MAX` の範囲のみ |
 | `data_offset: u64` | ファイル内でのサンプルデータの開始位置。直前の `append_sample()` の位置と一致必須 (`PositionMismatch`) |
 | `data_size: usize` | サンプルデータのサイズ |
-| `encryption_info: Option<SampleEncryptionInfo>` | サンプル単位の CENC 暗号化情報。`Fmp4SegmentMuxer` は `tenc.default_is_protected = 1` のトラックで全サンプルに `Some` を要求して `senc` / `saiz` / `saio` を書き出し、`default_is_protected = 0` のトラックは `Some` を拒否する。`kid: Some` は実効 KID が `tenc.default_kid` と異なる場合だけ指定し、`Some(tenc.default_kid)` は `None` に正規化される。`constant_iv: Some` は実効 constant IV が `tenc.default_constant_iv` と異なる場合だけ指定し、同じ値は `None` に正規化される。KID または constant IV が切り替わるサンプルには、`tenc` と同じパターン値と実効 constant IV を持つ `sgpd` / `sbgp` を書き出す。KID の切り替えは per-sample IV かつ `tenc` にパターン値を持たないトラックと `cbcs` の constant IV トラックだけで許可する (`tenc` version 1 で 0 / 0 の場合はパターン値なしとして扱う)。`constant_iv: Some` は `cbcs` の constant IV トラックだけで許可し、長さは 16 バイトに限る。それ以外は `MuxError::EncodeError` になる。`Mp4FileMuxer` は `Some` を拒否する |
+| `encryption_info: Option<SampleEncryptionInfo>` | サンプル単位の CENC 暗号化情報。`Fmp4SegmentMuxer` は `tenc.default_is_protected = 1` のトラックで全サンプルに `Some` を要求して `senc` / `saiz` / `saio` を書き出し、`default_is_protected = 0` のトラックは `Some` を拒否する。`kid: Some` は実効 KID が `tenc.default_kid` と異なる場合だけ指定し、`Some(tenc.default_kid)` は `None` に正規化される。`constant_iv: Some` は実効 constant IV が `tenc.default_constant_iv` と異なる場合だけ指定し、同じ値は `None` に正規化される。KID または constant IV が切り替わるサンプルには、`tenc` と同じパターン値と実効 constant IV を持つ `sgpd` / `sbgp` を書き出す。KID の切り替えは per-sample IV かつ `tenc` にパターン値を持たないトラックと `cbcs` の constant IV トラックだけで許可する (`tenc` version 1 で 0 / 0 の場合はパターン値なしとして扱う)。`constant_iv: Some` は `cbcs` の constant IV トラックだけで許可し、長さは 16 バイトに限る。それ以外は `MuxError::EncodeError` になる。`Mp4FileMuxer` は `Some` を拒否し、`tenc.default_is_protected` の値にかかわらず `Encv` / `Enca` のサンプルエントリー (同じ 4CC の `Unknown` を含む) は `encryption_info` が `None` でも拒否する。平文トラックには保護されていないサンプルエントリーを使う |
 
 注意点:
 
 - MP4 はサンプルのタイムスタンプを直接指定できず、累積尺で表現する。タイムスタンプのギャップは利用側で補完する (映像: 黒画像や尺調整 / 音声: 無音補完)
 - 映像トラックの全サンプルが `keyframe = false` だと `finalize()` が `NoSyncSamples` を返す
 - `composition_time_offset` は `ctts` ボックスに書き出される
-- `encryption_info: Some` を渡すと `MuxError::EncodeError` (`ErrorKind::InvalidInput`) になる。非 fragmented MP4 の暗号化には対応しない
+- `encryption_info: Some` を渡すと `MuxError::EncodeError` (`ErrorKind::InvalidInput`) になる。`sample_entry` に `Encv` / `Enca` (同じ 4CC の `Unknown` を含む) を指定した場合も、`encryption_info` が `None` でも `tenc.default_is_protected` の値にかかわらず同じ `MuxError::EncodeError` (`ErrorKind::InvalidInput`) になる。平文のサンプルエントリー (`Avc1` / `Mp4a` など) を使用する。非 fragmented MP4 の CENC には対応しない
 - 新しいチャンクで `sample_entry` を指定した場合、そのサンプルエントリーをエンコードできないと `append_sample()` が `MuxError::EncodeError` を返す
 - 詳細な制御が必要な場合は muxer を使わずボックスを直接構築する
 
@@ -470,6 +470,8 @@ let mfra = muxer.mfra_bytes()?;
 | `Encv(EncvBox)` | `encv` | CENC で保護された映像 |
 | `Enca(EncaBox)` | `enca` | CENC で保護された音声 |
 | `Unknown(UnknownBox)` | - | 未知のサンプルエントリー |
+
+`Mp4FileMuxer` は `Encv` / `Enca` と、同じ 4CC を持つ `Unknown` のサンプルエントリーを拒否します。平文トラックには `Avc1` / `Mp4a` など保護されていないサンプルエントリーを使ってください。
 
 `SampleEntry` のヘルパー:
 

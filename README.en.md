@@ -27,6 +27,7 @@ A zero-dependency, Sans I/O MP4 file mux/demux library implemented in Rust.
   - `cmfc` / `cmfs`
 - CENC encryption information for Fragmented MP4 mux/demux
   - For DRM systems such as Widevine and FairPlay
+  - Non-fragmented MP4 CENC is not supported. `Mp4FileMuxer` rejects `encryption_info: Some` and `encv` / `enca` sample entries (including `Unknown` with the same 4CC), regardless of `tenc.default_is_protected`. Use plain sample entries (`avc1` / `mp4a`, etc.) for unencrypted tracks
 - Provides high-level APIs
 - Provides WebAssembly APIs
 - Supports Windows / macOS / Linux

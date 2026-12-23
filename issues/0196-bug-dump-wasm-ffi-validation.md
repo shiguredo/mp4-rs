@@ -1,7 +1,7 @@
 # `examples/dump_wasm` の FFI 境界で長さと NULL を検証する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/fix-dump-wasm-ffi-validation
 - Polished: 2026-12-22
 
@@ -38,3 +38,12 @@ open / pending の issue に重複はない。
 - `tests/testdata/black-h264-video.mp4` を確保した入力にコピーして `dump` すると先頭のボックスが `ftyp` の JSON を取得できる。テストでも入力・出力を各 1 回解放する。ページ側は上限超過を読み込み前に表示し、拒否後も次のファイルを処理できる。
 - `cargo fmt --all --check`、`cargo test -p dump_wasm`、`cargo build --release --target wasm32-unknown-unknown -p dump_wasm` が成功する。
 - CI の `ci` ジョブで `cargo test -p dump_wasm` が実行される。
+
+## 解決方法
+
+- `examples/dump_wasm/src/lib.rs` に `MAX_INPUT_BYTES = 64 * 1024 * 1024` と `checked_len(i32) -> Option<usize>` を追加した。負値と上限超過は `None` とし、`allocate_vec` と `dump` は領域確保・スライス生成・デコードの前に拒否して NULL を返す。`MAX_INPUT_BYTES` のコメントに ISO/IEC 14496-12:2022 4.2.2 のボックスサイズとは別の入力制限であり、総メモリの上限や確保成功の保証ではない旨を記載した。
+- `allocate_vec(0)` は空の `Vec` の非 NULL ハンドルを返す。`dump` は長さ 0 ならポインタによらず `&[]` を使い、正の長さで NULL なら NULL を返す。有効な入力は従来どおりデコードし、成功時は JSON、失敗時はエラー文字列を格納した非 NULL ハンドルを返す。`vec_offset(NULL)` は NULL、`vec_len(NULL)` は `-1`、`free_vec(NULL)` は何もしない。`vec_len` は `i32` に収まらない長さも `-1` とし、NULL 判定は参照生成や `Box::from_raw` より前に行う。
+- `dump` / `vec_offset` / `vec_len` / `free_vec` はエクスポート名と引数・戻り値を保ち、Rust では `unsafe fn` にして `# Safety` に契約を記載した。不要になった `#[expect(clippy::not_unsafe_ptr_arg_deref)]` は削除し、`max_input_bytes() -> i32` を追加した。
+- `examples/dump_wasm/index.html` に 64 MiB の上限を表示し、`max_input_bytes()` と `file.size` を `arrayBuffer()` より前に比較するようにした。上限超過、確保失敗、`dump` の戻り値 0、`vec_offset` / `vec_len` の異常はエラーを表示して後続処理に渡さない。取得済みの非 NULL ハンドルは `finally` で出力、入力の順に各 1 回解放し、入力要素の値をリセットして次のファイルを処理できるようにした。読み込み失敗の原因を保持して再表示し、`max_input_bytes` を持たない Wasm も検出する。
+- `examples/dump_wasm/src/lib.rs` の `#[cfg(test)]` に 8 テストを追加し、ヘルパーが 0、1、上限ちょうどを受理し、`i32::MIN`、`-1`、上限 + 1、`i32::MAX` を拒否すること、`allocate_vec` と `dump` が不正な長さでパニックせず NULL を返すこと、`dump(NULL, 1)` が NULL、`dump(NULL, 0)` と空バッファーが `InsufficientBuffer` を含むエラー文字列を返すことを確認した。空ハンドルの長さ 0、NULL に対する `vec_offset` / `vec_len` / `free_vec` の動作、`tests/testdata/black-h264-video.mp4` をコピーして `dump` すると先頭が `ftyp` の JSON になることも確認し、入出力を各 1 回解放している。二重解放や解放後参照はテストで実行していない。
+- `.github/workflows/ci.yml` の `ci` ジョブで `--exclude dump_wasm` を維持し、ワークスペースのテストの直後に `cargo test -p dump_wasm` を追加した。

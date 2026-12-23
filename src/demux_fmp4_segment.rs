@@ -654,9 +654,24 @@ impl Fmp4SegmentDemuxer {
                 let mut emit_sample_entry = current_sample_description_indices[track_index]
                     != Some(sample_description_index);
 
+                let traf_sample_count = checked_traf_sample_count(traf)?;
+                // 1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限する。
+                // 件数だけの `trun` は既定のサンプルサイズが 0 ならサイズ 0 のサンプルになり、
+                // 複数の `trun` や `traf` が同じデータ範囲を指すこともできるため、
+                // サンプルごとの境界検査だけでは件数が入力の大きさで抑えられない。
+                // 暗号化情報を解決するとサンプル数分の領域を確保することがあるため、
+                // `resolve_traf_encryption` を呼ぶ前に、この `traf` までの累積件数で判定する
+                if pending_samples
+                    .len()
+                    .checked_add(traf_sample_count)
+                    .is_none_or(|total| total > data.len())
+                {
+                    return Err(DemuxError::DecodeError(Error::invalid_data(
+                        "total sample count exceeds data size",
+                    )));
+                }
                 // この `traf` のサンプルごとの暗号化情報を SAI (`senc` または `saiz` / `saio`)
                 // から解決する。`tenc` は `stsd` のサンプルエントリーから取る
-                let traf_sample_count = checked_traf_sample_count(traf)?;
                 let encryption_infos = resolve_traf_encryption(
                     traf,
                     data,
@@ -692,20 +707,6 @@ impl Fmp4SegmentDemuxer {
                 for trun in &traf.trun_boxes {
                     let trun_data_start =
                         resolve_trun_data_start(trun, base_data_offset, prev_trun_data_end)?;
-
-                    // 1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限する。
-                    // 件数だけの trun は既定のサンプルサイズが 0 ならサイズ 0 のサンプルになり、
-                    // 複数の trun や traf が同じデータ範囲を指すこともできるため、
-                    // サンプルごとの境界検査だけでは件数が入力の大きさで抑えられない
-                    if pending_samples
-                        .len()
-                        .checked_add(trun_sample_count(trun))
-                        .is_none_or(|total| total > data.len())
-                    {
-                        return Err(DemuxError::DecodeError(Error::invalid_data(
-                            "total sample count exceeds data size",
-                        )));
-                    }
 
                     let mut sample_data_offset = trun_data_start;
 
@@ -1624,15 +1625,16 @@ impl TrackEncryption {
 
 /// `saiz` / `saio` から per-sample の SAI を復元するときに受理するサンプル数の上限
 ///
-/// `saiz` / `saio` は `sample_count` を宣言するだけで、SAI が 0 バイトのサンプルも表せる。
-/// そのため `sample_count` は入力データのサイズから制約されず、サンプル数分の `Vec` を
-/// そのまま確保すると、小さな入力から巨大なメモリを確保できてしまう。
-/// 入力サイズに比例しないメモリ確保を防ぐための上限であり、仕様から決まる値ではない。
+/// 呼び出し元の総数検査で `sample_count` は入力のバイト数以下に制限される。ただし
+/// `saiz` / `saio` は SAI が 0 バイトのサンプルも表せ、`sample_info_sizes` やサンプルごとの
+/// 情報を件数分確保すると入力サイズの定数倍の領域になる。確保量が入力長に比例して
+/// 増え続けることを防ぐための絶対上限であり、入力サイズの定数倍の領域をなくすものではない。
+/// 仕様から決まる値ではない。
 const MAX_PER_SAMPLE_AUX_INFO_SAMPLES: usize = 1_048_576;
 
 /// `traf` のサンプルごとの暗号化情報
 ///
-/// 暗号化されていないトラックと constant IV を使うトラックでは、サンプル数分の
+/// SAI がない暗号化されていないトラックと constant IV を使うトラックでは、サンプル数分の
 /// [`SampleEncryptionInfo`] を確保しない。`trun` の `sample_count` は宣言値であり、
 /// 実際のサンプルデータの範囲を検査する前にサンプル数分の `Vec` を確保すると、
 /// 小さな入力から巨大なメモリを確保できてしまうためである。
@@ -1675,7 +1677,7 @@ enum TrafEncryptionInfos {
 /// - 保護されていないトラックの `saiz` / `saio` は、`aux_info_type` が CENC 系でなければ
 ///   本ライブラリの対象外として無視する
 ///
-/// 暗号化されていないトラックと constant IV のトラックでは、サンプル数分の
+/// SAI がない暗号化されていないトラックと constant IV のトラックでは、サンプル数分の
 /// [`SampleEncryptionInfo`] を確保しない。`saiz` / `saio` からサンプルごとの情報を
 /// 復元する場合は、[`TrafEncryptionInfos::PerSample`] を返す前にサンプル数の上限を検査する。
 fn resolve_traf_encryption(
@@ -1816,8 +1818,11 @@ fn resolve_traf_encryption(
         ))));
     }
     // `saiz` / `saio` は `sample_count` を宣言するだけで、SAI が 0 バイトのサンプルも表せる。
-    // サンプル数分の `Vec` を確保する前に、入力サイズに比例しない巨大な確保にならないか検査する。
-    // `senc` を持つ場合は `SencBox` のデコードが入力サイズから `sample_count` を制約するため対象外
+    // 総数検査で `sample_count` は入力のバイト数以下に制限されるが、件数分の `Vec` を
+    // 確保すると入力サイズの定数倍の領域になるため、独立した上限を検査する。
+    // `senc` を持つ場合は、総数検査の後に `SencBox::decode_with_iv_size` が
+    // IV サイズ 0 かつサブサンプル暗号化フラグなしでは `MAX_SAMPLES_WITHOUT_AUX_INFO`、
+    // それ以外では入力ペイロード長で件数を制限するため、この上限は適用しない
     if sample_count > MAX_PER_SAMPLE_AUX_INFO_SAMPLES {
         return Err(DemuxError::DecodeError(Error::invalid_data(format!(
             "sample auxiliary information sample count {sample_count} exceeds the maximum {MAX_PER_SAMPLE_AUX_INFO_SAMPLES}"

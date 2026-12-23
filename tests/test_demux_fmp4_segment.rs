@@ -27,6 +27,7 @@
 //! - 読み飛ばすトラックに `trex` がなく、その `traf` のサンプルサイズを `trun` と `tfhd` のどちらからも決められないデータ
 //!   （サンプル行を持つ `trun` と、1 件以上の `TrunSamples::CountOnly` の `trun` の両方）
 //! - 読み飛ばすトラックの `TrunSamples::CountOnly` の `trun` で、データ末尾が `usize` に収まらないデータ
+//! - 暗号化情報の解決より前にサンプル総数を検査するデータ（`senc` / `saiz` / `saio` を持つデータ）
 //! - 1 回の呼び出しで返すサンプルの総数が `data` のバイト数を超えるデータ
 //!   （サイズ 0 の件数だけの `trun`、複数の `trun` が同じ範囲を指すデータ、複数の `traf` にわたるデータ）
 //!
@@ -3723,7 +3724,7 @@ fn generic_sai_with_non_cenc_aux_info_type_is_ignored() {
     );
 }
 
-// ===== 巨大な sample_count を宣言する入力 =====
+// ===== サンプル総数と暗号化情報の解決順序 =====
 
 /// constant IV のトラックが巨大な `sample_count` を宣言していても、
 /// サンプル数分の暗号化情報を確保せずに InvalidData になること
@@ -3771,8 +3772,11 @@ fn constant_iv_with_huge_sample_count_is_invalid_data() {
     );
 }
 
-/// `saiz` / `saio` が入力サイズに比例しない `sample_count` を宣言した入力を、
-/// per-sample の SAI を確保せずに InvalidData にする上限があること
+/// 巨大な `sample_count` を宣言する `saiz` / `saio` の入力が、
+/// 暗号化情報の解決より前に総数検査で InvalidData になること
+///
+/// この入力は `data` のバイト数より大きなサンプル数を宣言しているため、
+/// SAI の上限を検査する前に、サンプル総数の上限で拒否される。
 #[test]
 fn per_sample_sai_with_huge_sample_count_is_invalid_data() {
     let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
@@ -3821,25 +3825,503 @@ fn per_sample_sai_with_huge_sample_count_is_invalid_data() {
         .expect("init セグメントの処理に失敗した");
     let err = demuxer
         .handle_media_segment(&rewritten)
-        .expect_err("入力サイズに比例しない sample_count を宣言する SAI を解釈してしまった");
-    match err {
-        DemuxError::DecodeError(error) => {
-            assert_eq!(
-                error.kind,
-                ErrorKind::InvalidData,
-                "エラー種別が InvalidData ではない (reason={})",
-                error.reason,
-            );
-            assert!(
-                error
-                    .reason
-                    .contains("sample auxiliary information sample count"),
-                "サンプル数の上限の検査とは別のエラーである (reason={})",
-                error.reason,
-            );
-        }
-        other => panic!("DecodeError を期待したが {other:?} だった"),
-    }
+        .expect_err("入力サイズに比例しない sample_count を宣言する入力を受理してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "暗号化情報の解決より前の総数検査",
+    );
+}
+
+/// `senc` の件数と `traf` の件数が一致しない入力でも、暗号化情報の解決より前に
+/// 総数検査で InvalidData になること
+#[test]
+fn total_sample_count_check_precedes_senc_sample_count_validation() {
+    const SAMPLE_COUNT: u32 = 1_048_576;
+
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry(320, 240),
+        vec![Some(SampleEncryptionInfo {
+            iv: vec![0x11; 16],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        // `senc` は 1 件のまま残し、`trun` だけを 1,048,576 件にする
+        traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(SAMPLE_COUNT);
+    });
+    assert!(
+        rewritten.len() < SAMPLE_COUNT as usize,
+        "入力のバイト数が宣言するサンプル数より小さい"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("senc と traf の件数が一致しない入力を受理してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "senc の件数照合より前の総数検査",
+    );
+}
+
+/// `senc` と `traf` の件数がともに 1,048,576 件でも、入力が短ければ
+/// `senc` をデコードせずに総数検査で InvalidData になること
+#[test]
+fn total_sample_count_check_precedes_senc_decode_with_matching_count() {
+    const SAMPLE_COUNT: u32 = 1_048_576;
+
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry(320, 240),
+        vec![Some(SampleEncryptionInfo {
+            iv: vec![0x11; 16],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        let senc_index = traf_box
+            .unknown_boxes
+            .iter()
+            .position(|unknown_box| unknown_box.box_type.as_bytes() == b"senc")
+            .expect("traf に senc が見つからない");
+        // IV を含まない 16 バイトの `senc` で 1,048,576 件を宣言する。
+        // 実際のトラックは per-sample IV 16 バイトなので、解決すると不足になる
+        traf_box.unknown_boxes[senc_index] = build_count_only_senc_box(SAMPLE_COUNT);
+        traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(SAMPLE_COUNT);
+    });
+    assert!(
+        rewritten.len() < SAMPLE_COUNT as usize,
+        "入力のバイト数が宣言するサンプル数より小さい"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("短い入力で一致する大量の senc サンプルをデコードしてしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "senc のデコードより前の総数検査",
+    );
+}
+
+/// 指定した最小長に達するよう、メディアセグメントの先頭に `free` ボックスを置く
+fn prepend_free_box_to_min_len(segment: &[u8], min_len: usize) -> Vec<u8> {
+    let free_size = min_len
+        .saturating_sub(segment.len())
+        .max(BoxHeader::MIN_SIZE);
+    let free_size_u32 = u32::try_from(free_size).expect("テスト用の free のサイズが u32 に収まる");
+    let mut result = Vec::with_capacity(free_size + segment.len());
+    result.extend_from_slice(&free_size_u32.to_be_bytes());
+    result.extend_from_slice(b"free");
+    result.resize(free_size, 0);
+    result.extend_from_slice(segment);
+    result
+}
+
+/// version 0、flags 0、指定件数の `senc` ボックスを組み立てる
+fn build_count_only_senc_box(sample_count: u32) -> UnknownBox {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&sample_count.to_be_bytes());
+    build_unknown_box(*b"senc", payload)
+}
+
+/// `trun` と `saiz` が 1,048,577 件を宣言し、`data` のバイト数がその件数以上ある場合は、
+/// `senc` なしの SAI 件数上限で InvalidData になること
+#[test]
+fn per_sample_sai_limit_is_checked_when_total_sample_count_within_data_size() {
+    const SAMPLE_COUNT: u32 = 1_048_577;
+
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry(320, 240),
+        vec![Some(SampleEncryptionInfo {
+            iv: vec![0x11; 16],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        // `senc` を削除し、`saiz` / `saio` だけで SAI を指す構成にする
+        traf_box
+            .unknown_boxes
+            .retain(|unknown_box| unknown_box.box_type.as_bytes() != b"senc");
+        traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(SAMPLE_COUNT);
+        let saiz_index = traf_box
+            .unknown_boxes
+            .iter()
+            .position(|unknown_box| unknown_box.box_type.as_bytes() == b"saiz")
+            .expect("traf に saiz が見つからない");
+        let saiz_box = SaizBox {
+            aux_info_type: None,
+            aux_info_type_parameter: 0,
+            default_sample_info_size: 1,
+            sample_count: SAMPLE_COUNT,
+            sample_info_sizes: Vec::new(),
+        };
+        traf_box.unknown_boxes[saiz_index] = unknown_box_from_bytes(
+            saiz_box
+                .encode_to_vec()
+                .expect("saiz のエンコードに失敗した"),
+        );
+    });
+    let padded = prepend_free_box_to_min_len(&rewritten, SAMPLE_COUNT as usize);
+    assert_eq!(
+        padded.len(),
+        SAMPLE_COUNT as usize,
+        "data の長さをサンプル数と等しくする"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&padded)
+        .expect_err("SAI の件数上限を超える入力を解釈してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "sample auxiliary information sample count",
+        "SAI の件数上限",
+    );
+}
+
+/// 総数が入力のバイト数以下なら、`senc` の件数不一致は暗号化情報の解決時に検出されること
+#[test]
+fn senc_sample_count_mismatch_is_invalid_data_when_total_within_data() {
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry(320, 240),
+        vec![Some(SampleEncryptionInfo {
+            iv: vec![0x11; 16],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        // `senc` は 1 件のまま残し、`trun` だけを 2 件にする
+        traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(2);
+    });
+    assert!(
+        rewritten.len() >= 2,
+        "入力のバイト数が 2 件のサンプル数以上ある"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("senc と traf の件数が一致しない入力を受理してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "senc sample count",
+        "総数検査を通った後の senc の件数照合",
+    );
+}
+
+/// 総数が入力のバイト数以下なら、`saiz` の件数不一致は暗号化情報の解決時に検出されること
+#[test]
+fn saiz_sample_count_mismatch_is_invalid_data_when_total_within_data() {
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry(320, 240),
+        vec![Some(SampleEncryptionInfo {
+            iv: vec![0x11; 16],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        // `senc` を削除し、`saiz` は 1 件のまま残して `trun` だけを 2 件にする
+        traf_box
+            .unknown_boxes
+            .retain(|unknown_box| unknown_box.box_type.as_bytes() != b"senc");
+        traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(2);
+    });
+    assert!(
+        rewritten.len() >= 2,
+        "入力のバイト数が 2 件のサンプル数以上ある"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("saiz と traf の件数が一致しない入力を受理してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "saiz sample count",
+        "総数検査を通った後の saiz の件数照合",
+    );
+}
+
+/// constant IV の `senc` が独自の件数上限を超える件数を宣言していても、
+/// 入力が短ければ `SencBox` の上限より先に総数検査で InvalidData になること
+#[test]
+fn total_sample_count_check_precedes_senc_limit_for_constant_iv() {
+    const SAMPLE_COUNT: u32 = 1_048_577;
+
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry_with_tenc(*b"cbc1", 1, 0, Some(vec![0x77; 8])),
+        vec![Some(SampleEncryptionInfo {
+            iv: Vec::new(),
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        let senc_index = traf_box
+            .unknown_boxes
+            .iter()
+            .position(|unknown_box| unknown_box.box_type.as_bytes() == b"senc")
+            .expect("traf に senc が見つからない");
+        // IV を含まない 16 バイトの `senc` で、`SencBox` の独自上限を超える件数を宣言する
+        traf_box.unknown_boxes[senc_index] = build_count_only_senc_box(SAMPLE_COUNT);
+        traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(SAMPLE_COUNT);
+    });
+    assert!(
+        rewritten.len() < SAMPLE_COUNT as usize,
+        "入力のバイト数が宣言するサンプル数より小さい"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("短い入力で大量の constant IV サンプルをデコードしてしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "SencBox の独自上限より前の総数検査",
+    );
+}
+
+/// constant IV の `senc` が独自上限を超える件数を宣言し、入力長がその件数以上ある場合は、
+/// 総数検査を通った後に `SencBox` の独自上限で InvalidData になること
+#[test]
+fn senc_limit_is_checked_when_total_sample_count_within_data_size() {
+    const SAMPLE_COUNT: u32 = 1_048_577;
+
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry_with_tenc(*b"cbc1", 1, 0, Some(vec![0x77; 8])),
+        vec![Some(SampleEncryptionInfo {
+            iv: Vec::new(),
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        let senc_index = traf_box
+            .unknown_boxes
+            .iter()
+            .position(|unknown_box| unknown_box.box_type.as_bytes() == b"senc")
+            .expect("traf に senc が見つからない");
+        traf_box.unknown_boxes[senc_index] = build_count_only_senc_box(SAMPLE_COUNT);
+        traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(SAMPLE_COUNT);
+    });
+    let padded = prepend_free_box_to_min_len(&rewritten, SAMPLE_COUNT as usize);
+    assert_eq!(
+        padded.len(),
+        SAMPLE_COUNT as usize,
+        "data の長さをサンプル数と等しくする"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&padded)
+        .expect_err("SencBox の件数上限を超える constant IV の入力を解釈してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "SencBox sample count exceeds maximum allowed when samples have no auxiliary information",
+        "総数検査を通った後の SencBox の独自上限",
+    );
+}
+
+/// 複数の `trun` の合計が入力のバイト数を超える場合は、`senc` を解決せずに
+/// 総数検査で InvalidData になること
+#[test]
+fn total_sample_count_check_precedes_encryption_for_multiple_truns() {
+    const HUGE_SAMPLE_COUNT: u32 = 1_048_576;
+
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry(320, 240),
+        vec![Some(SampleEncryptionInfo {
+            iv: vec![0x11; 16],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        let base_trun = traf_box.trun_boxes[0].clone();
+        let mut first_trun = base_trun.clone();
+        first_trun.samples = TrunSamples::CountOnly(1);
+        let mut second_trun = base_trun;
+        second_trun.samples = TrunSamples::CountOnly(HUGE_SAMPLE_COUNT);
+        traf_box.trun_boxes = vec![first_trun, second_trun];
+    });
+    assert!(
+        rewritten.len() < (HUGE_SAMPLE_COUNT + 1) as usize,
+        "入力のバイト数が 2 つの trun の合計サンプル数より小さい"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("複数の trun の合計が入力長を超える入力を受理してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "複数の trun の合計に対する暗号化情報解決前の総数検査",
+    );
+}
+
+/// `trun` のサンプル数は小さく `senc` の宣言件数だけが過大な場合は、
+/// 総数検査では拒否せず、`SencBox` の独自上限で InvalidData になること
+#[test]
+fn senc_declared_count_only_excess_is_checked_by_senc_limit() {
+    const SAMPLE_COUNT: u32 = 1_048_577;
+
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry_with_tenc(*b"cbc1", 1, 0, Some(vec![0x77; 8])),
+        vec![Some(SampleEncryptionInfo {
+            iv: Vec::new(),
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        let senc_index = traf_box
+            .unknown_boxes
+            .iter()
+            .position(|unknown_box| unknown_box.box_type.as_bytes() == b"senc")
+            .expect("traf に senc が見つからない");
+        // `trun` は 1 件のまま、`senc` の宣言件数だけを大きくする
+        traf_box.unknown_boxes[senc_index] = build_count_only_senc_box(SAMPLE_COUNT);
+    });
+    assert!(
+        rewritten.len() < SAMPLE_COUNT as usize,
+        "入力のバイト数が senc の宣言件数より小さい"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("trun の件数は小さいが senc の宣言件数が過大な入力を受理してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "SencBox sample count exceeds maximum allowed when samples have no auxiliary information",
+        "trun ではなく senc の宣言件数だけが過大な入力",
+    );
+}
+
+/// 2 つ目の `traf` で累積サンプル数が入力のバイト数を超える場合は、
+/// その `traf` の `senc` を解決せずに総数検査で InvalidData になること
+#[test]
+fn total_sample_count_check_precedes_encryption_for_multiple_trafs() {
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        create_encv_sample_entry(320, 240),
+        vec![Some(SampleEncryptionInfo {
+            iv: vec![0x11; 16],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    // `CountOnly` の件数を変えてもデータの長さは変わらないため、まず 0 件で長さを求める
+    let base_segment = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let base_traf = moof_box.traf_boxes[0].clone();
+        let mut first_traf = base_traf.clone();
+        first_traf.trun_boxes[0].samples = TrunSamples::CountOnly(0);
+        let mut second_traf = base_traf;
+        second_traf.trun_boxes[0].samples = TrunSamples::CountOnly(0);
+        moof_box.traf_boxes = vec![first_traf, second_traf];
+    });
+    let segment_len = base_segment.len();
+    let per_traf_count = u32::try_from(segment_len).expect("テスト用のセグメント長は u32 に収まる");
+
+    // 1 つ目は 1 件、2 つ目は入力長と等しい件数にし、合計が入力長を超えるようにする。
+    // 各 traf 単体では入力長以下なので、累積を検査しない実装では 2 つ目の senc 解決に進む
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let base_traf = moof_box.traf_boxes[0].clone();
+        let mut first_traf = base_traf.clone();
+        first_traf.trun_boxes[0].samples = TrunSamples::CountOnly(1);
+        let mut second_traf = base_traf;
+        second_traf.trun_boxes[0].samples = TrunSamples::CountOnly(per_traf_count);
+        moof_box.traf_boxes = vec![first_traf, second_traf];
+    });
+    assert_eq!(
+        rewritten.len(),
+        segment_len,
+        "CountOnly の件数を変えても入力の長さは変わらない"
+    );
+    assert!(
+        1 + per_traf_count as usize > rewritten.len(),
+        "2 つの traf の合計サンプル数が入力のバイト数を超える"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("複数の traf にわたる累積サンプル数が入力長を超える入力を受理してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "total sample count exceeds data size",
+        "複数の traf にわたる暗号化情報解決前の累積総数検査",
+    );
 }
 
 // ===== 複数の trun と saiz.default_sample_info_size =====

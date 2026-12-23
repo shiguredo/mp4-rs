@@ -412,6 +412,7 @@
   - @voluntas
 - [FIX] `Fmp4SegmentDemuxer` が 1 回の呼び出しで返すサンプルの総数を入力のバイト数以下に制限する
   - 件数だけの `trun` でサイズ 0 のサンプルを宣言した場合や、複数の `trun` が同じ範囲を指す場合に、入力のバイト数に見合わないサンプルを展開していた
+  - 対応トラックの `traf` ごとに、そこまでの累積サンプル数が入力のバイト数を超えるかを、暗号化情報を解決する前に判定するようになる
   - 上限を超える場合は `ErrorKind::InvalidData` の `DemuxError::DecodeError` を返し、内部状態を変更しない
   - @voluntas
 - [FIX] `DecoderSpecificInfo::decode` で、入力が宣言されたペイロードの終端に達しない場合に `ErrorKind::InsufficientBuffer` を返すようにする

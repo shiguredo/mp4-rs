@@ -46,6 +46,8 @@ jobs:
         working-directory: fuzz
       - run: cargo build --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz
       - run: cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz
+      # dump_wasm はワークスペースのテストから除外しているため個別に実行する
+      - run: cargo test -p dump_wasm
       - run: cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz -- -D warnings
       - if: runner.os != 'Windows'
         run: cargo clippy --all-targets -- -D warnings

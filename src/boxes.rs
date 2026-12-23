@@ -11,7 +11,7 @@ pub use crate::boxes_cenc::{
 pub use crate::boxes_fmp4::{
     MfhdBox, MfraBox, MfroBox, MoofBox, PrftBox, SidxBox, SidxReference, SsixBox, SsixRange,
     SsixSubsegment, StypBox, TfdtBox, TfhdBox, TfraBox, TfraEntry, TrafBox, TrunBox, TrunSample,
-    TrunSamples,
+    TrunSampleColumns, TrunSamples,
 };
 pub use crate::boxes_moov_tree::{
     Co64Box, CslgBox, CttsBox, CttsEntry, DinfBox, DrefBox, EdtsBox, ElstBox, ElstEntry, EsdsBox,

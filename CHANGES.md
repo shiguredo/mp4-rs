@@ -104,14 +104,18 @@
   - `TrackMetadata` に `edit_list` を追加する
   - 構造体リテラルで `TrackMetadata` を構築している箇所は `..Default::default()` の追加が必要になる
   - @voluntas
-- [CHANGE] `TrunBox::samples` の型を `Vec<TrunSample>` から `TrunSamples` に変更する
+- [CHANGE] `TrunBox::samples` の型を `Vec<TrunSample>` から `TrunSamples` に変更し、`TrunSamples::PerSample` のペイロードを公開型 `TrunSampleColumns` に変更する
   - decode は、`tr_flags` にサンプルごとのフィールド（`duration` / `size` / `flags` / `composition_time_offset`）のフラグが 1 つも立っていない `trun` と、`sample_count` が 0 の `trun` を、`TrunSamples::CountOnly` でサンプル数だけを保持して返す
   - これまでは、16 バイトの `trun` を decode するだけで、全フィールドが `None` の `TrunSample` を最大 16,777,216 個確保していた
-  - サンプルごとの値を持つ `trun` は、`TrunSamples::PerSample` でこれまでの `Vec<TrunSample>` と同じ内容を保持する
-  - 構造体リテラルで `samples: vec![...]` を渡している箇所は `samples: TrunSamples::PerSample(vec![...])` への変更が必要になる
-  - 全フィールドが `None` の配列（空の配列を含む）は、encode すると同じ件数の `TrunSamples::CountOnly` と同じバイト列になる。decode した結果と `==` などで比べる箇所では、`TrunSamples::CountOnly` に置き換える必要がある
+  - サンプルごとの値を持つ `trun` は `TrunSamples::PerSample` で保持し、ペイロードの `TrunSampleColumns` が存在するフィールドの列だけを保持する。全行の `TrunSample` を一時的に作らず、行にないフィールドのための領域を確保しない
+  - 構造体リテラルで `samples: vec![...]` や `samples: TrunSamples::PerSample(vec![...])` を渡している箇所は、`samples: TrunSamples::try_from_rows(vec![...])?` など、`Result` を扱う形への変更が必要になる。`try_from_rows` は空の列挙と全行の全フィールドが `None` の列挙を `TrunSamples::CountOnly` に正規化する
+  - `TrunSamples::PerSample` から行を取得する箇所は、`TrunSamples::PerSample(columns)` の `columns.iter()` で `TrunSample` の値を 1 行ずつ取得する。件数は `columns.len()` で取得する。行のスライス参照はできない
+  - 行を書き換える箇所は、`columns.iter()` で値を集めて変更し、`TrunSamples::try_from_rows` で再構築する
+  - 行間で per-sample フィールドの `Option` 有無が一致しない入力は、encode 時ではなく `TrunSamples::try_from_rows` の構築時に `ErrorKind::InvalidInput` を返す。エラー理由には最初の不一致位置とフィールド名が含まれる
+  - 件数が `u32::MAX` を超える入力は、encode 時ではなく `TrunSamples::try_from_rows` の構築時に `ErrorKind::InvalidData` を返す
+  - decode は、サンプル行の列を確保する前に残りのペイロードに収まることを確認し、残りのペイロードに収まらない場合、要素数と要素幅から計算した容量を表現できない場合、列の領域を確保できない場合も `ErrorKind::InvalidData` を返す
   - decode した `trun.samples` を読む箇所は、`TrunSamples::CountOnly` と `TrunSamples::PerSample` の両方を扱う必要がある。`TrunSamples::CountOnly` の各サンプルの尺・サイズ・フラグは `tfhd`、次いで `trex` の既定値を使い、先頭サンプルのフラグは `first_sample_flags` があればそれを使う
-  - サンプルごとのフィールドがない `trun` で受け付けるサンプル数の上限（16,777,216）は変えない
+  - サンプルごとのフィールドがない `trun` で受け付けるサンプル数の上限（16,777,216）は変えない。この上限は `TrunSamples::CountOnly` になる形式だけに適用し、encode は上限を検査しない
   - `Fmp4SegmentMuxer` の出力と、`Fmp4SegmentDemuxer` / `Fmp4FileDemuxer` が返すサンプルは変わらない
   - @voluntas
 - [CHANGE] `BoxSize::with_payload_size` の戻り値を `Result<BoxSize>` に変更し、`BoxHeader::encode` / `UnknownBox::encode` で正しく符号化できないサイズを拒否する

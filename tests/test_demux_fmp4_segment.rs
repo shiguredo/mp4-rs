@@ -64,8 +64,8 @@ use shiguredo_mp4::{
     boxes::{
         AudioSampleEntryFields, Avc1Box, AvccBox, Brand, EncaBox, EncvBox, FrmaBox, FtypBox,
         MoofBox, MoovBox, PsshBox, SaioBox, SaizBox, SampleEncryptionInfo, SampleEntry, SchiBox,
-        SchmBox, SidxBox, SinfBox, StypBox, Subsample, TencBox, TrunBox, TrunSamples, UnknownBox,
-        VisualSampleEntryFields,
+        SchmBox, SidxBox, SinfBox, StypBox, Subsample, TencBox, TrunBox, TrunSample, TrunSamples,
+        UnknownBox, VisualSampleEntryFields,
     },
     demux::{DemuxError, Fmp4SegmentDemuxer},
     mux::{CmafTrackFileBrand, Fmp4SegmentMuxer, Sample, SegmentMuxerOptions},
@@ -327,11 +327,11 @@ fn rewrite_media_segment_moof_with_raw_trun_first_sample_flags(
         trun_box.first_sample_flags.is_none(),
         "書き換える trun には first_sample_flags がない"
     );
-    let TrunSamples::PerSample(samples) = &trun_box.samples else {
+    let TrunSamples::PerSample(columns) = &trun_box.samples else {
         panic!("書き換える trun はサンプルごとの値を持つ");
     };
     assert!(
-        samples.iter().all(|sample| sample.flags.is_some()),
+        columns.iter().all(|sample| sample.flags.is_some()),
         "書き換える trun の全サンプルに flags がある"
     );
     assert!(
@@ -487,17 +487,22 @@ fn split_trun_into_two_trafs_without_second_tfdt(moof_box: &mut MoofBox, first_t
         "muxer 出力の trun が 1 つでない"
     );
     let mut second_traf_box = first_traf_box.clone();
-    let (first_sample_size, second_samples) = match &mut first_traf_box.trun_boxes[0].samples {
-        TrunSamples::PerSample(samples) => {
-            assert_eq!(samples.len(), 2, "2 サンプルの trun を期待した");
-            let first_sample_size = samples[0]
-                .size
-                .expect("muxer は trun にサンプルサイズを書く");
-            (first_sample_size, samples.split_off(1))
-        }
-        TrunSamples::CountOnly(_) => panic!("muxer は trun にサンプルごとの値を書く"),
-    };
-    second_traf_box.trun_boxes[0].samples = TrunSamples::PerSample(second_samples);
+    let (first_sample_size, first_samples, second_samples) =
+        match &first_traf_box.trun_boxes[0].samples {
+            TrunSamples::PerSample(columns) => {
+                assert_eq!(columns.len(), 2, "2 サンプルの trun を期待した");
+                let mut rows = columns.iter();
+                let first = rows.next().expect("1 サンプル目の行がある");
+                let second = rows.next().expect("2 サンプル目の行がある");
+                let first_sample_size = first.size.expect("muxer は trun にサンプルサイズを書く");
+                (first_sample_size, vec![first], vec![second])
+            }
+            TrunSamples::CountOnly(_) => panic!("muxer は trun にサンプルごとの値を書く"),
+        };
+    first_traf_box.trun_boxes[0].samples =
+        TrunSamples::try_from_rows(first_samples).expect("1 行のサンプル行は構築できる");
+    second_traf_box.trun_boxes[0].samples =
+        TrunSamples::try_from_rows(second_samples).expect("1 行のサンプル行は構築できる");
     let first_data_offset = first_traf_box.trun_boxes[0]
         .data_offset
         .expect("muxer は trun に data_offset を書く");
@@ -1195,12 +1200,15 @@ fn build_skipped_track_segment(
             let mut trun_box = base_trun_box.clone();
             trun_box.samples = match skipped_run {
                 SkippedRun::OneRowWithoutSize => {
-                    let TrunSamples::PerSample(samples) = &base_trun_box.samples else {
+                    let TrunSamples::PerSample(columns) = &base_trun_box.samples else {
                         panic!("muxer は trun にサンプルごとの値を書く");
                     };
-                    let mut sample = samples[0].clone();
+                    let mut sample = columns
+                        .iter()
+                        .next()
+                        .expect("muxer は trun にサンプル行を書く");
                     sample.size = None;
-                    TrunSamples::PerSample(vec![sample])
+                    TrunSamples::try_from_rows(vec![sample]).expect("1 行のサンプル行は構築できる")
                 }
                 SkippedRun::CountOnly(sample_count) => TrunSamples::CountOnly(sample_count),
             };
@@ -4369,7 +4377,7 @@ enum SaioOffsetMode {
 fn trun_sample_count(trun_box: &TrunBox) -> usize {
     match &trun_box.samples {
         TrunSamples::CountOnly(sample_count) => *sample_count as usize,
-        TrunSamples::PerSample(samples) => samples.len(),
+        TrunSamples::PerSample(columns) => columns.len(),
     }
 }
 
@@ -4446,13 +4454,14 @@ fn rewrite_sai_layout(
             "テストは分割前の trun が 1 個であることを前提にする"
         );
         let trun_box = traf_box.trun_boxes[0].clone();
-        let TrunSamples::PerSample(rows) = &trun_box.samples else {
+        let TrunSamples::PerSample(columns) = &trun_box.samples else {
             panic!("テストはサンプル行を持つ trun を前提にする");
         };
         let mut split_trun_boxes = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
+        for (index, row) in columns.iter().enumerate() {
             let mut split_trun_box = trun_box.clone();
-            split_trun_box.samples = TrunSamples::PerSample(vec![row.clone()]);
+            split_trun_box.samples =
+                TrunSamples::try_from_rows(vec![row]).expect("1 行のサンプル行は構築できる");
             split_trun_box.data_offset = if index == 0 {
                 trun_box.data_offset
             } else {
@@ -5017,10 +5026,12 @@ fn styp_is_unchanged_when_media_segment_decoding_fails() {
     let (_, invalid_segment) = build_init_and_media_segments();
     let invalid_segment = rewrite_media_segment_moof(&invalid_segment, |moof_box| {
         let trun_box = &mut moof_box.traf_boxes[0].trun_boxes[0];
-        let TrunSamples::PerSample(samples) = &mut trun_box.samples else {
+        let TrunSamples::PerSample(columns) = &trun_box.samples else {
             panic!("muxer の trun はサンプル行を持つ");
         };
-        samples[0].size = Some(1_000_000);
+        let mut rows: Vec<TrunSample> = columns.iter().collect();
+        rows[0].size = Some(1_000_000);
+        trun_box.samples = TrunSamples::try_from_rows(rows).expect("サンプル行は構築できる");
     });
     let mut data = rejected_styp
         .encode_to_vec()
@@ -5342,10 +5353,8 @@ fn empty_traf_with_tfdt_sets_following_decode_time() {
             "1 トラックのメディアセグメントを期待した"
         );
         let traf_box = &mut moof_box.traf_boxes[0];
-        let TrunSamples::PerSample(samples) = &mut traf_box.trun_boxes[0].samples else {
-            panic!("muxer は trun にサンプルごとの値を書く");
-        };
-        samples.clear();
+        // サンプルの無い traf にするため、0 件の件数だけの形式にする
+        traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(0);
         traf_box
             .tfdt_box
             .as_mut()

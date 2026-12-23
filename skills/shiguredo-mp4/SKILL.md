@@ -410,7 +410,8 @@ let mfra = muxer.mfra_bytes()?;
 | `TfhdBox` | トラックフラグメントヘッダー。`FLAG_BASE_DATA_OFFSET_PRESENT` 等のフラグ定数あり。`default_base_is_moof` / `base_data_offset` / `default_sample_*` フィールド |
 | `TfdtBox` | フラグメントデコード時間 (`base_media_decode_time`) |
 | `TrunBox` | トラックフラグメントラン (`data_offset: Option<i32>` + `first_sample_flags: Option<SampleFlags>` + `samples: TrunSamples`) |
-| `TrunSamples` | `CountOnly(u32)` (サンプルごとのフィールドがない run の件数だけ) / `PerSample(Vec<TrunSample>)` |
+| `TrunSamples` | `CountOnly(u32)` (サンプルごとのフィールドがない run の件数だけ) / `PerSample(TrunSampleColumns)` (サンプル行の列) |
+| `TrunSampleColumns` | `TrunSamples::PerSample` のサンプル行を、存在するフィールドの列だけ保持する。`len()` / `iter()` で件数と各行の `TrunSample` を取得する |
 | `TrunSample` | `duration` / `size` / `flags` / `composition_time_offset` (すべて `Option`) |
 | `StypBox` | セグメント種別 (`major_brand` / `minor_version` / `compatible_brands`)。`ftyp` と同じ構造で、`SegmentMuxerOptions::styp` からメディアセグメント先頭に書き出せる |
 | `SidxBox` / `SidxReference` | セグメントインデックス (DASH 用) |
@@ -419,8 +420,11 @@ let mfra = muxer.mfra_bytes()?;
 | `MfraBox` / `TfraBox` / `TfraEntry` / `MfroBox` | ムービーフラグメントランダムアクセス |
 
 `TrunBox` のフィールドに `Option` を渡すと、対応するフラグが立っていない場合はフィールドが省略される。
+サンプル行は `TrunSamples::try_from_rows` で `TrunSample` の列挙から構築する。`try_from_rows` は `Result<TrunSamples>` を返すため、呼び出し側で `?` や `expect` などにより `Result` を扱う。空の列挙と、全行の全フィールドが `None` の行の列挙は `TrunSamples::CountOnly` に正規化する。行間で per-sample フィールドの `Option` 有無が一致しない入力は構築時に `ErrorKind::InvalidInput` を返し、エラー理由に最初の不一致位置とフィールド名を含む。件数が `u32::MAX` を超える入力は構築時に `ErrorKind::InvalidData` を返す。
 サンプルごとのフィールドが 1 つもない `trun` と `sample_count` が 0 の `trun` は、decode すると `TrunSamples::CountOnly` で件数だけを持つ。各サンプルの尺・サイズ・フラグは `tfhd`、次いで `trex` の既定値を使い、先頭サンプルのフラグは `first_sample_flags` があればそれを使う。
-`first_sample_flags` とサンプルごとの `flags` は同時に指定できず、encode は `ErrorKind::InvalidInput` を返す。
+decode は残りのペイロードに収まることを確認してから、存在する列だけ行数分の領域を確保する。残りのペイロードに収まらない場合、要素数と要素幅から計算した容量を表現できない場合、列の領域を確保できない場合は `ErrorKind::InvalidData` を返す。サンプルごとのフィールドのフラグがない `trun` の `sample_count` は 16,777,216 件までで、超える場合は `ErrorKind::InvalidData` を返す。encode はこの上限を検査しない。
+`first_sample_flags` とサンプルごとの `flags` の列は同時に指定できず、encode は `ErrorKind::InvalidInput` を返す。decode は両方のフラグを持つ `trun` を受理し、サンプルごとの `flags` を保持する。
+旧 `samples: vec![...]` や `TrunSamples::PerSample(Vec<TrunSample>)` を直接構築・スライス参照・行の直接変更していたコードは、`TrunSamples::try_from_rows` で構築し、`TrunSamples::PerSample(columns)` の `columns.iter()` で行の値を取得し、変更後は再構築する。
 
 ### CENC / DRM ボックス (`boxes_cenc`)
 

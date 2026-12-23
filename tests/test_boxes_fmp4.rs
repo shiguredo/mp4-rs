@@ -837,19 +837,19 @@ mod tfdt_tfra_unsupported_version {
     }
 }
 
-/// `TrunBox::encode` がサンプル間の per-sample `Option` 不整合を拒否することの回帰テスト
+/// `TrunSamples::try_from_rows` がサンプル間の per-sample `Option` 不整合を構築時に拒否することの回帰テスト
 ///
 /// ISO/IEC 14496-12 8.8.8 の trun では duration / size / flags / composition_time_offset の
 /// 有無フラグ (`tr_flags`) が run 全体共通のため、サンプルごとに `Some` / `None` が混在する
-/// 入力は表現できない。以前は先頭サンプルだけでフラグを決め、後続の値を黙って落としていた
-/// （先頭 `Some`・後続 `None` の逆方向は `unwrap_or(0)` で 0 を書き込んでいた）。
+/// 入力は表現できない。`TrunSamples::PerSample` が列で保持するようになったため、
+/// 以前の encode 時点の検査ではなく構築時に拒否する。
 ///
-/// PBT (`pbt/tests/prop_fmp4_boxes.rs::arb_trun_box`) は一貫性のあるサンプルだけを生成する
-/// ため、このエラーパスは本ファイルで固定する。
+/// PBT (`pbt/tests/prop_fmp4_boxes.rs`) は一貫性のあるサンプルと不整合なサンプルの両方を生成し、
+/// 不整合経路も検証する。このファイルでは各フィールド、最初の不一致位置、フィールド名を固定する。
 mod trun_sample_option_consistency {
     use shiguredo_mp4::{
-        Encode, ErrorKind, SampleFlags,
-        boxes::{TrunBox, TrunSample, TrunSamples},
+        ErrorKind, SampleFlags,
+        boxes::{TrunSample, TrunSamples},
     };
 
     /// 全フィールド `None` のベースサンプル
@@ -862,32 +862,31 @@ mod trun_sample_option_consistency {
         }
     }
 
-    /// 先頭と 2 番目で指定フィールドの `Option` 有無だけを食い違わせた `TrunBox` を作る
-    fn trun_with_inconsistent_field(
+    /// 先頭と 2 番目で指定フィールドの `Option` 有無だけを食い違わせたサンプル行を作る
+    fn rows_with_inconsistent_field(
         set_first: impl FnOnce(&mut TrunSample),
         set_second: impl FnOnce(&mut TrunSample),
-    ) -> TrunBox {
+    ) -> Vec<TrunSample> {
         let mut first = empty_sample();
         let mut second = empty_sample();
         set_first(&mut first);
         set_second(&mut second);
-        TrunBox {
-            data_offset: None,
-            first_sample_flags: None,
-            samples: TrunSamples::PerSample(vec![first, second]),
-        }
+        vec![first, second]
     }
 
-    /// encode が per-sample Option 整合性チェックの経路で `ErrorKind::InvalidInput` を返すことを確認する
+    /// 構築が per-sample Option 整合性チェックの経路で `ErrorKind::InvalidInput` を返すことを確認する
     ///
-    /// `TrunBox::encode` には他の `InvalidInput` 経路（cto の version 0 / 1 範囲外など）もあるので、
-    /// `err.kind` の一致だけでは狙った validate 経路を確実には特定できない。
-    /// `validate_sample_option_consistency` が返す文言に含まれる特徴的な句 `"inconsistent Option presence"` を
-    /// 併せて確認し、別経路の `InvalidInput` を「合格」と誤認するリスクを消す。
+    /// エラー理由には、最初に不整合が見つかったサンプル index とフィールド名が含まれる。
+    /// 特徴的な句 `"inconsistent Option presence"` も併せて確認し、別経路の `InvalidInput` を
+    /// 「合格」と誤認するリスクを消す。
     #[track_caller]
-    fn assert_invalid_input_on_encode(trun: &TrunBox, ctx: &str) {
-        let err = trun
-            .encode_to_vec()
+    fn assert_invalid_input_on_construction(
+        rows: Vec<TrunSample>,
+        expected_index: usize,
+        expected_field: &str,
+        ctx: &str,
+    ) {
+        let err = TrunSamples::try_from_rows(rows)
             .expect_err(&format!("不整合入力なのに Ok が返った: {ctx}"));
         assert_eq!(
             err.kind,
@@ -901,25 +900,41 @@ mod trun_sample_option_consistency {
             "エラーが per-sample Option 整合性チェックの経路から出ていない: {ctx} (reason={})",
             err.reason,
         );
+        let location = format!(
+            "sample {expected_index} has inconsistent Option presence for {expected_field}"
+        );
+        assert!(
+            err.reason.contains(&location),
+            "エラー理由に最初の不一致位置とフィールド名が含まれない: {ctx} (reason={})",
+            err.reason,
+        );
     }
 
     /// 先頭 `None`・後続 `Some` の不整合で各フィールドが `InvalidInput` になること
     #[test]
     fn none_then_some_is_invalid_input() {
-        assert_invalid_input_on_encode(
-            &trun_with_inconsistent_field(|_| {}, |s| s.duration = Some(100)),
+        assert_invalid_input_on_construction(
+            rows_with_inconsistent_field(|_| {}, |s| s.duration = Some(100)),
+            1,
+            "duration",
             "duration: None → Some",
         );
-        assert_invalid_input_on_encode(
-            &trun_with_inconsistent_field(|_| {}, |s| s.size = Some(200)),
+        assert_invalid_input_on_construction(
+            rows_with_inconsistent_field(|_| {}, |s| s.size = Some(200)),
+            1,
+            "size",
             "size: None → Some",
         );
-        assert_invalid_input_on_encode(
-            &trun_with_inconsistent_field(|_| {}, |s| s.flags = Some(SampleFlags::empty())),
+        assert_invalid_input_on_construction(
+            rows_with_inconsistent_field(|_| {}, |s| s.flags = Some(SampleFlags::empty())),
+            1,
+            "flags",
             "flags: None → Some",
         );
-        assert_invalid_input_on_encode(
-            &trun_with_inconsistent_field(|_| {}, |s| s.composition_time_offset = Some(10)),
+        assert_invalid_input_on_construction(
+            rows_with_inconsistent_field(|_| {}, |s| s.composition_time_offset = Some(10)),
+            1,
+            "composition_time_offset",
             "composition_time_offset: None → Some",
         );
     }
@@ -927,36 +942,66 @@ mod trun_sample_option_consistency {
     /// 先頭 `Some`・後続 `None` の不整合で各フィールドが `InvalidInput` になること
     #[test]
     fn some_then_none_is_invalid_input() {
-        assert_invalid_input_on_encode(
-            &trun_with_inconsistent_field(|s| s.duration = Some(100), |_| {}),
+        assert_invalid_input_on_construction(
+            rows_with_inconsistent_field(|s| s.duration = Some(100), |_| {}),
+            1,
+            "duration",
             "duration: Some → None",
         );
-        assert_invalid_input_on_encode(
-            &trun_with_inconsistent_field(|s| s.size = Some(200), |_| {}),
+        assert_invalid_input_on_construction(
+            rows_with_inconsistent_field(|s| s.size = Some(200), |_| {}),
+            1,
+            "size",
             "size: Some → None",
         );
-        assert_invalid_input_on_encode(
-            &trun_with_inconsistent_field(|s| s.flags = Some(SampleFlags::empty()), |_| {}),
+        assert_invalid_input_on_construction(
+            rows_with_inconsistent_field(|s| s.flags = Some(SampleFlags::empty()), |_| {}),
+            1,
+            "flags",
             "flags: Some → None",
         );
-        assert_invalid_input_on_encode(
-            &trun_with_inconsistent_field(|s| s.composition_time_offset = Some(10), |_| {}),
+        assert_invalid_input_on_construction(
+            rows_with_inconsistent_field(|s| s.composition_time_offset = Some(10), |_| {}),
+            1,
+            "composition_time_offset",
             "composition_time_offset: Some → None",
         );
     }
 
-    /// `first_sample_flags` が `Some` でも、先に per-sample Option の不整合が報告されること
+    /// 最初に不整合が見つかったサンプル index とフィールド名が報告されること
+    ///
+    /// 2 番目のサンプルで `size`、3 番目のサンプルで `duration` が食い違う入力でも、
+    /// 先に検出される 2 番目のサンプルの `size` を報告する
     #[test]
-    fn first_sample_flags_with_mixed_flags_reports_consistency_error() {
+    fn first_mismatch_reports_first_index_and_field() {
         let mut first = empty_sample();
-        first.flags = Some(SampleFlags::empty());
+        first.duration = Some(100);
+        first.size = Some(200);
+        let mut second = empty_sample();
+        second.duration = Some(100);
+        let mut third = empty_sample();
+        third.size = Some(200);
+        assert_invalid_input_on_construction(
+            vec![first, second, third],
+            1,
+            "size",
+            "3 行中 2 行目で最初に size が食い違う",
+        );
+    }
+
+    /// 先頭行が全フィールド `None` で、後方の行に最初の不整合がある場合も正しい位置を報告すること
+    #[test]
+    fn leading_none_rows_report_later_mismatch_index() {
+        let first = empty_sample();
         let second = empty_sample();
-        let trun = TrunBox {
-            data_offset: None,
-            first_sample_flags: Some(SampleFlags::new(0x02000000)),
-            samples: TrunSamples::PerSample(vec![first, second]),
-        };
-        assert_invalid_input_on_encode(&trun, "first_sample_flags とサンプル間で混在する flags");
+        let mut third = empty_sample();
+        third.size = Some(200);
+        assert_invalid_input_on_construction(
+            vec![first, second, third],
+            2,
+            "size",
+            "3 行中 3 行目で最初に size が食い違う",
+        );
     }
 }
 
@@ -1087,30 +1132,41 @@ mod fmp4_boxes_boundary_tests {
 
     /// デコードした TrunBox のサンプル行を返す（サンプルごとの値を持つ形式であることを前提にする）
     #[track_caller]
-    fn per_sample_rows(trun: &TrunBox) -> &[TrunSample] {
+    fn per_sample_rows(trun: &TrunBox) -> Vec<TrunSample> {
         match &trun.samples {
-            TrunSamples::PerSample(samples) => samples,
+            TrunSamples::PerSample(columns) => columns.iter().collect(),
             TrunSamples::CountOnly(count) => {
                 panic!("サンプルごとの値を持つ形式を期待したが、件数だけの形式 ({count} 件) だった")
             }
         }
     }
 
-    /// version 0 の `trun` のバイト列を組み立てる
+    /// 指定した version の `trun` のバイト列を組み立てる
     ///
     /// `fields` には `sample_count` より後ろのフィールド（`data_offset`、`first_sample_flags`、サンプル行）を
     /// 並べたバイト列を渡す
-    fn trun_bytes(tr_flags: u32, sample_count: u32, fields: &[u8]) -> Vec<u8> {
+    fn trun_bytes_with_version(
+        version: u8,
+        tr_flags: u32,
+        sample_count: u32,
+        fields: &[u8],
+    ) -> Vec<u8> {
         // 通常ヘッダー 8 バイト、FullBox ヘッダー 4 バイト、sample_count 4 バイト
         let size = u32::try_from(16 + fields.len()).expect("trun のサイズは u32 に収まる");
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&size.to_be_bytes());
         bytes.extend_from_slice(b"trun");
-        // version 0 なので、FullBox ヘッダーの 4 バイトは tr_flags の値そのものになる
-        bytes.extend_from_slice(&tr_flags.to_be_bytes());
+        // FullBox ヘッダーは version 1 バイトと flags 3 バイト
+        bytes.push(version);
+        bytes.extend_from_slice(&tr_flags.to_be_bytes()[1..]);
         bytes.extend_from_slice(&sample_count.to_be_bytes());
         bytes.extend_from_slice(fields);
         bytes
+    }
+
+    /// version 0 の `trun` のバイト列を組み立てる
+    fn trun_bytes(tr_flags: u32, sample_count: u32, fields: &[u8]) -> Vec<u8> {
+        trun_bytes_with_version(0, tr_flags, sample_count, fields)
     }
 
     /// TrunBox: サンプルごとのフィールドのフラグが立っていても、`sample_count` が 0 なら件数だけの形式になる
@@ -1160,12 +1216,13 @@ mod fmp4_boxes_boundary_tests {
         assert_eq!(decoded.data_offset, Some(8));
         assert_eq!(
             decoded.samples,
-            TrunSamples::PerSample(vec![TrunSample {
+            TrunSamples::try_from_rows(vec![TrunSample {
                 duration: Some(1024),
                 size: None,
                 flags: None,
                 composition_time_offset: None,
             }])
+            .expect("1 行のサンプル行は構築できる")
         );
 
         let bytes = trun_bytes(flags, 2, &fields);
@@ -1198,37 +1255,164 @@ mod fmp4_boxes_boundary_tests {
             err.reason,
             "TrunBox sample_count exceeds maximum allowed when no per-sample data is present"
         );
-    }
 
-    /// TrunBox: 複数のサンプル
-    #[test]
-    fn trun_box_multiple_samples() {
+        // encode は CountOnly の件数上限を検査せず、その出力を decode すると拒否される
         let trun = TrunBox {
             data_offset: None,
             first_sample_flags: None,
-            samples: TrunSamples::PerSample(vec![
-                TrunSample {
-                    duration: Some(1024),
-                    size: Some(512),
-                    flags: Some(SampleFlags::new(0x01010000)),
-                    composition_time_offset: Some(0),
-                },
-                TrunSample {
-                    duration: Some(1024),
-                    size: Some(256),
-                    flags: Some(SampleFlags::new(0x01010000)),
-                    composition_time_offset: Some(1024),
-                },
-            ]),
+            samples: TrunSamples::CountOnly(MAX_SAMPLES_WITHOUT_DATA + 1),
         };
+        let encoded = trun
+            .encode_to_vec()
+            .expect("CountOnly の encode は件数上限を検査しない");
+        let err =
+            TrunBox::decode(&encoded).expect_err("上限を超える CountOnly の decode は失敗する");
+        assert_eq!(err.kind, ErrorKind::InvalidData);
+    }
 
-        let encoded = trun.encode_to_vec().expect("Vec への書き込みは失敗しない");
-        let (decoded, _) = TrunBox::decode(&encoded)
-            .expect("直前にエンコードした有効な TrunBox は必ずデコードできる");
-        let samples = per_sample_rows(&decoded);
-        assert_eq!(samples.len(), 2);
-        assert_eq!(samples[0].duration, Some(1024));
-        assert_eq!(samples[1].size, Some(256));
+    /// TrunBox: 4 フィールドの有無 16 通りで、正規形の値と再エンコードのバイト列が一致すること
+    ///
+    /// サンプル行を `TrunSamples::try_from_rows` で構築し、値と encode 結果を確認する。
+    /// フィールドが 1 つもない場合は件数だけの形式に正規化され、サンプル行を書かない
+    #[test]
+    fn trun_box_all_field_presence_combinations_roundtrip() {
+        for field_bits in 0..16u32 {
+            let has_duration = field_bits & 1 != 0;
+            let has_size = field_bits & 2 != 0;
+            let has_flags = field_bits & 4 != 0;
+            let has_cto = field_bits & 8 != 0;
+            let rows = vec![
+                TrunSample {
+                    duration: has_duration.then_some(1024),
+                    size: has_size.then_some(512),
+                    flags: has_flags.then_some(SampleFlags::new(0x01010000)),
+                    composition_time_offset: has_cto.then_some(0),
+                },
+                TrunSample {
+                    duration: has_duration.then_some(2048),
+                    size: has_size.then_some(256),
+                    flags: has_flags.then_some(SampleFlags::new(0x02020000)),
+                    composition_time_offset: has_cto.then_some(1024),
+                },
+            ];
+            let trun = TrunBox {
+                data_offset: None,
+                first_sample_flags: None,
+                samples: TrunSamples::try_from_rows(rows.clone())
+                    .expect("全行でフィールドの有無が揃っているので構築できる"),
+            };
+
+            // 正規形: フィールドが 1 つもない場合は件数だけの形式になる
+            if field_bits == 0 {
+                assert_eq!(
+                    trun.samples,
+                    TrunSamples::CountOnly(2),
+                    "全フィールド None の 2 行は件数だけの形式になる"
+                );
+            } else {
+                let TrunSamples::PerSample(columns) = &trun.samples else {
+                    panic!("フィールドを持つ 2 行はサンプル行の列になる");
+                };
+                assert_eq!(columns.len(), 2, "列の行数が一致しない");
+                assert_eq!(
+                    columns.iter().collect::<Vec<_>>(),
+                    rows,
+                    "フィールドの有無 {field_bits:04b} の値が一致しない"
+                );
+            }
+
+            // 期待するバイト列を、encode を通さずにヘッダーとフィールドから直接組み立てる
+            let mut fields = Vec::new();
+            for row in &rows {
+                if let Some(duration) = row.duration {
+                    fields.extend_from_slice(&duration.to_be_bytes());
+                }
+                if let Some(size) = row.size {
+                    fields.extend_from_slice(&size.to_be_bytes());
+                }
+                if let Some(flags) = row.flags {
+                    fields.extend_from_slice(&flags.get().to_be_bytes());
+                }
+                if let Some(cto) = row.composition_time_offset {
+                    let cto = u32::try_from(cto)
+                        .expect("テストの composition_time_offset は u32 に収まる");
+                    fields.extend_from_slice(&cto.to_be_bytes());
+                }
+            }
+            let flags = (if has_duration {
+                TrunBox::FLAG_SAMPLE_DURATION_PRESENT
+            } else {
+                0
+            }) | (if has_size {
+                TrunBox::FLAG_SAMPLE_SIZE_PRESENT
+            } else {
+                0
+            }) | (if has_flags {
+                TrunBox::FLAG_SAMPLE_FLAGS_PRESENT
+            } else {
+                0
+            }) | (if has_cto {
+                TrunBox::FLAG_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT
+            } else {
+                0
+            });
+            let expected = trun_bytes(flags, 2, &fields);
+
+            let encoded = trun.encode_to_vec().expect("Vec への書き込みは失敗しない");
+            assert_eq!(
+                encoded, expected,
+                "フィールドの有無 {field_bits:04b} の再エンコード結果が一致しない"
+            );
+            let (decoded, size) = TrunBox::decode(&encoded)
+                .expect("直前にエンコードした有効な TrunBox は必ずデコードできる");
+            assert_eq!(size, encoded.len(), "消費バイト数が一致しない");
+            assert_eq!(
+                decoded, trun,
+                "フィールドの有無 {field_bits:04b} のデコード結果が一致しない"
+            );
+        }
+    }
+
+    /// TrunBox: 負値のない version 1 の `composition_time_offset` は version 0 で再エンコードされること
+    ///
+    /// decode は version 1 の signed 32-bit を読み、値に負値がなければ version 0 を選ぶ。
+    /// 固定入力から decode し、再エンコードしたバイト列が version 0 になることを確認する
+    #[test]
+    fn trun_box_version1_without_negative_cto_is_reencoded_as_version0() {
+        let flags = TrunBox::FLAG_SAMPLE_DURATION_PRESENT
+            | TrunBox::FLAG_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT;
+        let mut version1_fields = Vec::new();
+        version1_fields.extend_from_slice(&1024u32.to_be_bytes());
+        version1_fields.extend_from_slice(&0i32.to_be_bytes());
+        version1_fields.extend_from_slice(&2048u32.to_be_bytes());
+        version1_fields.extend_from_slice(&1024i32.to_be_bytes());
+        let bytes = trun_bytes_with_version(1, flags, 2, &version1_fields);
+
+        let (decoded, size) =
+            TrunBox::decode(&bytes).expect("負値のない version 1 の trun はデコードできる");
+        assert_eq!(size, bytes.len(), "消費バイト数が一致しない");
+        assert_eq!(
+            decoded.full_box_version(),
+            0,
+            "負値のない composition_time_offset は version 0 で表現できる"
+        );
+        let rows = per_sample_rows(&decoded);
+        assert_eq!(rows[0].composition_time_offset, Some(0));
+        assert_eq!(rows[1].composition_time_offset, Some(1024));
+
+        let mut version0_fields = Vec::new();
+        version0_fields.extend_from_slice(&1024u32.to_be_bytes());
+        version0_fields.extend_from_slice(&0u32.to_be_bytes());
+        version0_fields.extend_from_slice(&2048u32.to_be_bytes());
+        version0_fields.extend_from_slice(&1024u32.to_be_bytes());
+        let expected = trun_bytes(flags, 2, &version0_fields);
+        let reencoded = decoded
+            .encode_to_vec()
+            .expect("デコードした TrunBox は必ずエンコードできる");
+        assert_eq!(
+            reencoded, expected,
+            "負値のない version 1 は version 0 のバイト列に再エンコードされる"
+        );
     }
 
     /// TrunBox: `first_sample_flags` とサンプルごとの `flags` の同時指定は `InvalidInput` になること
@@ -1237,7 +1421,7 @@ mod fmp4_boxes_boundary_tests {
         let trun = TrunBox {
             data_offset: None,
             first_sample_flags: Some(SampleFlags::new(0x02000000)),
-            samples: TrunSamples::PerSample(vec![
+            samples: TrunSamples::try_from_rows(vec![
                 TrunSample {
                     duration: None,
                     size: None,
@@ -1250,7 +1434,8 @@ mod fmp4_boxes_boundary_tests {
                     flags: Some(SampleFlags::new(0x01010000)),
                     composition_time_offset: None,
                 },
-            ]),
+            ])
+            .expect("2 行のサンプル行は構築できる"),
         };
         assert_eq!(
             trun.full_box_flags().get()
@@ -1293,7 +1478,7 @@ mod fmp4_boxes_boundary_tests {
         let trun = TrunBox {
             data_offset: None,
             first_sample_flags: Some(SampleFlags::new(0x02000000)),
-            samples: TrunSamples::PerSample(vec![
+            samples: TrunSamples::try_from_rows(vec![
                 TrunSample {
                     duration: Some(1024),
                     size: Some(512),
@@ -1306,7 +1491,8 @@ mod fmp4_boxes_boundary_tests {
                     flags: None,
                     composition_time_offset: None,
                 },
-            ]),
+            ])
+            .expect("2 行のサンプル行は構築できる"),
         };
         let encoded = trun.encode_to_vec().expect("Vec への書き込みは失敗しない");
         let (decoded, _) = TrunBox::decode(&encoded)
@@ -1316,15 +1502,13 @@ mod fmp4_boxes_boundary_tests {
         assert_eq!(samples.len(), 2);
         assert!(samples.iter().all(|sample| sample.flags.is_none()));
 
-        // CountOnly と空の PerSample はサンプルごとの flags を持たないため成功する
-        for samples in [
-            TrunSamples::PerSample(Vec::new()),
-            TrunSamples::CountOnly(2),
-        ] {
+        // CountOnly はサンプルごとの flags を持たないため成功する。
+        // 0 件の run は空の列挙と同じく CountOnly(0) になる
+        for sample_count in [0u32, 2] {
             let trun = TrunBox {
                 data_offset: None,
                 first_sample_flags: Some(SampleFlags::new(0x02000000)),
-                samples,
+                samples: TrunSamples::CountOnly(sample_count),
             };
             trun.encode_to_vec()
                 .expect("サンプルごとの flags を持たない TrunBox の encode が失敗した");
@@ -1357,6 +1541,17 @@ mod fmp4_boxes_boundary_tests {
                 .iter()
                 .all(|sample| sample.flags == Some(SampleFlags::new(0x00010000)))
         );
+
+        // 読み取った両フラグの状態はそのまま再 encode できない
+        let err = decoded
+            .encode_to_vec()
+            .expect_err("両方のフラグを保持した trun の再 encode は失敗する");
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidInput,
+            "両フラグの再 encode のエラー種別が InvalidInput ではない (reason={})",
+            err.reason
+        );
     }
 
     /// TrunBox: 負の composition_time_offset (version 1)
@@ -1365,12 +1560,13 @@ mod fmp4_boxes_boundary_tests {
         let trun = TrunBox {
             data_offset: None,
             first_sample_flags: None,
-            samples: TrunSamples::PerSample(vec![TrunSample {
+            samples: TrunSamples::try_from_rows(vec![TrunSample {
                 duration: Some(1024),
                 size: Some(512),
                 flags: None,
                 composition_time_offset: Some(-100),
-            }]),
+            }])
+            .expect("1 行のサンプル行は構築できる"),
         };
 
         assert_eq!(trun.full_box_version(), 1);
@@ -1389,12 +1585,13 @@ mod fmp4_boxes_boundary_tests {
         TrunBox {
             data_offset: None,
             first_sample_flags: None,
-            samples: TrunSamples::PerSample(vec![TrunSample {
+            samples: TrunSamples::try_from_rows(vec![TrunSample {
                 duration: Some(1024),
                 size: Some(512),
                 flags: None,
                 composition_time_offset: Some(cto),
-            }]),
+            }])
+            .expect("1 行のサンプル行は構築できる"),
         }
     }
 
@@ -1470,25 +1667,26 @@ mod fmp4_boxes_boundary_tests {
         let trun = TrunBox {
             data_offset: None,
             first_sample_flags: None,
-            samples: TrunSamples::PerSample(vec![
+            samples: TrunSamples::try_from_rows(vec![
                 TrunSample {
                     duration: Some(1024),
                     size: Some(512),
                     flags: None,
-                    composition_time_offset: Some(-1),
+                    composition_time_offset: Some(i32::MIN as i64),
                 },
                 TrunSample {
                     duration: Some(1024),
                     size: Some(512),
                     flags: None,
-                    composition_time_offset: Some(i32::MAX as i64 + 1),
+                    composition_time_offset: Some(u32::MAX as i64),
                 },
-            ]),
+            ])
+            .expect("2 行のサンプル行は構築できる"),
         };
         assert_eq!(trun.full_box_version(), 1);
         assert!(
             trun.encode_to_vec().is_err(),
-            "負値と > i32::MAX の混在は version 1 でも書けないため encode 時にエラーとなる"
+            "i32::MIN と u32::MAX の混在は version 1 でも書けないため encode 時にエラーとなる"
         );
     }
 

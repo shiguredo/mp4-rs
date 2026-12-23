@@ -177,6 +177,7 @@ validate_top_level_boxes(&chunk)?;
 
 取り出せるサンプルが残っている間は `required_input()` が `None` を返すため、`handle_input()` を呼ばずに `next_sample()` でサンプルを取り出す。
 `sample_entry` は同じトラックの直前のサンプルと値を比較し、変わったときだけ付く。
+メディアセグメントから展開したサンプルを保持するキューの領域は、各メディアセグメントの最後の保留サンプルを `next_sample()` で取り出した直後に解放される。
 
 ### `Mp4FileKindDetector` - MP4 / fMP4 の種別判定
 

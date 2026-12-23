@@ -120,7 +120,7 @@ while let Ok(Some(sample)) = demuxer.next_sample() {
 
 `Sample.data_offset` は `handle_media_segment()` に渡したバッファ先頭からの相対位置。
 
-`traf` に `senc` があれば `tenc` の `default_per_sample_iv_size` を使って SAI を復元し、`senc` が無ければ `saiz` / `saio` から復元して `Sample.encryption_info` に設定する。`senc` の version 0 以外と選択的暗号化は非対応でエラーになる。`tenc.default_per_sample_iv_size == 0` の constant IV トラックは、SAI が無ければ `tenc` の既定 KID / constant IV によるサンプル全体暗号化として扱う。
+`traf` に `senc` があれば `tenc` の `default_per_sample_iv_size` を使って SAI を復元し、`senc` が無ければ `saiz` / `saio` から復元して `Sample.encryption_info` に設定する。`senc` の version 0 以外と選択的暗号化は非対応でエラーになる。`senc` が `SencSamples::CountOnly` の場合は件数分の `Vec<SampleEncryptionInfo>` (中間配列) を確保せず、空の IV とサブサンプルを持つ暗号化情報に `seig` の run を適用して実効 KID / constant IV を解決する。`tenc.default_per_sample_iv_size == 0` の constant IV トラックは、SAI が無ければ `tenc` の既定 KID / constant IV によるサンプル全体暗号化として扱う。
 
 鍵ローテーション (`seig` サンプルグループ) にも対応する。`traf` の `sbgp` の `group_description_index` を、track-level (`1..=0x10000`) または fragment-local (`0x10001` 以上) の `sgpd` のエントリーに解決し、サンプルごとの実効 KID と実効 constant IV を `Sample.encryption_info.kid` / `Sample.encryption_info.constant_iv` に設定する。`kid: None` / `constant_iv: None` は `tenc` の既定値を使うことを表し、既定値と同じ実効値は `None` に正規化される。track-level の `sbgp` は対象外でエラーになる。track fragment の `sbgp` は、`sample_count` の合計が `traf` のサンプル数と一致しなければならず、一致しない場合は `InvalidData` になる。
 
@@ -339,7 +339,7 @@ faststart 形式になる (`FinalizedBoxes::is_faststart_enabled()` で判定)�
 - wasm の JSON API でも `psshBoxes` / `styp` / `cmaf` を指定できる。`cmaf` に指定できる値は `"cmfc"` だけで、`styp` と `cmaf` は同時に指定できない
 - npm パッケージでは WebCodecs の `EncodedVideoChunk` / `EncodedAudioChunk` から fMP4 を生成する `WebCodecsFmp4Muxer` を `@shiguredo/mp4/webcodecs` で提供する
 - サンプルエントリーが `Encv` / `Enca` のトラックでは `Sample.encryption_info` の有無と `tenc` の `default_is_protected` を一致させる。`default_is_protected = 1` のトラックでは全サンプルに `Some` が必要で、`iv` の長さは `tenc` の `default_per_sample_iv_size` と一致させる。選択的暗号化 (`default_is_protected = 0` のトラックに `Some`) は拒否する。`kid` / `constant_iv` の切り替えを許可する構成は `Sample` の `encryption_info` の説明を参照
-- 暗号化されたサンプルのある `traf` には `senc` / `saiz` / `saio` を書き出す。`senc` のサブサンプル暗号化フラグは、空でないサブサンプル表を持つサンプルが 1 件でもある場合だけ立て、同じ値を `saiz` の SAI 長の計算に使う。`saio` の offset は `moof` 先頭から `senc` 内の最初の SAI 先頭まで
+- 暗号化されたサンプルのある `traf` には `senc` / `saiz` / `saio` を書き出す。サンプルごとの SAI (IV とサブサンプル) を持たない場合は `senc` を `SencSamples::CountOnly` で書き出し、`saiz` は `default_sample_info_size` 0 のまま各サンプルの長さ 0 を件数分並べる。SAI がある場合は `SencSamples::PerSample` で書き出す。`senc` のサブサンプル暗号化フラグは、空でないサブサンプル表を持つサンプルが 1 件でもある場合だけ立て、同じ値を `saiz` の SAI 長の計算に使う。`saio` の offset は `moof` 先頭から `senc` 内の最初の SAI 先頭まで。サンプルごとの SAI がないため `CountOnly` を書き出す場合に、件数が 1,048,576 件を超える場合は `MuxError::EncodeError` を返す
 - `Sample.data_offset` は「ファイル全体の絶対位置」ではなく「今回のセグメントの `mdat` payload 領域の先頭からの相対位置」
 - 同一セグメント内の同一トラックのサンプルは `data_offset` 昇順で連続配置する必要がある (1 track = 1 traf = 1 trun 前提)
 - `composition_time_offset` は `trun` に書くため `i32::MIN..=i32::MAX` の範囲に限られる。負値と `> i32::MAX` の値の混在はエラー
@@ -436,8 +436,9 @@ decode は残りのペイロードに収まることを確認してから、存�
 | `SchmBox` | 保護スキームの種類とバージョン (`scheme_type` / `scheme_version` / `scheme_uri`) |
 | `SchiBox` | 保護スキーム固有の情報を保持するコンテナ (`tenc` + 未知ボックス) |
 | `TencBox` | トラック暗号化の既定値 (`default_is_protected` / `default_per_sample_iv_size` / `default_kid` / constant IV / パターン暗号化パラメーター) |
-| `SencBox` | サンプルごとの CENC SAI (ISO/IEC 23001-7 7.2.1)。version 0 と flags `0x000002` のみ対応。`subsample_encryption` フィールドでフラグを保持し、IV サイズを `tenc` から受け取る `decode_with_iv_size()` でデコードする |
-| `SencSample` | `senc` の 1 サンプル分の SAI (`iv` / `subsamples`)。`SencBox::samples` の要素型 |
+| `SencBox` | サンプルごとの CENC SAI (ISO/IEC 23001-7 7.2.1)。version 0 と flags `0x000002` のみ対応。`subsample_encryption` フィールドでフラグを保持し、IV サイズを `tenc` から受け取る `decode_with_iv_size()` でデコードする。`samples` は `SencSamples` |
+| `SencSamples` | `SencBox::samples` の形式。`CountOnly(u32)` は IV もサブサンプルも持たないサンプルの件数だけを保持し、`PerSample(Vec<SencSample>)` はサンプルごとの SAI を保持する。`len()` で件数、`is_empty()` で 0 件かどうかを取得する |
+| `SencSample` | `senc` の 1 サンプル分の SAI (`iv` / `subsamples`)。`SencSamples::PerSample` の要素型 |
 | `SaizBox` | SAI のサイズ (ISO/IEC 14496-12 8.7.8)。version 0 固定 |
 | `SaioBox` | SAI の位置 (ISO/IEC 14496-12 8.7.9 / 8.8.14)。version 0 / 1 |
 | `Subsample` | サブサンプル暗号化の 1 範囲 (`bytes_of_clear_data` / `bytes_of_protected_data`) |
@@ -446,7 +447,9 @@ decode は残りのペイロードに収まることを確認してから、存�
 | `SgpdBox` / `SgpdEntry` / `SeigEntry` | サンプルグループのエントリー (ISO/IEC 14496-12 8.9.3)。`seig` グループのエントリーが `SeigEntry` で、KID / constant IV / パターン暗号化パラメーターを持つ。version 0 / 1 |
 
 `PsshBox` は `MoovBox::pssh_boxes` に保持され、`Fmp4SegmentMuxer` の `SegmentMuxerOptions::pssh_boxes` から init segment に書き出せる。
-`SencBox` は IV サイズを持たないため、`Decode` は常に `ErrorKind::Unsupported` を返す。`tenc` の `default_per_sample_iv_size` (0 / 8 / 16) を渡す `SencBox::decode_with_iv_size(&bytes, iv_size)` を使う。`SencBox::samples` の要素型は `SencSample` であり、KID は持たない。
+`SencBox` は IV サイズを持たないため、`Decode` は常に `ErrorKind::Unsupported` を返す。`tenc` の `default_per_sample_iv_size` (0 / 8 / 16) を渡す `SencBox::decode_with_iv_size(&bytes, iv_size)` を使う。`SencBox::samples` の型は `SencSamples` であり、`SencSamples::CountOnly(u32)` (サンプルごとの SAI を持たない場合の件数だけ) と `SencSamples::PerSample(Vec<SencSample>)` (サンプルごとの SAI) の 2 形式を持つ。KID は持たない。
+`decode_with_iv_size()` は IV サイズ 0 かつサブサンプル暗号化フラグが立っていない場合だけ、`sample_count` が 0 の箱も含めて `SencSamples::CountOnly` を返す。IV がある場合とフラグが立つ場合は `SencSamples::PerSample` を返す。`CountOnly` になる形式の `sample_count` が 1,048,576 を超える入力と、末尾に余分なバイトがある入力は `ErrorKind::InvalidData` を返す。この上限は従来の受理範囲を維持し、宣言件数だけが過大な入力を拒否するための実装上の制限であり、仕様から決まる値ではない。
+`SencSamples::CountOnly` のエンコードはサンプル数だけを書き、サンプル数分の走査や確保を行わない。`SencBox::subsample_encryption` が true の場合は書き込み前に `ErrorKind::InvalidInput` を返す。エンコードはこの上限を検査しない。`SencSamples::PerSample` のエンコードは `SencBox::subsample_encryption` に応じて各サンプルの IV とサブサンプル表を書く。
 `SencBox::subsample_encryption` は `senc` の flags `0x000002` を保持する。`decode_with_iv_size()` は flags をそのまま保持し、`sample_count` が 0 の箱でもフラグを保持する。エンコードは `subsample_encryption` が `true` なら各サンプルの IV の後に `subsample_count` (16 ビット) を書き、`subsamples` が空でも 0 を書く。`false` なら `subsample_count` を書かず、空でない `subsamples` を持つサンプルがあると `ErrorKind::InvalidInput` を返す。デコーダーはサブサンプル数 0 を受理し、エンコードでも 0 をそのまま出力する。これは既存の入出力との互換性のための扱いであり、ISO/IEC 23001-7:2023 9.1 が求める正の値ではない。節番号は将来の改訂で変わる可能性がある。
 `SgpdBox` の version 2 と、version 0 で `seig` 以外の `grouping_type` は `ErrorKind::Unsupported` を返す。`seig` 以外のサンプルグループのエントリーは、version 1 の `default_length` / `description_length` で切り出した生バイトとして `SgpdEntry::Unknown` に保持する。
 `SgpdBox` は version 1 かつ `grouping_type` が `seig` 以外の場合、固定長・可変長のどちらでも全エントリーの合計を `SgpdBox::MAX_UNKNOWN_ENTRIES` (65,535 件) までに制限し、上限を超える入力は decode で `ErrorKind::InvalidData`、encode で `ErrorKind::InvalidInput` を返す。`seig` には適用しない。この上限は ISO/IEC 14496-12:2022 8.9.4 のフラグメント利用時の `stbl` 内の同一トラック・同一種別の定義数 (65,536 未満) を目安にした本ライブラリ独自の制限であり、規格がすべての `sgpd` に課す上限ではない。`traf` 内の `sgpd` にも適用する。なお、節番号は将来の改訂で変わる可能性がある。

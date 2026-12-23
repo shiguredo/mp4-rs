@@ -64,8 +64,8 @@ use shiguredo_mp4::{
     boxes::{
         AudioSampleEntryFields, Avc1Box, AvccBox, Brand, EncaBox, EncvBox, FrmaBox, FtypBox,
         MoofBox, MoovBox, PsshBox, SaioBox, SaizBox, SampleEncryptionInfo, SampleEntry, SchiBox,
-        SchmBox, SidxBox, SinfBox, StypBox, Subsample, TencBox, TrunBox, TrunSample, TrunSamples,
-        UnknownBox, VisualSampleEntryFields,
+        SchmBox, SencBox, SencSamples, SidxBox, SinfBox, StypBox, Subsample, TencBox, TrunBox,
+        TrunSample, TrunSamples, UnknownBox, VisualSampleEntryFields,
     },
     demux::{DemuxError, Fmp4SegmentDemuxer},
     mux::{CmafTrackFileBrand, Fmp4SegmentMuxer, Sample, SegmentMuxerOptions},
@@ -3156,8 +3156,9 @@ fn seig_cbcs_short_constant_iv_is_invalid_data() {
 /// 実効 KID と constant IV が設定されること
 ///
 /// mux が `senc` / `saiz` / `saio` と `sgpd` / `sbgp` を書き出したセグメントを
-/// そのまま demux し、`TrafEncryptionInfos::PerSample` の経路で実効値が反映される
-/// ことを確認する。
+/// そのまま demux する。サンプルごとの SAI がないため `senc` は件数だけの形式になり、
+/// `TrafEncryptionInfos::Constant` に `seig` の run を適用して `Runs` を構築する経路で
+/// 実効値が反映されることを確認する。
 #[test]
 fn demuxes_kid_and_constant_iv_from_senc_on_cbcs_constant_iv_track() {
     let default_constant_iv = vec![0x77; 16];
@@ -3187,15 +3188,45 @@ fn demuxes_kid_and_constant_iv_from_senc_on_cbcs_constant_iv_track() {
         ],
     );
     // mux が書き出した `senc` / `saiz` / `saio` をそのまま使う
-    assert!(
-        MoofBox::decode(&media_segment)
-            .expect("mux が書き出した moof のデコードに失敗した")
-            .0
-            .traf_boxes[0]
-            .unknown_boxes
-            .iter()
-            .any(|unknown_box| unknown_box.box_type.as_bytes() == b"senc"),
-        "mux が senc を書き出していない"
+    let (moof_box, _) =
+        MoofBox::decode(&media_segment).expect("mux が書き出した moof のデコードに失敗した");
+    let traf_box = &moof_box.traf_boxes[0];
+    let senc_bytes = traf_box
+        .unknown_boxes
+        .iter()
+        .find(|unknown_box| unknown_box.box_type.as_bytes() == b"senc")
+        .expect("mux が senc を書き出していない")
+        .encode_to_vec()
+        .expect("senc のエンコードに失敗した");
+    let (senc_box, senc_size) =
+        SencBox::decode_with_iv_size(&senc_bytes, 0).expect("senc のデコードに失敗した");
+    assert_eq!(senc_size, senc_bytes.len());
+    assert_eq!(
+        senc_box.samples,
+        SencSamples::CountOnly(2),
+        "サンプルごとの SAI がない senc が件数だけの形式になっていない"
+    );
+    // `saiz` は件数だけの senc でも各サンプルの長さ 0 を件数分並べる
+    let saiz_bytes = traf_box
+        .unknown_boxes
+        .iter()
+        .find(|unknown_box| unknown_box.box_type.as_bytes() == b"saiz")
+        .expect("mux が saiz を書き出していない")
+        .encode_to_vec()
+        .expect("saiz のエンコードに失敗した");
+    let (saiz_box, _) = SaizBox::decode(&saiz_bytes).expect("saiz のデコードに失敗した");
+    assert_eq!(
+        saiz_box.default_sample_info_size, 0,
+        "saiz の default_sample_info_size は使わない"
+    );
+    assert_eq!(
+        saiz_box.sample_count, 2,
+        "saiz の sample_count が senc の件数と一致しない"
+    );
+    assert_eq!(
+        saiz_box.sample_info_sizes,
+        vec![0, 0],
+        "SAI を持たないサンプルの saiz の長さが 0 になっていない"
     );
 
     let mut demuxer = Fmp4SegmentDemuxer::new();
@@ -4070,6 +4101,58 @@ fn senc_sample_count_mismatch_is_invalid_data_when_total_within_data() {
         ErrorKind::InvalidData,
         "senc sample count",
         "総数検査を通った後の senc の件数照合",
+    );
+}
+
+/// `senc` が `SencSamples::CountOnly` の場合も、`traf` のサンプル数と一致しなければ
+/// InvalidData になること
+#[test]
+fn count_only_senc_sample_count_mismatch_is_invalid_data() {
+    let sample_entry = create_encv_sample_entry_with_tenc_and_pattern(
+        *b"cbcs",
+        1,
+        0,
+        Some(vec![0x77; 16]),
+        Some(1),
+        Some(9),
+    );
+    let (init_segment, media_segment) = build_encrypted_init_and_media_segments(
+        sample_entry,
+        vec![Some(SampleEncryptionInfo {
+            iv: Vec::new(),
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        })],
+    );
+    let rewritten = rewrite_media_segment_moof(&media_segment, |moof_box| {
+        let traf_box = &mut moof_box.traf_boxes[0];
+        let senc_index = traf_box
+            .unknown_boxes
+            .iter()
+            .position(|unknown_box| unknown_box.box_type.as_bytes() == b"senc")
+            .expect("traf に senc が見つからない");
+        // `senc` は CountOnly 2 件、`trun` は 3 件にして件数を一致させない
+        traf_box.unknown_boxes[senc_index] = build_count_only_senc_box(2);
+        traf_box.trun_boxes[0].samples = TrunSamples::CountOnly(3);
+    });
+    assert!(
+        rewritten.len() >= 3,
+        "入力のバイト数が 3 件のサンプル数以上ある"
+    );
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .expect("init セグメントの処理に失敗した");
+    let err = demuxer
+        .handle_media_segment(&rewritten)
+        .expect_err("CountOnly の senc と traf の件数が一致しない入力を受理してしまった");
+    assert_demux_decode_error(
+        err,
+        ErrorKind::InvalidData,
+        "senc sample count",
+        "CountOnly の senc の件数照合",
     );
 }
 

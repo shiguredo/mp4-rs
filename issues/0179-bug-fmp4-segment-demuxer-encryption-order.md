@@ -1,7 +1,7 @@
 # `Fmp4SegmentDemuxer` が暗号化情報の解決をサンプル総数検査より先に行う
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/fix-fmp4-segment-demuxer-encryption-order
 - Polished: 2026-12-22
 
@@ -34,3 +34,10 @@ ISO/IEC 14496-12:2022 8.8.6.1、8.8.8.2〜8.8.8.3 では、`traf` は複数の `
 - 複数の `trun` / `traf` の累積、総数の境界、読み飛ばすトラックの除外、エラー時の内部状態、`saiz` / `saio`、`senc`、`seig` と `Fmp4FileDemuxer` の既存テストが成功する。
 - `CHANGES.md` の `## develop` の総数制限に関する `[FIX]` に、暗号化情報の解決より先に総数超過を判定することを記載する。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
+
+## 解決方法
+
+- `src/demux_fmp4_segment.rs` の `handle_media_segment_pending` で、対応トラックの `traf` ごとに `checked_traf_sample_count` の合計と `pending_samples.len()` の累積を `checked_add` し、合計が入力のバイト数を超える場合は `resolve_traf_encryption` を呼ぶ前に `total sample count exceeds data size` の `InvalidData` を返すようにした。読み飛ばすトラックは従来どおり除外し、等号は受理する。
+- 各 `trun` のループ内にあった総数検査を削除し、`traf` 単位に移した。既存の暗号化情報の件数照合と独自上限は維持し、`senc` の件数制約に関するコメントを実際の上限条件に合わせて修正した。
+- `tests/test_demux_fmp4_segment.rs` で、`senc` と `traf` の件数不一致より先に総数超過を返すこと、件数が一致し入力が短い `senc` のデコードより前に拒否すること、constant IV の `SencBox` 独自上限より前に拒否すること、複数の `trun` の合計と複数の `traf` の累積で暗号化情報を解決しないこと、総数内での `senc` / `saiz` の件数照合と独自上限、`senc` の宣言件数だけが過大な場合の扱いを確認するテストを追加・更新した。既存の SAI 上限のテストは総数検査の期待理由に更新し、SAI 上限は `free` を前に置いた別テストで確認した。
+- `CHANGES.md` の `## develop` の総数制限に関する `[FIX]` に、暗号化情報の解決前に累積件数で判定することを追記した。

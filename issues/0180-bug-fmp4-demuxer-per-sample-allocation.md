@@ -4,8 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-fmp4-demuxer-per-sample-allocation
 - Polished: 2026-12-22
-- Deps-Open: 0179
-- Deps-Closed: 0177
+- Deps-Closed: 0177, 0179
 
 ## 目的
 

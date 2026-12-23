@@ -464,7 +464,7 @@ mod box_validation {
     use core::num::NonZeroU32;
 
     use shiguredo_mp4::{
-        BoxSize, Encode, FullBoxFlags, Mp4FileTime,
+        BoxSize, Encode, ErrorKind, FullBoxFlags, Mp4FileTime,
         boxes::{
             Brand, FreeBox, FtypBox, MdatBox, MfhdBox, MoofBox, MoovBox, MvhdBox, PrftBox, SaizBox,
             SidxBox, SidxReference, SsixBox, SsixRange, SsixSubsegment, StypBox, TfhdBox, TrafBox,
@@ -803,5 +803,42 @@ mod box_validation {
             bytes = encode_box(&outer);
         }
         validate_box(&bytes).expect_err("再帰の深さが上限を超える入れ子はエラーになる");
+    }
+
+    /// version 1 の `seig` 以外の `sgpd` が保持するエントリー数が上限を超える場合、
+    /// `validate_box` も InvalidData として検出すること
+    #[test]
+    fn sgpd_unknown_entries_over_limit_is_rejected() {
+        // 上限内の sgpd は validate_box で受理される
+        // version 1、flags 0、grouping_type は 'roll'、default_length 0、
+        // entry_count 1、description_length 0
+        let mut payload = vec![0x01, 0x00, 0x00, 0x00];
+        payload.extend_from_slice(b"roll");
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        let bytes = raw_box(*b"sgpd", &payload);
+        validate_box(&bytes).expect("上限内の sgpd は validate_box で受理されるはず");
+
+        // version 1、flags 0、grouping_type は 'roll'、default_length 0、entry_count 65536。
+        // 件数欄の直後で終わる入力でも、切り詰めより先に件数超過を検出する
+        let mut payload = vec![0x01, 0x00, 0x00, 0x00];
+        payload.extend_from_slice(b"roll");
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&65_536u32.to_be_bytes());
+        let bytes = raw_box(*b"sgpd", &payload);
+        let error =
+            validate_box(&bytes).expect_err("上限を超える sgpd は validate_box で拒否されるはず");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "validate_box の sgpd のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("exceeds limit"),
+            "validate_box の sgpd のエラー理由が件数超過と分かるはず: {}",
+            error.reason
+        );
     }
 }

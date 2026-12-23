@@ -448,6 +448,7 @@ decode は残りのペイロードに収まることを確認してから、存�
 `PsshBox` は `MoovBox::pssh_boxes` に保持され、`Fmp4SegmentMuxer` の `SegmentMuxerOptions::pssh_boxes` から init segment に書き出せる。
 `SencBox` は IV サイズを持たないため、`Decode` は常に `ErrorKind::Unsupported` を返す。`tenc` の `default_per_sample_iv_size` (0 / 8 / 16) を渡す `SencBox::decode_with_iv_size(&bytes, iv_size)` を使う。`SencBox::samples` の要素型は `SencSample` であり、KID は持たない。
 `SgpdBox` の version 2 と、version 0 で `seig` 以外の `grouping_type` は `ErrorKind::Unsupported` を返す。`seig` 以外のサンプルグループのエントリーは、version 1 の `default_length` / `description_length` で切り出した生バイトとして `SgpdEntry::Unknown` に保持する。
+`SgpdBox` は version 1 かつ `grouping_type` が `seig` 以外の場合、固定長・可変長のどちらでも全エントリーの合計を `SgpdBox::MAX_UNKNOWN_ENTRIES` (65,535 件) までに制限し、上限を超える入力は decode で `ErrorKind::InvalidData`、encode で `ErrorKind::InvalidInput` を返す。`seig` には適用しない。この上限は ISO/IEC 14496-12:2022 8.9.4 のフラグメント利用時の `stbl` 内の同一トラック・同一種別の定義数 (65,536 未満) を目安にした本ライブラリ独自の制限であり、規格がすべての `sgpd` に課す上限ではない。`traf` 内の `sgpd` にも適用する。なお、節番号は将来の改訂で変わる可能性がある。
 `TrafBox` は `senc` / `saiz` / `saio` / `sbgp` / `sgpd` の型付きフィールドを持たず、`unknown_boxes` に保持する。`Fmp4SegmentDemuxer` がこれらを解釈して `Sample.encryption_info` に反映する。
 `sinf` / `tenc` は `EncvBox` / `EncaBox` (`SampleEntry::Encv` / `SampleEntry::Enca`) の `sinf_box` から型付きで参照できる。
 `EncvBox` / `EncaBox` のエンコードには `schm` と `schi` 内の `tenc` が必要で、コーデック設定ボックスは `unknown_boxes` に保持される。

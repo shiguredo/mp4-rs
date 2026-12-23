@@ -1,7 +1,7 @@
 # `Mp4FileMuxer` が `moov` の予約領域を初期化と確定時に何度もコピーする
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/fix-mp4-file-muxer-reserved-moov-size
 - Polished: 2026-12-22
 
@@ -32,3 +32,13 @@ open / pending の issue に重複はない。
 - Rust と wasm で、先頭に `moov` を置くと残りが 0、1〜7、8 バイト、十分な余裕がある場合と予約なしを検証する。確定後も初期出力は変わらず、先頭の書き戻しに `free` ペイロードを含めず、初期出力に上書きしたファイルの faststart 判定・ブランド・ボックス位置・サンプルの読み戻しが従来どおりになる。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
 - `wasm/scripts/build-wasm.sh all` と `node --test wasm/tests/wasm_api.test.mjs wasm/tests/wasm_web.test.mjs` が成功する。
+
+## 解決方法
+
+- `src/mux_mp4_file.rs` の `build_initial_boxes` は、ヘッダーを含む初期出力の全長を `checked_add` で検査し、`ftyp`、共有 `free` ボックスのヘッダー、ゼロ埋めした予約ペイロード、`mdat` ヘッダーを一度の `try_reserve_exact` で確保した出力へ直接書き込むようにした。予約領域のペイロード用の一時 `Vec` と `free` ボックス全体のエンコード結果を作らない。長さの計算がオーバーフローする場合や容量確保に失敗した場合は `MuxError::Overflow` を返し、初期出力の内容は確定後も変更しない。
+- 確定時の `build_head_boxes_bytes` は、`ftyp`、先頭に置ける場合の `moov`、残余がある場合の `free` ヘッダーだけを `build_head_writeback_bytes` で組み立てて返す。`free` のペイロードは再生成せず、初期出力の残り領域をそのまま使う。残余が 1〜7 バイトなら従来どおり `moov` を末尾に置く。`free` ヘッダーは全長が 32 ビットに収まるかどうかで 32 / 64 ビットの表現を切り替える。
+- `FinalizedBoxes::offset_and_bytes_pairs()` と wasm の `nextOutput()` が返す先頭の書き戻しは、初期出力より短くなることがある。オフセットは出力ファイル内の書き込み位置であり、オフセット 0 は初期出力の先頭への上書き、末尾に置く `moov` はサンプルデータの後ろへの書き込みであることを core と wasm の API ドキュメント、`wasm/README.md` に明記した。`initialBoxes()` は返却用に初期出力を 1 回コピーし、確定後も同じ内容を返すが、確定後に先頭へ書き戻すと確定結果を上書きするため初期化時のみ使う。
+- wasm の `Mp4FileMuxer` は 512 MiB の予約上限を維持し、`constructor` と `withOptions` で上限超過をコア構築前に拒否する。上限ちょうどは大容量試験で受理を確認した。`new` / `with_options` / `finalize` と README に、予約領域の初期化や先頭の書き戻しのメモリ確保に失敗した場合は例外になることを記載した。
+- Rust の単体テストで、初期出力のレイアウトとゼロ埋め、予約サイズ最大値付近の長さ計算オーバーフローと容量確保失敗、先頭の `moov` 残余 0 / 1〜7 / 8 / 4096 バイトと予約なしの配置、32 / 64 ビットの `free` ヘッダー、初期出力に確定結果を上書きしたファイルの faststart 判定・ブランド・ボックス位置・サンプルの読み戻しを確認した。wasm のテストで、予約 0 と上限 + 1 の事前拒否、残余境界ごとの書き戻しと再構築・demux、確定後の `initialBoxes()` 不変性、出力順、64 MiB のメモリ計測を確認した。
+- 大容量試験を `MP4_TEST_LARGE_RESERVATION=1` で実行し、64 MiB は構築前 1,179,648、構築後 68,419,584、`initialBoxes()` 後 135,593,984、`finalize()` 後 135,593,984、全 `takeData()` 後 135,593,984 バイト、512 MiB は構築前 1,179,648、構築後 538,181,632、`initialBoxes()` 後 1,075,118,080、`finalize()` 後 1,075,118,080、全 `takeData()` 後 1,075,118,080 バイトで、いずれも構築前からの増分が 2N + 16 MiB 以下だった。構築後は N + 16 MiB 以下であることも確認した。
+- `CHANGES.md` と `wasm/README.md` に新しい書き戻しの契約、エラー条件、大容量試験の実行方法を追記した。

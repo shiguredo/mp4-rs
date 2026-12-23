@@ -2552,6 +2552,262 @@ mod hvcc_error_tests {
     }
 }
 
+// ===== HvccBox の NALU 総数上限のテスト =====
+
+/// `HvccBox` が保持する NALU の総数の上限を確認する
+///
+/// 327,675 要素の Vec を確保するため Miri では実行しない。
+#[cfg(not(miri))]
+mod hvcc_total_nalus_limit_tests {
+    use shiguredo_mp4::{
+        Decode, Encode, ErrorKind, Uint,
+        boxes::{HvccBox, HvccNalUintArray},
+    };
+
+    use super::create_hvcc_box;
+
+    /// ゼロ長の NALU を指定件数持つ配列を組み立てる
+    fn make_zero_length_nalu_array(nal_unit_type: u8, count: usize) -> HvccNalUintArray {
+        HvccNalUintArray {
+            array_completeness: Uint::new(0),
+            nal_unit_type: Uint::new(nal_unit_type),
+            nalus: vec![Vec::new(); count],
+        }
+    }
+
+    /// 上限ちょうどの HvccBox を組み立てる
+    ///
+    /// VPS / SPS / PPS / prefix SEI / suffix SEI の 5 種類に、それぞれ
+    /// ゼロ長要素 65,535 件の配列を 1 個ずつ持たせる。
+    fn make_at_limit_hvcc_box() -> HvccBox {
+        let mut hvcc = create_hvcc_box();
+        hvcc.nalu_arrays = [32u8, 33, 34, 39, 40]
+            .into_iter()
+            .map(|nal_unit_type| make_zero_length_nalu_array(nal_unit_type, usize::from(u16::MAX)))
+            .collect();
+        hvcc
+    }
+
+    /// ゼロ長要素 65,535 件の配列 5 個が往復し、総数が上限ちょうどになること
+    ///
+    /// 管理情報のバイト数は `size_of::<Vec<u8>>()` から導出して確認し、
+    /// 余剰を含む容量は環境依存なので値そのものは assert せず記録する。
+    #[test]
+    fn hvcc_box_total_nalus_at_limit_roundtrip() {
+        assert_eq!(
+            HvccBox::MAX_TOTAL_NALUS,
+            327_675,
+            "公開定数は 5 × 65,535 = 327,675 であるはず"
+        );
+
+        let hvcc = make_at_limit_hvcc_box();
+        let encoded = hvcc
+            .encode_to_vec()
+            .expect("上限ちょうどの HvccBox はエンコードできるはず");
+        let (decoded, size) = HvccBox::decode(&encoded)
+            .expect("直前にエンコードした上限ちょうどの HvccBox はデコードできるはず");
+
+        assert_eq!(
+            size,
+            encoded.len(),
+            "デコードしたサイズがエンコードした長さと一致するはず"
+        );
+        assert_eq!(decoded, hvcc, "上限ちょうどの HvccBox が往復で一致するはず");
+
+        let total_nalus: usize = decoded
+            .nalu_arrays
+            .iter()
+            .map(|array| array.nalus.len())
+            .sum();
+        assert_eq!(
+            total_nalus,
+            HvccBox::MAX_TOTAL_NALUS,
+            "全配列の nalus.len() の合計が上限ちょうどの 327,675 になるはず"
+        );
+        assert_eq!(
+            decoded.nalu_arrays.len(),
+            5,
+            "配列が 5 個のまま保持されるはず"
+        );
+        assert!(
+            decoded
+                .nalu_arrays
+                .iter()
+                .all(|array| array.nalus.len() == usize::from(u16::MAX)),
+            "各配列が 65,535 件のゼロ長要素を保持するはず"
+        );
+
+        // x86_64 Linux では Vec<u8> が 24 バイトなので、327,675 件の管理情報は
+        // 7,864,200 バイトになる。要素サイズは環境で変わるため size_of から導出する
+        let element_size = std::mem::size_of::<Vec<u8>>();
+        let management_bytes = total_nalus * element_size;
+
+        // 容量はアロケーターや Vec の成長戦略で変わるため、件数との一致は求めず記録する
+        let capacity_elements: usize = decoded
+            .nalu_arrays
+            .iter()
+            .map(|array| array.nalus.capacity())
+            .sum();
+        let capacity_bytes = capacity_elements * element_size;
+        eprintln!(
+            "ゼロ長要素 {total_nalus} 件の管理情報は {management_bytes} バイト、余剰を含む容量は {capacity_bytes} バイト (容量の要素数 {capacity_elements})"
+        );
+    }
+
+    /// 6 配列目が空なら受理し、1 件なら decode は InvalidData、encode は InvalidInput になること
+    #[test]
+    fn hvcc_box_total_nalus_sixth_array_boundary() {
+        let mut hvcc = make_at_limit_hvcc_box();
+        hvcc.nalu_arrays.push(make_zero_length_nalu_array(40, 0));
+
+        let encoded = hvcc
+            .encode_to_vec()
+            .expect("6 配列目が空なら総数は上限ちょうどなのでエンコードできるはず");
+        let (decoded, _) = HvccBox::decode(&encoded)
+            .expect("6 配列目が空なら総数は上限ちょうどなのでデコードできるはず");
+        assert_eq!(
+            decoded.nalu_arrays.len(),
+            6,
+            "空の 6 配列目も配列として保持されるはず"
+        );
+        assert!(
+            decoded.nalu_arrays[5].nalus.is_empty(),
+            "空の 6 配列目の要素が空のまま保持されるはず"
+        );
+        assert_eq!(
+            decoded
+                .nalu_arrays
+                .iter()
+                .map(|array| array.nalus.len())
+                .sum::<usize>(),
+            327_675,
+            "6 配列目の合計が上限ちょうどの 327,675 件になるはず"
+        );
+        assert_eq!(decoded, hvcc, "6 配列目が空の HvccBox が往復で一致するはず");
+
+        // 6 配列目に 1 件加えると上限を 1 件超える
+        let mut over_limit = hvcc;
+        over_limit.nalu_arrays[5].nalus.push(Vec::new());
+
+        let error = over_limit
+            .encode_to_vec()
+            .expect_err("総数が上限を 1 件超える HvccBox はエンコードできないはず");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "encode のエラー種別が InvalidInput ではない: {}",
+            error.reason
+        );
+        assert!(
+            error
+                .reason
+                .contains("total NAL unit count in hvcC exceeds limit"),
+            "エラー理由が総数制限によるものと分かるはず: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("327675"),
+            "エラー理由に上限値が含まれるはず: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("actual 327676"),
+            "エラー理由に実際の総数が含まれるはず: {}",
+            error.reason
+        );
+
+        // 総数検査は書き込みを始める前に働くため、空のバッファでも InvalidInput になる
+        let error = over_limit
+            .encode(&mut [])
+            .expect_err("空のバッファへの encode も総数超過で拒否されるはず");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "空のバッファへの encode のエラー種別が InvalidInput ではない: {}",
+            error.reason
+        );
+
+        // 上限ちょうどの出力から 6 配列目の num_nalus を 1 に書き換える
+        let mut over_limit_bytes = encoded;
+        let num_nalus_offset = over_limit_bytes.len() - 2;
+        over_limit_bytes[num_nalus_offset..].copy_from_slice(&1u16.to_be_bytes());
+
+        // 長さ欄を足さずに切り詰めても、長さ欄を読む前に総数超過が報告される
+        let error = HvccBox::decode(&over_limit_bytes)
+            .expect_err("6 配列目が 1 件の hvcC はデコードできないはず");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "長さ欄がない場合の decode のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error
+                .reason
+                .contains("total NAL unit count in hvcC exceeds limit"),
+            "長さ欄がない場合もエラー理由が総数制限によるものと分かるはず: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("count so far 327676"),
+            "エラー理由に検出時点の総数が含まれるはず: {}",
+            error.reason
+        );
+
+        // 長さ欄を足した場合も同じく総数超過で拒否される
+        over_limit_bytes.extend_from_slice(&0u16.to_be_bytes());
+        let new_size =
+            u32::try_from(over_limit_bytes.len()).expect("テスト用の hvcC サイズは u32 に収まる");
+        over_limit_bytes[..4].copy_from_slice(&new_size.to_be_bytes());
+        let error = HvccBox::decode(&over_limit_bytes)
+            .expect_err("6 配列目が 1 件の hvcC はデコードできないはず");
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidData,
+            "長さ欄がある場合の decode のエラー種別が InvalidData ではない: {}",
+            error.reason
+        );
+        assert!(
+            error
+                .reason
+                .contains("total NAL unit count in hvcC exceeds limit"),
+            "長さ欄がある場合もエラー理由が総数制限によるものと分かるはず: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("count so far 327676"),
+            "エラー理由に検出時点の総数が含まれるはず: {}",
+            error.reason
+        );
+    }
+
+    /// ゼロ長要素と非ゼロ長要素が同じ配列に混在しても内容と順序を保持すること
+    #[test]
+    fn hvcc_box_mixed_zero_and_nonzero_nalus_roundtrip() {
+        let mut hvcc = create_hvcc_box();
+        hvcc.nalu_arrays = vec![HvccNalUintArray {
+            array_completeness: Uint::new(0),
+            nal_unit_type: Uint::new(39),
+            nalus: vec![Vec::new(), vec![1, 2], Vec::new()],
+        }];
+        let encoded = hvcc
+            .encode_to_vec()
+            .expect("ゼロ長要素と非ゼロ長要素が混在する hvcC はエンコードできるはず");
+        let (decoded, size) = HvccBox::decode(&encoded)
+            .expect("直前にエンコードした混在の hvcC はデコードできるはず");
+        assert_eq!(size, encoded.len());
+        assert_eq!(
+            decoded, hvcc,
+            "混在した要素の内容と順序が往復で一致するはず"
+        );
+        assert_eq!(
+            decoded.nalu_arrays[0].nalus,
+            vec![Vec::new(), vec![1, 2], Vec::new()],
+            "混在した要素の内容と順序が保持されるはず"
+        );
+    }
+}
+
 // ===== DflaBox のエラーパステスト =====
 
 mod dfla_error_tests {

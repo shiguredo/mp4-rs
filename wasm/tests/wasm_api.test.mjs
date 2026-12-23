@@ -1500,6 +1500,87 @@ test('finalize まで待たずに拒否すべき入力は appendSample で例外
     }
 });
 
+test('hev1 と hvc1 の units 合計は上限ちょうどまで受理し 1 件超過を拒否する', () => {
+    // 5 配列 × 65,535 件 = 327,675 件。各要素は空配列にする
+    const fullUnits = Array.from({ length: 65535 }, () => []);
+    const makeEntry = (kind, extraUnit) => ({
+        kind,
+        width: 640,
+        height: 480,
+        generalProfileSpace: 0,
+        generalTierFlag: 0,
+        generalProfileIdc: 2,
+        generalProfileCompatibilityFlags: 1610612736,
+        generalConstraintIndicatorFlags: 193514046488576,
+        generalLevelIdc: 120,
+        chromaFormatIdc: 1,
+        bitDepthLumaMinus8: 0,
+        bitDepthChromaMinus8: 0,
+        minSpatialSegmentationIdc: 0,
+        parallelismType: 0,
+        avgFrameRate: 0,
+        constantFrameRate: 0,
+        numTemporalLayers: 1,
+        temporalIdNested: 0,
+        lengthSizeMinusOne: 3,
+        naluArrays: [
+            ...Array.from({ length: 5 }, () => ({
+                naluType: 39,
+                arrayCompleteness: 0,
+                units: fullUnits,
+            })),
+            // 上限を 1 件超える場合は 6 配列目に、変換できない要素を 1 個持たせる。
+            // 総数検査が要素の変換より先に働くことも確認できる
+            ...(extraUnit
+                ? [{ naluType: 39, arrayCompleteness: 0, units: [[256]] }]
+                : []),
+        ],
+    });
+
+    for (const kind of ['hev1', 'hvc1']) {
+        const atLimitEntry = makeEntry(kind, false);
+        const atLimitSample = {
+            track_kind: 'video',
+            keyframe: true,
+            timescale: 48000,
+            duration: 960,
+            composition_time_offset: null,
+            data_offset: 0,
+            data_size: 1,
+            sample_entry: atLimitEntry,
+        };
+        const muxer = new wasm.Mp4FileMuxer(0);
+        try {
+            atLimitSample.data_offset = muxer.initialBoxes().length;
+            const atLimitJson = JSON.stringify(atLimitSample);
+            const atLimitJsonBytes = Buffer.byteLength(atLimitJson, 'utf8');
+            assert.ok(
+                atLimitJsonBytes <= 8 * 1024 * 1024,
+                `${kind} の上限ちょうどのサンプル JSON が 8 MiB 以内に収まること (実際は ${atLimitJsonBytes} バイト)`,
+            );
+            muxer.appendSample(atLimitJson);
+        } finally {
+            muxer.free();
+        }
+
+        const overLimitSample = {
+            ...atLimitSample,
+            sample_entry: makeEntry(kind, true),
+        };
+        const overLimitMuxer = new wasm.Mp4FileMuxer(0);
+        try {
+            overLimitSample.data_offset = overLimitMuxer.initialBoxes().length;
+            assert.throws(
+                () => overLimitMuxer.appendSample(JSON.stringify(overLimitSample)),
+                /failed to parse sample JSON: .*at most 327675 \(count so far 327676\)/,
+                `${kind} の units 合計が上限を 1 件超えると拒否されること`,
+            );
+        } finally {
+            overLimitMuxer.free();
+        }
+    }
+});
+
 test('sidx の時間があふれる場合は内部状態を進めない', () => {
     const muxer = new wasm.Fmp4SegmentMuxer(0);
     try {

@@ -1,13 +1,13 @@
-# `Mp4FileMuxer` の 512 MiB 予約が wasm のメモリを約 6 倍に増幅する
+# `Mp4FileMuxer` が `moov` の予約領域を初期化と確定時に何度もコピーする
 
 - Created: 2026-12-21
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-mp4-file-muxer-reserved-moov-size
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-22
 
 ## 目的
 
-wasm の `Mp4FileMuxer` で `reservedMoovBoxSize` を最大 512 MiB まで指定しても OOM / trap しにくいようにし、予約領域の不要なコピーをなくす。
+wasm の `Mp4FileMuxer` の予約上限 512 MiB と `initialBoxes(): Uint8Array` を維持し、予約領域の一時コピーと確定時の書き戻しを減らす。空きメモリの少ない環境でも必ず成功するという保証ではない。
 
 ## 現状
 
@@ -15,20 +15,20 @@ wasm の `Mp4FileMuxer` で `reservedMoovBoxSize` を最大 512 MiB まで指定
 
 wasm 側の `initialBoxes()` は `initial_boxes_bytes().to_vec()` を返し、`finalize()` は `offset_and_bytes_pairs()` の各値を `to_vec()` して `outputs` に保持する。
 
-64 MiB の予約で計測すると、wasm のメモリサイズは構築後に 337,444,864 バイト、finalize 後に 404,619,264 バイトになった。`initialBoxes()` の返却値は 67,108,980 バイトである。512 MiB を指定した場合は wasm 側だけで約 3.1 GiB、JS 側に返却値を保持すると約 1 GiB になり、wasm32 の 4 GiB 空間を超える可能性が高い。
+予約を N バイトとすると、通常サイズの `free` では初期出力は `ftyp` 28 + `free` (8 + 64 + N) + `mdat` ヘッダー 16 = N + 116 バイトになる。64 MiB の予約で `initialBoxes()` は 67,108,980 バイトを返した。下記の 1 サンプルの条件で `memory.buffer.byteLength` は初期化直後 1,179,648、構築後 337,444,864、確定後 404,619,264 バイト（予約量の約 6 倍）だった（`release-wasm`、wasm-bindgen 0.2.130、`wasm-opt` なし）。これは解放済みの領域も含み得る線形メモリのサイズであり、JS が保持する返却配列は含まない。
 
 open / pending の issue に重複はない。
 
 ## 設計方針
 
-- 予約領域を複数回コピーしない。初期化時の free box と finalize 時の head boxes の再構築をなくし、finalize 後は `initial_boxes_bytes` を保持し続けない。
-- `initialBoxes()` で予約領域全体を 1 つの `Uint8Array` として返す API を維持する必要があるかを見直す。維持する場合は、実測に基づいて上限を 512 MiB より下げる。
-- 予約サイズごとの wasm メモリ使用量を計測するテストを追加し、一定の予算内に収まることを確認する。
+- `build_initial_boxes` はヘッダーを含む全長を検査し、一度に容量を確保して `free` ヘッダーとゼロ埋めを出力先へ直接書く。ペイロードとエンコード結果の一時 `Vec` をなくす。`initial_boxes_bytes()` は確定後も同じ初期値を返すため保持し、`initialBoxes()` の返却用に 1 本のコピーを許容する。
+- `build_head_boxes_bytes` は初期出力への上書きに必要な `ftyp`、先頭に置ける場合の `moov`、残余があればその全長を表す `free` ヘッダーまでを返す。`free` の残りは初期出力をそのまま使い、`build_free_box_bytes` で再生成しない。ISO/IEC 14496-12:2022 の 4.2.2、8.1.2 に従い、ヘッダー込みのサイズと 32 / 64 ビットの表現を維持する。先頭に `moov` を置いた残りが 1〜7 バイトなら従来どおり末尾に置く。
+- `offset_and_bytes_pairs()` と `nextOutput()` の先頭の書き戻し長は短くなり得る。初期出力に対する各オフセットへの上書きであることを API コメントと `wasm/README.md` に明示する。`mdat` 位置、サンプル位置、末尾 `moov` の位置、出力順序は変えない。これにより `outputs` へのコピーも未使用の予約領域を含まなくなる。
 
 ## 完了条件
 
-- 64 MiB と上限値の予約で、wasm のメモリ使用量が計測され、以前の約 6 倍から削減される。
-- `initialBoxes()` と `finalize()` が予約領域を必要以上にコピーしない。
-- 予約サイズの境界値と上限超過のテストが成功する。
+- `wasm/tests/wasm_web.test.mjs` から予約量ごとに別の Node.js プロセスで web 版を `initSync` し、`memory.buffer.byteLength` を構築前、構築後、`initialBoxes()` 後、`finalize()` 後、全 `takeData()` 後に記録する。`wasm_api.test.mjs` の `AVC1_ENTRY` と同じ設定で、初期出力の直後に 1 バイトの同期サンプルを 1 件追加する（タイムスケール 90,000、長さ 3,000）。N = 64 MiB と 512 MiB で構築前からの増分を各時点で 2N + 16 MiB 以下とする（初期出力と返却用の 2 本、固定費やアロケーター用の余裕）。512 MiB は十分なメモリのある環境で `MP4_TEST_LARGE_RESERVATION=1` を指定して実行し、結果を記録する。
+- コンストラクターと `withOptions` で 0、上限ちょうど（大容量試験）、上限 + 1 バイトの受理・拒否を確認する。上限超過はコア構築前に例外にする。
+- Rust と wasm で、先頭に `moov` を置くと残りが 0、1〜7、8 バイト、十分な余裕がある場合と予約なしを検証する。確定後も初期出力は変わらず、先頭の書き戻しに `free` ペイロードを含めず、初期出力に上書きしたファイルの faststart 判定・ブランド・ボックス位置・サンプルの読み戻しが従来どおりになる。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。
-- `wasm/scripts/build-wasm.sh node` と `node --test wasm/tests/wasm_api.test.mjs` が成功する。
+- `wasm/scripts/build-wasm.sh all` と `node --test wasm/tests/wasm_api.test.mjs wasm/tests/wasm_web.test.mjs` が成功する。

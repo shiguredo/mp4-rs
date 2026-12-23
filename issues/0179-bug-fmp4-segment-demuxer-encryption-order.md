@@ -3,33 +3,34 @@
 - Created: 2026-12-21
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-fmp4-segment-demuxer-encryption-order
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-22
 
 ## 目的
 
-`Fmp4SegmentDemuxer` が `senc` をデコードして暗号化情報を構築する前に、返すサンプル総数が入力長に収まるかを検査し、サンプル数が過大な入力で不要なメモリを確保しないようにする。
+`Fmp4SegmentDemuxer` が対応トラックの `traf` ごとに、そこまでに返すサンプル総数が入力のバイト数に収まるかを検査する。上限を超える `traf` では `senc` や `saiz` / `saio` から暗号化情報を構築しない。
 
 ## 現状
 
 `src/demux_fmp4_segment.rs` の `handle_media_segment_inner` は、各 `traf` で `resolve_traf_encryption` を呼んだ後、各 `trun` で `pending_samples.len() + trun_sample_count(trun) <= data.len()` を検査する。`resolve_traf_encryption` は `senc` を `SencBox::decode_with_iv_size` でデコードし、`Vec<SencSample>` から `Vec<SampleEncryptionInfo>` をサンプル数分作る。
 
-IV なし・サブサンプルなしの `senc` は、16 バイトで 1,048,576 サンプルを宣言できる。この場合、`resolve_traf_encryption` は `SencBox` の 48 MiB と `Vec<SampleEncryptionInfo>` の 96 MiB を確保してから、サンプル総数が入力長を超えていることを検知してエラーを返す。
+ISO/IEC 14496-12:2022 8.8.6.1、8.8.8.2〜8.8.8.3 では、`traf` は複数の `trun` を持つことができ、各 `trun` のサンプル行は空でもよい。返すサンプル総数を入力のバイト数以下にするのは issue 0140 で導入した本ライブラリの制限である。
+
+例えば constant IV でサブサンプルのない version 0 の `senc` は、通常のヘッダーなら 8 + 4 + 4 = 16 バイトで 1,048,576 件を表せる (ISO/IEC 23001-7:2023 7.2.1〜7.2.3)。`traf` の `trun` の合計も同じ件数で、暗号化情報の解決が成功すると、呼び出し元が入力長超過を判定する前に両方の配列が作られる。`SencSample` が 48 バイト、`SampleEncryptionInfo` が 96 バイトの環境での要素領域は、それぞれ 48 MiB、96 MiB となる。
 
 `MAX_PER_SAMPLE_AUX_INFO_SAMPLES` は `senc` がない `saiz` / `saio` の経路でだけ使われ、`senc` 経路には適用されない。ソースのコメントには「`senc` を持つ場合は `SencBox` のデコードが入力サイズから `sample_count` を制約する」とあるが、IV なし・サブサンプルなしの場合は `SencBox` の件数上限が入力長から導かれず、1,048,576 である。
 
-open / pending の issue に重複はない。
+0178 はこの形式の `senc` を件数だけで保持する変更である。実装順は問わない。0178 の適用後も、例えば `senc` がなく `saiz` の `default_sample_info_size` が非 0 なら、`saiz` に個別の長さを並べずに件数を指定できる (ISO/IEC 14496-12:2022 8.7.8.2)。`traf` と件数が一致し、上限 1,048,576 件以下なら、総数超過の判定前に `sample_info_sizes` を件数分確保する経路が残る。
 
 ## 設計方針
 
-- `senc` のデコードを始める前に、その `traf` のサンプル総数と `pending_samples.len()` の和が `data.len()` 以下であることを検査する。`checked_traf_sample_count` の結果を使い、複数 `trun` をまたいだ合計も先に求められるようにする。
-- 検査に失敗した場合は `DemuxError::DecodeError(Error::invalid_data(...))` を返し、`resolve_traf_encryption` を呼ばない。
-- 既存のエラー優先順位が変わる場合は、テストで期待するエラー理由を明示する。暗号化情報そのものの件数だけの表現は issue 0178 で扱う。
-- サンプル総数検査を先に実行すると、既存の `per_sample_sai_with_huge_sample_count_is_invalid_data` の期待エラーが変わる。テストを新しい検査順に合わせて更新し、`saiz` 側の上限検査を引き続き検証する入力も残す。
+- 各 `trun` の総数検査を、読み飛ばすトラックを除外し、既存の `checked_traf_sample_count(traf)?` で全 `trun` の件数を合計した直後に移す。`traf` 内の合計のオーバーフローは従来どおり `traf sample count total overflow` とする。
+- `pending_samples.len().checked_add(traf_sample_count)` が `None` または合計が `data.len()` を超える場合は `resolve_traf_encryption` を呼ばず、`ErrorKind::InvalidData` の `DemuxError::DecodeError` を理由 `total sample count exceeds data size` で返す。等しい場合は後続の検査に進む。
+- この検査の対象は `trun` から求めた出力件数であり、`senc` の宣言件数だけが過大な場合は対象外とする。既存の暗号化情報の件数照合と独自上限は維持し、`senc` の件数が常に入力長で制約されるとするコメントを修正する。
 
 ## 完了条件
 
-- `pending_samples.len() + traf_sample_count > data.len()` の入力では、`resolve_traf_encryption` のサンプル単位の確保より前に `InvalidData` を返す。
-- IV なし・サブサンプルなしで 1,048,576 サンプルを宣言する `senc` と、それより短いメディアセグメントを持つ入力で、サンプル数分の `Vec` を確保しない。
-- 既存の `saiz` / `saio`、`senc`、`seig`、サンプル総数上限のテストが成功する。
-- 既存の `per_sample_sai_with_huge_sample_count_is_invalid_data` を含むテストの期待エラーが新しい検査順に合わせて更新され、`saiz` 側の上限検査も別の入力で検証される。
+- `tests/test_demux_fmp4_segment.rs` で、対応トラックの出力総数が入力長を超え、かつ `senc` と `traf` の件数が一致しない場合に、件数不一致より先に総数超過の理由で `InvalidData` を返すことを確認する。両方が 1,048,576 件でそれより短い入力でも、当該 `traf` の暗号化情報の解決前に同じ理由で拒否する。
+- `per_sample_sai_with_huge_sample_count_is_invalid_data` の期待理由を `total sample count exceeds data size` に変更する。別に `senc` なしで `trun` と `saiz` を 1,048,577 件、`default_sample_info_size` を 1 とし、`moof` の前に `free` を置くなどして `data.len()` を件数以上にする。こちらは `InvalidData` の理由に `sample auxiliary information sample count` を含むことを確認する。
+- 複数の `trun` / `traf` の累積、総数の境界、読み飛ばすトラックの除外、エラー時の内部状態、`saiz` / `saio`、`senc`、`seig` と `Fmp4FileDemuxer` の既存テストが成功する。
+- `CHANGES.md` の `## develop` の総数制限に関する `[FIX]` に、暗号化情報の解決より先に総数超過を判定することを記載する。
 - `cargo fmt --all --check`、`cargo test --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz`、`cargo clippy --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude dump_wasm --exclude transcode_wasm --exclude fuzz --no-deps` が成功する。

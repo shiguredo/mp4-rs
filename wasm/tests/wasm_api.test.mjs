@@ -17,6 +17,8 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 
+import { AVC1_ENTRY } from './wasm_test_fixtures.mjs';
+
 const require = createRequire(import.meta.url);
 const wasm = require('../pkg/node/mp4_wasm.js');
 
@@ -183,19 +185,6 @@ function muxToBytesWithOptions(samples, optionsJson) {
         muxer.free();
     }
 }
-
-/** テスト用の AVC1 サンプルエントリー */
-const AVC1_ENTRY = {
-    kind: 'avc1',
-    width: 640,
-    height: 480,
-    avcProfileIndication: 66,
-    profileCompatibility: 0,
-    avcLevelIndication: 30,
-    lengthSizeMinusOne: 3,
-    sps: [[103, 66, 0, 30]],
-    pps: [[104, 206, 60]],
-};
 
 /** テスト用の CENC の保護情報 */
 const CENC_SINF = {

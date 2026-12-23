@@ -82,6 +82,9 @@ node --test wasm/tests/wasm_api.test.mjs
 
 # ブラウザー向け（web ターゲットの生成後。Node.js 上で initSync() して確認する）
 node --test wasm/tests/wasm_web.test.mjs
+
+# 512 MiB の予約領域を含む大容量試験も実行する場合（十分なメモリのある環境で実行する）
+MP4_TEST_LARGE_RESERVATION=1 node --test wasm/tests/wasm_web.test.mjs
 ```
 
 CI ではリリース物と同じく `wasm-opt` を適用した後にテストしています。`wasm-opt` は [binaryen](https://github.com/WebAssembly/binaryen) の `version_125` を CI と Release で使用しています。手元のバージョンが異なると出力サイズも変わるため、リリース物を再現する場合は同じバージョンを使用してください。
@@ -267,17 +270,19 @@ MP4 ファイルを構築します。
 
 | メソッド | 説明 |
 |---|---|
-| `constructor(reservedMoovBoxSize: number)` | マルチプレクサを作成する。0 を指定すると faststart は通常無効。512 MiB を超える値は例外 |
-| `static withOptions(optionsJson: string)` | オプション JSON からマルチプレクサを作成する。`reservedMoovBoxSize`、`creationTimestampSecs`、トラックごとの `edit_list` を指定できる。不正な JSON や上限超過は例外 |
-| `initialBoxes(): Uint8Array` | ファイル先頭に書き込むべきバイト列を返す |
+| `constructor(reservedMoovBoxSize: number)` | マルチプレクサを作成する。0 を指定すると faststart は通常無効。512 MiB を超える値や予約領域の初期化のメモリ確保に失敗した場合は例外 |
+| `static withOptions(optionsJson: string)` | オプション JSON からマルチプレクサを作成する。`reservedMoovBoxSize`、`creationTimestampSecs`、トラックごとの `edit_list` を指定できる。不正な JSON、上限超過、予約領域の初期化のメモリ確保に失敗した場合は例外 |
+| `initialBoxes(): Uint8Array` | ファイル先頭に書き込むべきバイト列を返す。`finalize()` 後も同じ初期出力を返す。返却用にコピーするためメモリ不足時は失敗し得る。初期化時のみ使い、`finalize()` 後に先頭へ書き戻さない |
 | `appendSample(sampleJson: string)` | サンプルデータを書き込んだ位置とサイズを伝える |
 | `advancePosition(size: number)` | サンプル以外のデータを書き込んだ分だけ位置を進める |
-| `finalize()` | マルチプレックス処理を完了する。サンプルを 1 つも追加していない場合は例外 |
+| `finalize()` | マルチプレックス処理を完了する。サンプルを 1 つも追加していない場合や先頭の書き戻しのメモリ確保に失敗した場合は例外 |
 | `nextOutput(): Mp4FileMuxerOutput \| undefined` | 未取得の出力ボックスを 1 つ返す。使い終えたら `free()` する |
 | `isFaststartEnabled(): boolean` | 確定したファイルで faststart が有効かどうかを返す |
 | `moovBoxSize(): number` | 確定した moov ボックスのサイズを返す |
 
 `Mp4FileMuxerOutput` は `offset: number` と `takeData(): Uint8Array` を持ちます。`takeData()` は Rust 側の余分なコピーを避けてデータを渡します。wasm の境界を越えるときのコピーは 1 回発生します。
+
+`finalize()` 後の `nextOutput()` が返す `offset` は、出力ファイル内の書き込み位置です。オフセット 0 の出力は、`initialBoxes()` で得た初期出力の先頭部分への上書きであり、`ftyp`、先頭に配置できた場合の `moov`、残余の `free` ボックスのヘッダーなど必要な範囲だけを含み、予約領域の `free` ペイロードを再生成しません。そのため `initialBoxes()` の結果より短くなることがあります。`initialBoxes()` は `finalize()` 後も同じ初期出力を返しますが、初期化時のみ使うものであり、`finalize()` 後に先頭へ書き戻すと確定結果を上書きします。返されたバイト列だけを指定のオフセットに書き込み、残りの予約領域は初期出力の内容をそのまま使います。末尾に配置する `moov` はサンプルデータの後ろへの書き込みになります。
 
 ### `Fmp4SegmentMuxer`
 

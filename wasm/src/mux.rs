@@ -10,7 +10,8 @@ use crate::mux_sample;
 
 /// マルチプレクサが出力するボックスの 1 片
 ///
-/// `offset` は書き込み先のファイル内バイト位置を表す。
+/// `offset` は書き込み先のファイル内バイト位置を表す。オフセット 0 の出力は
+/// `initialBoxes()` で初期化した先頭への上書きになる。
 /// データは `takeData()` で取り出す。`free()` を忘れると wasm のメモリが解放されない。
 #[wasm_bindgen]
 pub struct Mp4FileMuxerOutput {
@@ -69,6 +70,8 @@ impl Mp4FileMuxer {
     /// `reservedMoovBoxSize` は faststart 形式のためにファイル先頭へ確保する
     /// moov ボックスのサイズである。0 を指定すると faststart は通常無効になる。
     /// 実際に faststart が有効になったかは `isFaststartEnabled()` で確認する。
+    /// 512 MiB を超える値の場合は例外になる。
+    /// 予約領域の初期化のメモリ確保に失敗した場合は例外になる。
     #[wasm_bindgen(constructor)]
     pub fn new(
         #[wasm_bindgen(js_name = reservedMoovBoxSize)] reserved_moov_box_size: f64,
@@ -91,6 +94,7 @@ impl Mp4FileMuxer {
     ///
     /// `new()` と異なり、ファイル作成時刻とトラックごとの編集リストを指定できる。
     /// スキーマは `wasm/README.md` に記載している。
+    /// 不正な JSON、上限超過、予約領域の初期化のメモリ確保に失敗した場合は例外になる。
     #[wasm_bindgen(js_name = withOptions)]
     pub fn with_options(
         #[wasm_bindgen(js_name = optionsJson)] options_json: &str,
@@ -127,6 +131,12 @@ impl Mp4FileMuxer {
     }
 
     /// ファイルの先頭に書き込むべきバイト列を返す
+    ///
+    /// 返却用に内部の初期出力を 1 回コピーする。初期出力は `finalize()` 後も変わらない。
+    /// 返却用のコピーのメモリ不足時は例外ではなく wasm の trap になることがある。
+    /// 初期化時のみ使うものであり、`finalize()` 後にこの内容を先頭へ書き戻してはならない。
+    /// `finalize()` 後の `nextOutput()` が返すオフセットは出力ファイル内の書き込み位置を表し、
+    /// オフセット 0 の出力はこの初期出力の先頭部分への上書きになる。
     #[wasm_bindgen(js_name = initialBoxes)]
     pub fn initial_boxes(&self) -> Vec<u8> {
         self.inner.initial_boxes_bytes().to_vec()
@@ -188,6 +198,11 @@ impl Mp4FileMuxer {
     /// マルチプレックス処理を完了する
     ///
     /// 完了後に `nextOutput()` で書き込むべきボックスを取得する。
+    /// `nextOutput()` のうちオフセット 0 の出力は初期出力の先頭部分への上書きであり、
+    /// 予約領域の `free` ペイロードを含まないため、`initialBoxes()` の結果より短くなることがある。
+    /// 残りの予約領域は初期出力の内容をそのまま使う。`initialBoxes()` は `finalize()` 後も
+    /// 同じ初期出力を返す。末尾に配置する `moov` はサンプルデータの後ろへの書き込みになる。
+    /// サンプルを 1 つも追加していない場合や、先頭の書き戻しのメモリ確保に失敗した場合は例外になる。
     #[wasm_bindgen(js_name = finalize)]
     pub fn finalize(&mut self) -> Result<(), JsError> {
         // トラックが 1 つもない MP4 は再生できないため、空のまま完了させない
@@ -213,6 +228,9 @@ impl Mp4FileMuxer {
     /// 未取得の出力ボックスを 1 つ返す
     ///
     /// すべて取得し終えた場合は `undefined` を返す。
+    /// `offset` は出力ファイル内の書き込み位置である。オフセット 0 の出力は初期出力への
+    /// 上書きなので `takeData()` のバイト列だけをその位置へ書き込む。末尾に配置する
+    /// `moov` はサンプルデータの後ろへの書き込みになる。
     #[wasm_bindgen(js_name = nextOutput)]
     pub fn next_output(&mut self) -> Option<Mp4FileMuxerOutput> {
         let output = self.outputs.get_mut(self.next_output_index)?;

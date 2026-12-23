@@ -26,8 +26,9 @@ interface SampleInfo {
 test("WebCodecsFmp4Muxer は映像と音声を混ぜた上限超過で状態を変えず、直前の分を生成できる", async () => {
   await init();
 
-  // 4,194,068 バイトの AV1 description で、最初の 1 件がちょうど 8 MiB の JSON になる
-  const description = new Uint8Array(4_194_068);
+  // 4,194,066 バイトの AV1 description で、最初の 1 件の入力 JSON が 8 MiB 未満、
+  // demux 時の出力 JSON がちょうど 8 MiB になる
+  const description = new Uint8Array(4_194_066);
   description.set([129, 0, 12, 0]);
   const muxer = new WebCodecsFmp4Muxer({
     video: {
@@ -71,9 +72,9 @@ test("WebCodecsFmp4Muxer は映像と音声を混ぜた上限超過で状態を�
     const firstDemuxer = new Fmp4SegmentDemuxer();
     try {
       firstDemuxer.handleInitSegment(firstInitSegment);
-      const firstSamples = JSON.parse(
-        firstDemuxer.handleMediaSegment(firstSegment),
-      ) as SampleInfo[];
+      const firstSamplesJson = firstDemuxer.handleMediaSegment(firstSegment);
+      assert.equal(new TextEncoder().encode(firstSamplesJson).byteLength, 8 * 1024 * 1024);
+      const firstSamples = JSON.parse(firstSamplesJson) as SampleInfo[];
       assert.lengthOf(firstSamples, 1);
       assert.equal(firstSamples[0]?.duration, 1);
       assert.equal(firstSamples[0]?.sample_entry?.kind, "av01");

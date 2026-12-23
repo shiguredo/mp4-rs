@@ -1,6 +1,7 @@
 // web ターゲットの生成物を Node.js 上で初期化し、ブラウザー向けの経路を確認する
 //
-// CI では `wasm/scripts/build-wasm.sh web` で生成した `wasm/pkg/web/` を使う。
+// CI では node と web ターゲットを生成した上で、`wasm/pkg/web/` を使う。
+// 一部のテストは入力を生成するために Node.js 向け `wasm/pkg/node/` も使う。
 // ブラウザーと同じく `initSync()` に WebAssembly.Module を渡して初期化する。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -239,3 +240,48 @@ test(
         measureReservationMemory(MAX_RESERVED_MOOV_BOX_SIZE, t);
     },
 );
+
+test('Fmp4SegmentDemuxer は件数上限前後で処理前後のメモリ増分と出力長を記録する', (t) => {
+    const sampleLimit = 32_768;
+    const jsonLimit = 8 * 1024 * 1024;
+    const childPath = fileURLToPath(
+        new URL('./wasm_web_demux_memory_child.mjs', import.meta.url),
+    );
+    // 上限ちょうどと 1 件超過を、件数ごとに別プロセスで計測する
+    for (const count of [sampleLimit, sampleLimit + 1]) {
+        const result = spawnSync(process.execPath, [childPath], {
+            env: {
+                ...process.env,
+                MP4_SAMPLE_COUNT: String(count),
+            },
+            encoding: 'utf8',
+            maxBuffer: 1024 * 1024,
+            timeout: 120000,
+        });
+        assert.equal(result.status, 0, `子プロセスが失敗した: ${result.stderr}`);
+        const measured = JSON.parse(result.stdout.trim());
+        assert.equal(measured.count, count);
+        if (count === sampleLimit) {
+            assert.equal(measured.success, true);
+            assert.ok(
+                measured.outputBytes > 0 && measured.outputBytes <= jsonLimit,
+                '上限内の出力バイト数が 8 MiB 以下である',
+            );
+        } else {
+            assert.equal(measured.success, false);
+            assert.equal(measured.outputBytes, null);
+            assert.match(measured.error, /sample count exceeds output limit/);
+        }
+        // 線形メモリの増分は、失敗時もコアがサンプルを展開する分を含み、合否判定には使わない
+        t.diagnostic(
+            [
+                `件数 = ${count}`,
+                `処理前 = ${measured.readerBefore}`,
+                `処理後 = ${measured.readerAfter}`,
+                `増分 = ${measured.delta}`,
+                `成功 = ${measured.success}`,
+                `出力バイト数 = ${measured.outputBytes ?? 'なし'}`,
+            ].join(' '),
+        );
+    }
+});

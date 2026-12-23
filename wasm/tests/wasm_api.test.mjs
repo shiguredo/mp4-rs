@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 
-import { AVC1_ENTRY } from './wasm_test_fixtures.mjs';
+import { AVC1_ENTRY, buildVideoSegment } from './wasm_test_fixtures.mjs';
 
 const require = createRequire(import.meta.url);
 const wasm = require('../pkg/node/mp4_wasm.js');
@@ -826,6 +826,314 @@ test('Fmp4SegmentDemuxer はファイルオフセット付きでもメディア�
         demuxer.handleInitSegment(initSegment);
         const samples = JSON.parse(demuxer.handleMediaSegmentWithFileOffset(segment, 0));
         assert.equal(samples.length, 1);
+    } finally {
+        demuxer.free();
+    }
+});
+
+const OUTPUT_LIMIT_SAMPLE_COUNT = 32_768;
+const OUTPUT_LIMIT_JSON_BYTES = 8 * 1024 * 1024;
+const OUTPUT_LIMIT_STYP = {
+    majorBrand: 'cmfs',
+    minorVersion: 0,
+    compatibleBrands: ['cmfs', 'iso6'],
+};
+
+/** 指定件数の映像サンプルを持つメディアセグメントと初期化セグメントを作る */
+function buildVideoSegmentWithCount(count, styp = null) {
+    return buildVideoSegment(wasm.Fmp4SegmentMuxer, count, styp);
+}
+
+/** 指定長の ASCII パディングを wvtt の config に持つ字幕セグメントを作る */
+function buildSubtitleSegmentWithPad(padLength, duration, styp = null) {
+    const config = `WEBVTT\n"あ"${'A'.repeat(padLength)}`;
+    const metadata = [
+        {
+            track_kind: 'subtitle',
+            timescale: 1000,
+            duration,
+            keyframe: true,
+            composition_time_offset: null,
+            data_size: 1,
+            sample_entry: { kind: 'wvtt', config },
+        },
+    ];
+    const metadataJson = JSON.stringify(metadata);
+    // 出力長の境界を作る config でも、入力 JSON が 8 MiB 以下に収まることを確認する
+    assert.ok(
+        Buffer.byteLength(metadataJson, 'utf8') <= OUTPUT_LIMIT_JSON_BYTES,
+        '入力 JSON が上限内である',
+    );
+    const muxer = styp
+        ? wasm.Fmp4SegmentMuxer.withOptions(JSON.stringify({ styp }))
+        : new wasm.Fmp4SegmentMuxer(0);
+    try {
+        const mediaSegment = muxer.createMediaSegment(
+            metadataJson,
+            new Uint8Array([0]),
+        );
+        return { initSegment: muxer.initSegment(), mediaSegment };
+    } finally {
+        muxer.free();
+    }
+}
+
+/** 字幕 1 件の出力 JSON がちょうど 8 MiB になる ASCII パディング長を返す */
+function determineSubtitlePadLength() {
+    const basePad = 1000;
+    const { initSegment, mediaSegment } = buildSubtitleSegmentWithPad(basePad, 1000);
+    const demuxer = new wasm.Fmp4SegmentDemuxer();
+    try {
+        demuxer.handleInitSegment(initSegment);
+        const output = demuxer.handleMediaSegment(mediaSegment);
+        return basePad + OUTPUT_LIMIT_JSON_BYTES - Buffer.byteLength(output, 'utf8');
+    } finally {
+        demuxer.free();
+    }
+}
+
+/** 2 つのメソッドを同じ引数で呼び分ける */
+function callHandleMediaSegment(method, demuxer, segment) {
+    if (method === 'withFileOffset') {
+        return demuxer.handleMediaSegmentWithFileOffset(segment, 0);
+    }
+    return demuxer.handleMediaSegment(segment);
+}
+
+/**
+ * moof 内の tfdt ボックスを除き、moof と traf のサイズ、trun の data_offset を詰める
+ *
+ * 1 トラック、暗号化なしで、tfhd が default-base-is-moof かつ base_data_offset なし、
+ * trun に data_offset がある muxer 出力を想定する。
+ */
+function removeTfdt(segment) {
+    const bytes = new Uint8Array(segment);
+    const view = new DataView(bytes.buffer);
+    const moofSize = view.getUint32(0);
+    assert.equal(String.fromCharCode(...bytes.subarray(4, 8)), 'moof');
+    let offset = 8;
+    while (offset < moofSize) {
+        const size = view.getUint32(offset);
+        const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
+        if (type === 'traf') {
+            let childOffset = offset + 8;
+            let tfdtOffset = -1;
+            let tfdtSize = 0;
+            const trunOffsets = [];
+            while (childOffset < offset + size) {
+                const childSize = view.getUint32(childOffset);
+                const childType = String.fromCharCode(
+                    ...bytes.subarray(childOffset + 4, childOffset + 8),
+                );
+                if (childType === 'tfdt') {
+                    tfdtOffset = childOffset;
+                    tfdtSize = childSize;
+                } else if (childType === 'trun') {
+                    // trun の flags に data_offset があれば、その位置を記録する
+                    const flags =
+                        (bytes[childOffset + 9] << 16) |
+                        (bytes[childOffset + 10] << 8) |
+                        bytes[childOffset + 11];
+                    if ((flags & 0x000001) !== 0) {
+                        trunOffsets.push(childOffset + 16);
+                    }
+                }
+                childOffset += childSize;
+            }
+            if (tfdtOffset >= 0) {
+                const end = tfdtOffset + tfdtSize;
+                const result = new Uint8Array(bytes.length - tfdtSize);
+                result.set(bytes.subarray(0, tfdtOffset), 0);
+                result.set(bytes.subarray(end), tfdtOffset);
+                const resultView = new DataView(result.buffer);
+                resultView.setUint32(0, moofSize - tfdtSize);
+                resultView.setUint32(offset, size - tfdtSize);
+                for (const trunOffset of trunOffsets) {
+                    const newOffset = trunOffset > tfdtOffset ? trunOffset - tfdtSize : trunOffset;
+                    resultView.setInt32(
+                        newOffset,
+                        view.getInt32(trunOffset) - tfdtSize,
+                    );
+                }
+                return result;
+            }
+        }
+        offset += size;
+    }
+    throw new Error('tfdt ボックスが見つからない');
+}
+
+test('Fmp4SegmentDemuxer は出力サンプル数の上限ちょうどを受理し 1 件超過を拒否する', () => {
+    // 先頭サンプルだけ sample_entry を持ち、2 件目以降は省略されることを確認する
+    const exact = buildVideoSegmentWithCount(OUTPUT_LIMIT_SAMPLE_COUNT);
+    const over = buildVideoSegmentWithCount(OUTPUT_LIMIT_SAMPLE_COUNT + 1);
+    for (const method of ['handleMediaSegment', 'withFileOffset']) {
+        const exactDemuxer = new wasm.Fmp4SegmentDemuxer();
+        try {
+            exactDemuxer.handleInitSegment(exact.initSegment);
+            const samples = JSON.parse(
+                callHandleMediaSegment(method, exactDemuxer, exact.mediaSegment),
+            );
+            assert.equal(samples.length, OUTPUT_LIMIT_SAMPLE_COUNT);
+            assert.equal(samples[0].sample_entry.kind, 'avc1');
+            assert.equal(samples[1].sample_entry, undefined, '2 件目以降は sample_entry を省略する');
+            assert.equal(samples[1].timestamp, 3000);
+        } finally {
+            exactDemuxer.free();
+        }
+
+        const overDemuxer = new wasm.Fmp4SegmentDemuxer();
+        try {
+            overDemuxer.handleInitSegment(over.initSegment);
+            assert.throws(
+                () => callHandleMediaSegment(method, overDemuxer, over.mediaSegment),
+                /sample count exceeds output limit/,
+            );
+        } finally {
+            overDemuxer.free();
+        }
+    }
+});
+
+test('Fmp4SegmentDemuxer は出力 JSON 長の上限ちょうどを受理し 1 バイト超過を拒否する', () => {
+    // wvtt の config に改行、引用符、日本語を含め、ASCII パディングで UTF-8 出力長を調整する
+    const padLength = determineSubtitlePadLength();
+    const exact = buildSubtitleSegmentWithPad(padLength, 1000);
+    const over = buildSubtitleSegmentWithPad(padLength + 1, 1000);
+    for (const method of ['handleMediaSegment', 'withFileOffset']) {
+        const exactDemuxer = new wasm.Fmp4SegmentDemuxer();
+        try {
+            exactDemuxer.handleInitSegment(exact.initSegment);
+            const output = callHandleMediaSegment(method, exactDemuxer, exact.mediaSegment);
+            assert.equal(Buffer.byteLength(output, 'utf8'), OUTPUT_LIMIT_JSON_BYTES);
+            const samples = JSON.parse(output);
+            assert.equal(samples.length, 1);
+            assert.ok(samples[0].sample_entry.config.includes('\n"あ"'));
+        } finally {
+            exactDemuxer.free();
+        }
+
+        const overDemuxer = new wasm.Fmp4SegmentDemuxer();
+        try {
+            overDemuxer.handleInitSegment(over.initSegment);
+            assert.throws(
+                () => callHandleMediaSegment(method, overDemuxer, over.mediaSegment),
+                /sample JSON exceeds output limit/,
+            );
+        } finally {
+            overDemuxer.free();
+        }
+    }
+});
+
+test('Fmp4SegmentDemuxer は出力上限超過時に styp と次のセグメントの状態を変えない', () => {
+    // 次の正常なセグメントから tfdt を外し、累積 DTS の状態が失敗で進まないことを比較する
+    const countOver = buildVideoSegmentWithCount(OUTPUT_LIMIT_SAMPLE_COUNT + 1, OUTPUT_LIMIT_STYP);
+    const countNext = buildVideoSegmentWithCount(1);
+    const padLength = determineSubtitlePadLength() + 1;
+    const byteOver = buildSubtitleSegmentWithPad(padLength, 1000, OUTPUT_LIMIT_STYP);
+    // 字幕は duration を 1,000 から 1 に短くすると同じ config でも 8 MiB 未満に収まる
+    const byteNext = buildSubtitleSegmentWithPad(padLength, 1);
+    const cases = [
+        {
+            name: 'サンプル数超過',
+            initSegment: countOver.initSegment,
+            failedSegment: countOver.mediaSegment,
+            nextSegment: removeTfdt(countNext.mediaSegment),
+            pattern: /sample count exceeds output limit/,
+        },
+        {
+            name: 'JSON 長超過',
+            initSegment: byteOver.initSegment,
+            failedSegment: byteOver.mediaSegment,
+            nextSegment: removeTfdt(byteNext.mediaSegment),
+            pattern: /sample JSON exceeds output limit/,
+        },
+    ];
+
+    for (const testCase of cases) {
+        for (const method of ['handleMediaSegment', 'withFileOffset']) {
+            const control = new wasm.Fmp4SegmentDemuxer();
+            const failing = new wasm.Fmp4SegmentDemuxer();
+            try {
+                control.handleInitSegment(testCase.initSegment);
+                failing.handleInitSegment(testCase.initSegment);
+                const stypBefore = control.styp();
+                assert.throws(
+                    () => callHandleMediaSegment(method, failing, testCase.failedSegment),
+                    testCase.pattern,
+                    `${testCase.name} (${method}) が例外になる`,
+                );
+                assert.equal(
+                    failing.styp(),
+                    stypBefore,
+                    `${testCase.name} (${method}) で styp が変わらない`,
+                );
+                const controlSamples = JSON.parse(
+                    callHandleMediaSegment(method, control, testCase.nextSegment),
+                );
+                const failingSamples = JSON.parse(
+                    callHandleMediaSegment(method, failing, testCase.nextSegment),
+                );
+                assert.equal(controlSamples.length, 1);
+                assert.equal(failingSamples.length, 1);
+                assert.equal(
+                    failingSamples[0].timestamp,
+                    controlSamples[0].timestamp,
+                    `${testCase.name} (${method}) で次の timestamp が変わらない`,
+                );
+                assert.deepEqual(
+                    failingSamples[0].sample_entry,
+                    controlSamples[0].sample_entry,
+                    `${testCase.name} (${method}) で次の sample_entry が変わらない`,
+                );
+            } finally {
+                control.free();
+                failing.free();
+            }
+        }
+    }
+});
+
+test('Fmp4SegmentDemuxer は fileOffset を出力上限より先に検証する', () => {
+    const over = buildVideoSegmentWithCount(OUTPUT_LIMIT_SAMPLE_COUNT + 1);
+    const demuxer = new wasm.Fmp4SegmentDemuxer();
+    try {
+        demuxer.handleInitSegment(over.initSegment);
+        // 出力上限を超えるセグメントでも、先に fileOffset の例外を返す
+        assert.throws(
+            () => demuxer.handleMediaSegmentWithFileOffset(over.mediaSegment, -1),
+            /fileOffset/,
+        );
+    } finally {
+        demuxer.free();
+    }
+
+    // 初期化前でも、コアの InvalidState より先に fileOffset の例外を返す
+    const uninitialized = new wasm.Fmp4SegmentDemuxer();
+    try {
+        assert.throws(
+            () => uninitialized.handleMediaSegmentWithFileOffset(over.mediaSegment, -1),
+            /fileOffset/,
+        );
+    } finally {
+        uninitialized.free();
+    }
+});
+
+test('Fmp4SegmentDemuxer はコアのエラーを出力上限より先に返す', () => {
+    const over = buildVideoSegmentWithCount(OUTPUT_LIMIT_SAMPLE_COUNT + 1);
+    // 入力末尾に宣言サイズだけがある壊れたボックスを追加し、コアにエラーを起こさせる
+    const malformed = new Uint8Array(over.mediaSegment.length + 4);
+    malformed.set(over.mediaSegment, 0);
+    malformed.set([0, 0, 0, 100], over.mediaSegment.length);
+    const demuxer = new wasm.Fmp4SegmentDemuxer();
+    try {
+        demuxer.handleInitSegment(over.initSegment);
+        assert.throws(
+            () => demuxer.handleMediaSegment(malformed),
+            /failed to handle media segment/,
+        );
     } finally {
         demuxer.free();
     }

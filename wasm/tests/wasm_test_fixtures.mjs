@@ -59,3 +59,34 @@ export function demuxAll(Mp4FileDemuxer, bytes) {
         demuxer.free();
     }
 }
+
+/** Fmp4SegmentMuxer クラスを受け取り、指定件数の映像セグメントを作る */
+export function buildVideoSegment(Fmp4SegmentMuxer, count, styp = null) {
+    const metadata = [];
+    for (let index = 0; index < count; index += 1) {
+        const sample = {
+            track_kind: 'video',
+            timescale: 90000,
+            duration: 3000,
+            keyframe: true,
+            composition_time_offset: null,
+            data_size: 1,
+        };
+        if (index === 0) {
+            sample.sample_entry = AVC1_ENTRY;
+        }
+        metadata.push(sample);
+    }
+    const muxer = styp
+        ? Fmp4SegmentMuxer.withOptions(JSON.stringify({ styp }))
+        : new Fmp4SegmentMuxer(0);
+    try {
+        const mediaSegment = muxer.createMediaSegment(
+            JSON.stringify(metadata),
+            new Uint8Array(count),
+        );
+        return { initSegment: muxer.initSegment(), mediaSegment };
+    } finally {
+        muxer.free();
+    }
+}

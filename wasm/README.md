@@ -80,7 +80,8 @@ wasm/scripts/build-wasm.sh web
 # Node.js 向け（node ターゲットの生成後）
 node --test wasm/tests/wasm_api.test.mjs
 
-# ブラウザー向け（web ターゲットの生成後。Node.js 上で initSync() して確認する）
+# ブラウザー向け（node と web ターゲットの両方を生成した後。Node.js 上で initSync() して確認する）
+# web テストの一部は入力を生成するために node ターゲットも使う
 node --test wasm/tests/wasm_web.test.mjs
 
 # 512 MiB の予約領域を含む大容量試験も実行する場合（十分なメモリのある環境で実行する）
@@ -352,10 +353,16 @@ fMP4 の初期化セグメントとメディアセグメントを読み取りま
 | `constructor()` | デマルチプレクサを作成する |
 | `handleInitSegment(data: Uint8Array \| number[])` | 初期化セグメントを読み込む |
 | `tracks(): string` | トラック情報を JSON の配列で返す |
-| `handleMediaSegment(data: Uint8Array \| number[]): string` | メディアセグメントを読み込み、サンプル情報を JSON の配列で返す |
-| `handleMediaSegmentWithFileOffset(data: Uint8Array \| number[], fileOffset: number): string` | ファイル全体を読むデマルチプレクサ向けに、`data` の先頭がファイル先頭から何バイト目かを指定して読む |
+| `handleMediaSegment(data: Uint8Array \| number[]): string` | メディアセグメントを読み込み、サンプル情報を JSON の配列で返す。1 回の出力は 32,768 件、UTF-8 で 8 MiB まで。上限超過は例外 |
+| `handleMediaSegmentWithFileOffset(data: Uint8Array \| number[], fileOffset: number): string` | ファイル全体を読むデマルチプレクサ向けに、`data` の先頭がファイル先頭から何バイト目かを指定して読む。`fileOffset` を先に検証し、出力の上限は `handleMediaSegment()` と同じ |
 | `psshBoxes(): string` | 初期化セグメントに含まれる `pssh` ボックス群を JSON の配列で返す。処理前は空配列 |
 | `styp(): string \| undefined` | 直前の成功したメディアセグメントの先頭の `styp` を JSON で返す。ない場合は `undefined` |
+
+`handleMediaSegment()` と `handleMediaSegmentWithFileOffset()` は、1 回の出力をサンプル数 32,768 件、UTF-8 のバイト数で 8 MiB (配列の括弧と区切り、JSON のエスケープ後を含む) までに制限します。
+
+これは muxer の入力 JSON と同じ大きさのバイト予算を wasm 側で設ける独自の制限であり、ISO/IEC 14496-12:2022 の 8.8.8.2〜8.8.8.3 は `trun` の行が空でもよいと定めているため、規格に適合する入力も拒否し得ます。muxer の入力 JSON が 8 MiB ちょうどでも、demux の出力 JSON は入力と出力で項目が異なるため 8 MiB を超えることがあり、この上限で拒否されることがあります。
+
+上限を超えると、サンプル数超過は `sample count exceeds output limit`、出力長超過は `sample JSON exceeds output limit` の例外になります。サンプル数超過では整形を始めず、出力長超過では計数の途中で中断し、出力用の文字列を確保して 2 回目を整形することはありません。コアの解析がエラーを返した場合は、出力上限の例外より先にそのエラーを返します。失敗時は内部状態を変更しないため、`styp()` と次の正常なセグメントの `timestamp`、`sample_entry` は失敗した呼び出しがなかった場合と同じになります。ページングや逐次返却の API はありません。
 
 ### `Fmp4FileDemuxer`
 

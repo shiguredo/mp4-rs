@@ -152,6 +152,11 @@
   - `PrftBox` と `SsixBox` / `SsixSubsegment` / `SsixRange` を追加する
   - `Fmp4SegmentDemuxer` の既定動作は変えない。`senc` は `tenc` の文脈が必要なため、単体の検証 API の対象外とする
   - @voluntas
+- [FIX] wasm の `Fmp4SegmentDemuxer` がメディアセグメントの全サンプルを一括 JSON 化する際に上限を設ける
+  - `handleMediaSegment()` と `handleMediaSegmentWithFileOffset()` の 1 回の出力を 32,768 件、UTF-8 で 8 MiB (配列の括弧と区切り、エスケープ後を含む) までとする。超過時は `sample count exceeds output limit` または `sample JSON exceeds output limit` の例外にする
+  - サンプル数超過では JSON 整形を始めず、出力長超過では計数の途中で中断し、いずれも出力用の `String` を確保せず 2 回目の整形に進まない
+  - 失敗時は内部状態を変更せず、`styp()`、次のセグメントの `timestamp`、`sample_entry` を失敗がなかった場合と同じに保つ。`fileOffset` とコアの解析エラーは出力上限より先に処理し、muxer の入力 JSON が 8 MiB ちょうどでも demux 出力が項目の違いで 8 MiB を超えて拒否され得る
+  - @voluntas
 - [FIX] `Mp4FileMuxer` が `moov` の予約領域を初期化と確定時に何度も確保、コピーしていたのを削減する
   - コアの `Mp4FileMuxer` は初期出力の `free` ボックスをヘッダーとゼロ埋めだけで一度に構築し、予約領域のペイロード用の一時 `Vec` を作らない。確定時の `FinalizedBoxes::offset_and_bytes_pairs()` の先頭出力は `ftyp`、先頭に置ける場合の `moov`、残余の `free` ヘッダーまでとなり、予約領域の残りは初期出力の内容 (通常はゼロ埋め) をそのまま使う
   - wasm の `nextOutput()` の先頭出力も同じく短くなることがある。`initialBoxes()` は確定後も同じ初期出力を返し、`reservedMoovBoxSize` の 512 MiB 上限を維持する

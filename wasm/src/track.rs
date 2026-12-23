@@ -8,12 +8,7 @@ use shiguredo_mp4::{
     demux::{RequiredInput, Sample, TrackInfo},
 };
 
-use crate::sample_entry::fmt_json as fmt_json_sample_entry;
-
-/// 1 回の出力で返すサンプルの件数上限
-///
-/// 8 MiB の予算を 1 件 256 バイト目安で割った wasm 独自の上限である。
-const MAX_SAMPLE_COUNT: usize = 32_768;
+use crate::{json_limit::MAX_SAMPLE_COUNT, sample_entry::fmt_json as fmt_json_sample_entry};
 
 // テストで整形の回数を数えるためのカウンター
 #[cfg(test)]

@@ -3,13 +3,17 @@
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
-import { buildVideoSegment } from './wasm_test_fixtures.mjs';
+import { buildCountOnlyVideoSegment, buildVideoSegment } from './wasm_test_fixtures.mjs';
 
 const require = createRequire(import.meta.url);
 const nodeWasm = require('../pkg/node/mp4_wasm.js');
 const count = Number(process.env.MP4_SAMPLE_COUNT);
 
-const { initSegment, mediaSegment } = buildVideoSegment(nodeWasm.Fmp4SegmentMuxer, count);
+// muxer の入力 samples は 32,768 件までなので、1 件超過のセグメントは直接組み立てる
+const { initSegment, mediaSegment } =
+    count > 32_768
+        ? buildCountOnlyVideoSegment(nodeWasm.Fmp4SegmentMuxer, count)
+        : buildVideoSegment(nodeWasm.Fmp4SegmentMuxer, count);
 
 // 生成用の Node.js 版インスタンスとは別に、読み取り用の web 版を初期化する
 const { Fmp4SegmentDemuxer, initSync } = await import('../pkg/web/mp4_wasm.js');

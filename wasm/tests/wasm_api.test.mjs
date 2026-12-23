@@ -17,7 +17,14 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 
-import { AVC1_ENTRY, buildVideoSegment } from './wasm_test_fixtures.mjs';
+import {
+    AVC1_ENTRY,
+    VP08_ENTRY,
+    buildCountOnlyVideoSegment,
+    buildVideoSegment,
+} from './wasm_test_fixtures.mjs';
+// JSON の配列要素数の上限を検査するテストを同じテストファイルとして読み込む
+import './wasm_json_limit_tests.mjs';
 
 const require = createRequire(import.meta.url);
 const wasm = require('../pkg/node/mp4_wasm.js');
@@ -239,19 +246,6 @@ const OPUS_ENTRY = {
     preSkip: 0,
     inputSampleRate: 48000,
     outputGain: 0,
-};
-
-/** テスト用の VP8 サンプルエントリー */
-const VP08_ENTRY = {
-    kind: 'vp08',
-    width: 640,
-    height: 480,
-    bitDepth: 8,
-    chromaSubsampling: 1,
-    videoFullRangeFlag: true,
-    colourPrimaries: 1,
-    transferCharacteristics: 1,
-    matrixCoefficients: 1,
 };
 
 /** テスト用の映像サンプルデータ */
@@ -1050,7 +1044,9 @@ function removeTfdt(segment) {
 test('Fmp4SegmentDemuxer は出力サンプル数の上限ちょうどを受理し 1 件超過を拒否する', () => {
     // 先頭サンプルだけ sample_entry を持ち、2 件目以降は省略されることを確認する
     const exact = buildVideoSegmentWithCount(OUTPUT_LIMIT_SAMPLE_COUNT);
-    const over = buildVideoSegmentWithCount(OUTPUT_LIMIT_SAMPLE_COUNT + 1);
+    // muxer の入力 samples は 32,768 件までなので、1 件超過のセグメントは
+    // サンプル行を持たない trun で直接組み立てる
+    const over = buildCountOnlyVideoSegment(wasm.Fmp4SegmentMuxer, OUTPUT_LIMIT_SAMPLE_COUNT + 1);
     for (const method of ['handleMediaSegment', 'withFileOffset']) {
         const exactDemuxer = new wasm.Fmp4SegmentDemuxer();
         try {
@@ -1112,7 +1108,12 @@ test('Fmp4SegmentDemuxer は出力 JSON 長の上限ちょうどを受理し 1 �
 
 test('Fmp4SegmentDemuxer は出力上限超過時に styp と次のセグメントの状態を変えない', () => {
     // 次の正常なセグメントから tfdt を外し、累積 DTS の状態が失敗で進まないことを比較する
-    const countOver = buildVideoSegmentWithCount(OUTPUT_LIMIT_SAMPLE_COUNT + 1, OUTPUT_LIMIT_STYP);
+    // muxer の入力 samples は 32,768 件までなので、1 件超過のセグメントは直接組み立てる
+    const countOver = buildCountOnlyVideoSegment(
+        wasm.Fmp4SegmentMuxer,
+        OUTPUT_LIMIT_SAMPLE_COUNT + 1,
+        OUTPUT_LIMIT_STYP,
+    );
     const countNext = buildVideoSegmentWithCount(1);
     const padLength = determineSubtitlePadLength() + 1;
     const byteOver = buildSubtitleSegmentWithPad(padLength, 1000, OUTPUT_LIMIT_STYP);
@@ -1180,7 +1181,8 @@ test('Fmp4SegmentDemuxer は出力上限超過時に styp と次のセグメン�
 });
 
 test('Fmp4SegmentDemuxer は fileOffset を出力上限より先に検証する', () => {
-    const over = buildVideoSegmentWithCount(OUTPUT_LIMIT_SAMPLE_COUNT + 1);
+    // muxer の入力 samples は 32,768 件までなので、1 件超過のセグメントは直接組み立てる
+    const over = buildCountOnlyVideoSegment(wasm.Fmp4SegmentMuxer, OUTPUT_LIMIT_SAMPLE_COUNT + 1);
     const demuxer = new wasm.Fmp4SegmentDemuxer();
     try {
         demuxer.handleInitSegment(over.initSegment);
@@ -1206,7 +1208,8 @@ test('Fmp4SegmentDemuxer は fileOffset を出力上限より先に検証する'
 });
 
 test('Fmp4SegmentDemuxer はコアのエラーを出力上限より先に返す', () => {
-    const over = buildVideoSegmentWithCount(OUTPUT_LIMIT_SAMPLE_COUNT + 1);
+    // muxer の入力 samples は 32,768 件までなので、1 件超過のセグメントは直接組み立てる
+    const over = buildCountOnlyVideoSegment(wasm.Fmp4SegmentMuxer, OUTPUT_LIMIT_SAMPLE_COUNT + 1);
     // 入力末尾に宣言サイズだけがある壊れたボックスを追加し、コアにエラーを起こさせる
     const malformed = new Uint8Array(over.mediaSegment.length + 4);
     malformed.set(over.mediaSegment, 0);

@@ -196,6 +196,7 @@ struct ArrangedPayload<'a> {
 }
 
 /// JSON から読み取ったサンプル 1 件分の情報
+#[derive(Debug)]
 struct SampleWithSize {
     metadata: mux_sample::MuxSampleMetadata,
     data_size: usize,
@@ -204,8 +205,14 @@ struct SampleWithSize {
 /// サンプルメタデータの JSON を読み取る
 fn parse_json_samples(text: &str) -> Result<Vec<SampleWithSize>, nojson::JsonParseError> {
     let raw_json = nojson::RawJson::parse(text)?;
-    raw_json
-        .value()
+    let samples_value = raw_json.value();
+    // 上限を超える入力は、要素を 1 件も SampleWithSize に変換する前に拒否する
+    crate::json_limit::check_array_count(
+        samples_value,
+        crate::json_limit::MAX_SAMPLE_COUNT,
+        "samples",
+    )?;
+    samples_value
         .to_array()?
         .map(|item| {
             Ok(SampleWithSize {
@@ -448,5 +455,47 @@ mod tests {
     #[test]
     fn test_media_segment_with_sidx_roundtrips_interleaved_tracks() {
         assert_interleaved_segment_roundtrip(true);
+    }
+
+    /// トップレベルの `samples` が空配列なら 0 件として受理すること
+    #[test]
+    fn test_parse_json_samples_accepts_empty_array() {
+        let samples = parse_json_samples("[]").expect("空配列は受理されること");
+        assert!(samples.is_empty());
+    }
+
+    /// トップレベルの `samples` の件数上限ちょうどは受理し、1 件超過は変換前に拒否すること
+    ///
+    /// 32,769 要素の JSON を構築するため Miri では実行しない。
+    #[test]
+    #[cfg(not(miri))]
+    fn test_parse_json_samples_enforces_element_count() {
+        let sample = r#"{"track_kind":"video","timescale":90000,"duration":3000,"keyframe":true,"data_size":0}"#;
+
+        // 上限ちょうどは受理する
+        let entries = vec![sample; crate::json_limit::MAX_SAMPLE_COUNT].join(",");
+        let json = format!("[{entries}]");
+        let samples = parse_json_samples(&json).expect("上限ちょうどは受理されること");
+        assert_eq!(samples.len(), crate::json_limit::MAX_SAMPLE_COUNT);
+
+        // 上限を 1 件超える配列の先頭に型が不正な要素を置き、件数エラーが優先されることを確認する
+        let mut entries = vec![sample; crate::json_limit::MAX_SAMPLE_COUNT + 1];
+        entries[0] = r#"{"track_kind":"x"}"#;
+        let json = format!("[{}]", entries.join(","));
+        let error = parse_json_samples(&json).expect_err("上限超過は拒否されること");
+        assert!(
+            error
+                .to_string()
+                .contains("samples must contain at most 32768 entries"),
+            "件数超過のエラーが要素のエラーより優先されること: {error}"
+        );
+
+        // 上限内の先頭要素のエラーは従来どおり要素のエラーになる
+        let error = parse_json_samples(r#"[{"track_kind":"x"}]"#)
+            .expect_err("要素の型エラーは拒否されること");
+        assert!(
+            !error.to_string().contains("at most 32768"),
+            "件数のエラーではなく要素のエラーになること: {error}"
+        );
     }
 }
